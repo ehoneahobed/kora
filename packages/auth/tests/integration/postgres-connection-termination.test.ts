@@ -22,8 +22,11 @@ const KILL_ROUNDS = 20
 const KILL_INTERVAL_MS = 250
 /** How long one store call may take before it counts as hung. */
 const CALL_DEADLINE_MS = 15_000
-/** How long the workers have to finish once the kills stop. */
-const DRAIN_DEADLINE_MS = 10_000
+/**
+ * How long the workers have to finish once the kills stop: a call started just before the last
+ * kill may take its whole deadline, so the drain allows that and some slack.
+ */
+const DRAIN_DEADLINE_MS = CALL_DEADLINE_MS + 5_000
 
 const HUNG = Symbol('hung')
 
