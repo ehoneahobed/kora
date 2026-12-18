@@ -3539,9 +3539,12 @@ export class PostgresServerStore implements ServerStore {
 
 		if (merge) {
 			const merged = await mergeBackupOperations(operations, (op) => this.applyRemoteOperation(op))
-			// Re-seed the sequence counter from the (possibly advanced) version vector,
-			// in case the merge restored operations on this node with higher numbers.
-			this.sequenceCounter = null
+			// Advance past any operation the merge restored on this node, never below a number
+			// this process already reserved (some may not be committed yet).
+			this.sequenceCounter = Math.max(
+				this.sequenceCounter ?? 0,
+				this.versionVector.get(this.nodeId) ?? 0,
+			)
 			return merged
 		}
 		// Access rules are out of force until the index is rebuilt (for good, with the
@@ -3658,13 +3661,19 @@ export class PostgresServerStore implements ServerStore {
 		// After the snapshots, so the restored operations are filed under their values.
 		this.kickDeliveryBackfill()
 
+		// The highest number this node handed out before the restore. The node id is drawn
+		// fresh at every start, so every pair under it was issued by this process: a backup
+		// that predates them must not count them out again (devices already hold them).
+		const issuedBeforeRestore = Math.max(
+			this.sequenceCounter ?? 0,
+			this.versionVector.get(this.nodeId) ?? 0,
+		)
 		// Rebuild in-memory version vector
 		this.versionVector.clear()
 		for (const [nid, seq] of versionVector) {
 			this.versionVector.set(nid, seq)
 		}
-		// Re-seed the sequence counter from the restored version vector.
-		this.sequenceCounter = null
+		this.sequenceCounter = Math.max(issuedBeforeRestore, this.versionVector.get(this.nodeId) ?? 0)
 
 		return { operationsRestored: operations.length, success: true }
 	}

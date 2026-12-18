@@ -135,39 +135,71 @@ describe.skipIf(!PG_URL)(
 			}
 		}
 
-		test('roll the server metadata back to a backup, restart: no node id drawn since is reused', async () => {
+		test('roll the database back to a backup, restart: new server operations are accepted where the lost ones live', async () => {
 			const { open, name } = await freshSchema()
+			const peerSchema = await freshSchema()
 			const admin = postgres(PG_URL as string, { max: 1, onnotice: () => {} })
+			const tables = ['kora_server_meta', 'operations', 'sync_state']
 			try {
 				const first = open()
 				await first.setSchema(schema)
+				expect(await first.applyRemoteOperation(serverOp(first, 'before'))).toBe('applied')
 				await first.close()
-				// The backup: the server metadata as it stood.
-				const snapshot = await admin.unsafe(`SELECT key, value FROM ${name}.kora_server_meta`)
+				// The backup: the server's tables as they stood.
+				const snapshot = new Map<string, Record<string, unknown>[]>()
+				for (const table of tables)
+					snapshot.set(table, [...(await admin.unsafe(`SELECT * FROM ${name}.${table}`))])
 
-				const usedSince: string[] = []
+				// After the backup the server restarts twice and authors each time; a peer keeps it all.
+				const peer = peerSchema.open()
+				await peer.setSchema(schema)
+				const lost: Operation[] = []
 				for (let i = 0; i < 2; i++) {
 					const store = open()
 					await store.setSchema(schema)
-					usedSince.push(store.getNodeId())
+					const op = serverOp(store, `lost-${i}`)
+					expect(await store.applyRemoteOperation(op)).toBe('applied')
+					lost.push(op)
 					await store.close()
 				}
+				for (const op of lost) expect(await peer.applyRemoteOperation(op)).toBe('applied')
 
-				// Restore the metadata (and with it any instance counter) from the backup.
-				await admin.unsafe(`DELETE FROM ${name}.kora_server_meta`)
-				for (const row of snapshot) {
-					await admin.unsafe(`INSERT INTO ${name}.kora_server_meta (key, value) VALUES ($1, $2)`, [
-						row.key as string,
-						row.value as string,
-					])
+				// Restore the tables from the backup and restart.
+				for (const table of tables) {
+					await admin.unsafe(`DELETE FROM ${name}.${table}`)
+					for (const row of snapshot.get(table) ?? [])
+						await admin`INSERT INTO ${admin(name)}.${admin(table)} ${admin(row)}`
 				}
 				const restored = open()
 				await restored.setSchema(schema)
-				expect(usedSince).not.toContain(restored.getNodeId())
+				const next = serverOp(restored, 'after-restore')
+				for (const op of lost)
+					expect([next.nodeId, next.sequenceNumber]).not.toEqual([op.nodeId, op.sequenceNumber])
+				expect(await peer.applyRemoteOperation(next)).toBe('applied')
 				await restored.close()
+				await peer.close()
 			} finally {
 				await admin.end()
 			}
+		})
+
+		test('a full restore on a running server keeps counting past what it already issued', async () => {
+			const { open } = await freshSchema()
+			const store = open()
+			await store.setSchema(schema)
+			expect(await store.applyRemoteOperation(serverOp(store, 'before'))).toBe('applied')
+			const backup = await store.exportBackup()
+			const lost = serverOp(store, 'lost')
+			expect(await store.applyRemoteOperation(lost)).toBe('applied')
+
+			await store.importBackup(backup)
+			const next = serverOp(store, 'after-restore')
+			expect(next.nodeId).toBe(lost.nodeId)
+			expect(next.sequenceNumber).toBeGreaterThan(lost.sequenceNumber)
+			// The lost operation, re-sent by a device that holds it, is taken back without a conflict.
+			expect(await store.applyRemoteOperation(next)).toBe('applied')
+			expect(await store.applyRemoteOperation(lost)).toBe('applied')
+			await store.close()
 		})
 	},
 )
