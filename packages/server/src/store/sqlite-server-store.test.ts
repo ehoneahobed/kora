@@ -77,19 +77,22 @@ describe('SqliteServerStore', () => {
 	})
 
 	test('a configured plain node id is a legacy authority, not the authoring id (RT-62)', () => {
-		expect(store.getNodeId()).toMatch(/^kora:server:[0-9a-f-]{36}:1$/)
+		expect(store.getNodeId()).toMatch(/^kora:server:[0-9a-f-]{36}:[0-9a-f]{24}$/)
 		expect(store.getAuthoritativeNodeIds()).toEqual([store.getNodeId(), 'server-1'])
 	})
 
-	test('getNodeId is a persisted kora:server: id when none provided', () => {
+	test('getNodeId is a kora:server: id in the persisted deployment, fresh per start', () => {
 		const sqlite = new Database(':memory:')
 		const db = drizzle(sqlite)
 		const autoStore = new SqliteServerStore(db)
 		expect(autoStore.getNodeId()).toMatch(
-			/^kora:server:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:1$/,
+			/^kora:server:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[0-9a-f]{24}$/,
 		)
-		// Same database, new store instance (a restart): the same identity.
-		expect(new SqliteServerStore(db).getNodeId()).toBe(autoStore.getNodeId())
+		// Same database, new store instance (a restart): the same deployment, a fresh instance,
+		// so a restored database can never hand back an instance id already used.
+		const restarted = new SqliteServerStore(db).getNodeId()
+		expect(restarted).not.toBe(autoStore.getNodeId())
+		expect(restarted.split(':')[2]).toBe(autoStore.getNodeId().split(':')[2])
 	})
 
 	test('materializes concurrent atomic increments to the composed sum', async () => {

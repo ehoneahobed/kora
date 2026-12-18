@@ -180,7 +180,6 @@ import {
 	SERVER_DEPLOYMENT_ID_KEY,
 	SERVER_DERIVATION_SECRET_KEY,
 	SERVER_EVER_AUTHORITY_KEY,
-	SERVER_INSTANCE_COUNTER_KEY,
 	SERVER_LEGACY_AUTHORITY_KEY,
 	SERVER_LEGACY_SCAN_KEY,
 	SERVER_NODE_PREFIX,
@@ -191,6 +190,7 @@ import {
 	deriveKeyedServerOpId,
 	generateDeploymentId,
 	generateDerivationSecret,
+	generateInstanceId,
 	normalizeLegacyAuthorities,
 	parseIdentityOptions,
 	parseLegacyAuthorities,
@@ -562,16 +562,9 @@ export class PostgresServerStore implements ServerStore {
 			}
 			const deploymentId = await setOnce(SERVER_DEPLOYMENT_ID_KEY, generateDeploymentId())
 			const secret = await setOnce(SERVER_DERIVATION_SECRET_KEY, generateDerivationSecret())
-			let instanceId = configured.instanceId
-			if (instanceId === null) {
-				// Every process start draws a new instance id, so two running instances never
-				// share a node id (and never collide on its sequence numbers).
-				await setOnce(SERVER_INSTANCE_COUNTER_KEY, '0')
-				const next = (await tx.execute(
-					sql`UPDATE kora_server_meta SET value = ((value)::bigint + 1)::text WHERE key = ${SERVER_INSTANCE_COUNTER_KEY} RETURNING value`,
-				)) as unknown as { value: string }[]
-				instanceId = String(next[0]?.value ?? '1')
-			}
+			// A fresh id per start, drawn outside the database: a counter kept in the database
+			// is rolled back by a restore and would hand out ids already used after the backup.
+			const instanceId = configured.instanceId ?? generateInstanceId()
 			const nodeId = configured.verbatimNodeId ?? serverNodeIdFor(deploymentId, instanceId)
 
 			let legacy = parseLegacyAuthorities(await meta(SERVER_LEGACY_AUTHORITY_KEY))
