@@ -57,6 +57,11 @@ if (!b12) {
 }
 const { chromium } = createRequire(join(here, 'e2e/package.json'))('@playwright/test')
 const requireServer = createRequire(join(here, 'packages/server/package.json'))
+
+/** postgres.js 4 is an ES module: `require` returns its namespace, whose `default` is the client. */
+function postgresFactory(loaded) {
+	return typeof loaded === 'function' ? loaded : loaded.default
+}
 const WebSocket = requireServer('ws')
 const verbose = Boolean(process.env.COMPAT_VERBOSE)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -236,7 +241,7 @@ async function serverTitles(db) {
 			conn.close()
 		}
 	}
-	const pg = requireServer('postgres')(db.url, { max: 1, onnotice: () => {} })
+	const pg = postgresFactory(requireServer('postgres'))(db.url, { max: 1, onnotice: () => {} })
 	try {
 		return (await pg.unsafe('SELECT title FROM todos')).map((r) => r.title).sort()
 	} finally {
@@ -381,7 +386,7 @@ async function scenario(browser, work, kind) {
 				},
 			}
 		} else {
-			const pg = requireServer('postgres')(process.env.KORA_PG_TEST_URL, {
+			const pg = postgresFactory(requireServer('postgres'))(process.env.KORA_PG_TEST_URL, {
 				max: 1,
 				onnotice: () => {},
 			})
