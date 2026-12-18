@@ -27,7 +27,7 @@ export const CONSUMER_DIR = join(import.meta.dirname, 'consumer')
  * comes from `@korajs/server`; `postgres` is its optional peer, `ws` is the WebSocket a Node
  * client needs before Node 22 ships one globally.
  */
-const THIRD_PARTY = { postgres: '^3.4.0', ws: '^8.18.0' }
+const THIRD_PARTY = { postgres: '^4.3.0', ws: '^8.18.0' }
 
 /** @returns {{ dir: string, manifest: Record<string, any> }[]} every publishable package */
 export function listPublishable() {

@@ -1,7 +1,7 @@
 import { copyFile, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { requireRuntimePackage } from '../../../runtime/module-resolution'
+import { importRuntimePackage, requireRuntimePackage } from '../../../runtime/module-resolution'
 import { type MigrationManifest, listMigrationManifests } from '../../migrate/migrate-command'
 import {
 	expandEvolveTableForPostgres,
@@ -176,7 +176,8 @@ export const defaultDryRunDeps: DryRunDeps = {
 		}
 	},
 	async openPostgres(url, projectRoot) {
-		const loaded = requireRuntimePackage('postgres', projectRoot) as
+		// postgres.js 4 is an ES module: imported, not required.
+		const loaded = (await importRuntimePackage('postgres', projectRoot)) as
 			| ((url: string, options: Record<string, unknown>) => PostgresHandle)
 			| { default: (url: string, options: Record<string, unknown>) => PostgresHandle }
 		const factory = typeof loaded === 'function' ? loaded : loaded.default

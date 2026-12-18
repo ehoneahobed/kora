@@ -1,4 +1,4 @@
-import { createRequire } from 'node:module'
+import postgresDriver from 'postgres'
 import { describe, expect, it } from 'vitest'
 import { PostgresUserStore } from '../provider/built-in/postgres-user-store'
 import {
@@ -13,7 +13,6 @@ import { ensurePostgresSchema } from './ensure-schema'
  * "type ... already exists" (23505). Needs KORA_PG_TEST_URL; skipped otherwise.
  */
 const PG_URL = process.env.KORA_PG_TEST_URL
-const require = createRequire(import.meta.url)
 
 type Sql = ((template: TemplateStringsArray, ...args: unknown[]) => Promise<unknown>) & {
 	unsafe: (query: string) => Promise<unknown>
@@ -50,7 +49,7 @@ describe('ensurePostgresSchema', () => {
 	it.skipIf(!PG_URL)(
 		'eight instances starting together on an empty database all come up',
 		async () => {
-			const postgres = require('postgres') as (url: string, options?: object) => Sql
+			const postgres = postgresDriver as unknown as (url: string, options?: object) => Sql
 			const admin = postgres(PG_URL as string, { max: 1 })
 			const schema = `kora_auth_ddl_${process.pid}_${Date.now()}`
 			await admin.unsafe(`CREATE SCHEMA ${schema}`)

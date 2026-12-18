@@ -166,7 +166,7 @@ afterAll(async () => {
 	const serverRequire = createRequire(
 		createRequire(import.meta.url).resolve('@korajs/server/package.json'),
 	)
-	const postgres = serverRequire('postgres') as (
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
 		url: string,
 		options?: object,
 	) => { unsafe: (sql: string) => Promise<unknown>; end: () => Promise<void> }
@@ -190,7 +190,7 @@ async function serverStore(kind: string): Promise<ServerStore | undefined> {
 		}
 		return new SqliteServerStore(drizzle(new Database(':memory:')), 'server-sqlite')
 	}
-	const postgres = serverRequire('postgres') as (
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
 		url: string,
 		options?: object,
 	) => { unsafe: (sql: string) => Promise<unknown>; end: () => Promise<void> }

@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import postgresDriver from 'postgres'
 import { afterAll, describe, expect, it } from 'vitest'
 import { PostgresTokenRevocationStore } from './postgres-token-revocation-store'
 import {
@@ -85,7 +86,10 @@ describe.skipIf(!PG_URL)('Postgres', () => {
 		for (const c of clients) await c.end()
 		if (schemas.length === 0) return
 		// Random names: a schema left behind stays in the database for good.
-		const postgres = require('postgres') as (url: string, opts?: Record<string, unknown>) => unknown
+		const postgres = postgresDriver as unknown as (
+			url: string,
+			opts?: Record<string, unknown>,
+		) => unknown
 		const admin = postgres(PG_URL as string, { max: 1 }) as {
 			unsafe(q: string): Promise<unknown>
 			end(): Promise<void>
@@ -97,7 +101,10 @@ describe.skipIf(!PG_URL)('Postgres', () => {
 		}
 	})
 	contract('Postgres', async () => {
-		const postgres = require('postgres') as (url: string, opts?: Record<string, unknown>) => unknown
+		const postgres = postgresDriver as unknown as (
+			url: string,
+			opts?: Record<string, unknown>,
+		) => unknown
 		const schema = `kora_auth_rev_${Math.random().toString(36).slice(2, 10)}`
 		const admin = postgres(PG_URL as string) as {
 			unsafe(q: string): Promise<unknown>

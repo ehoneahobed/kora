@@ -307,11 +307,16 @@ The server authors its writes (route mutations, cascades, constraint corrections
 
 Stores operations in PostgreSQL. Best for production deployments, especially when running multiple server instances.
 
-First, install the `postgres` package:
+First, install the `postgres` package (postgres.js 4.3 or later):
 
 ```bash
-npm install postgres
+npm install postgres@^4.3.0
 ```
+
+Kora needs postgres.js 4. Versions 3.4.x crash the server process with an uncaught exception, and
+leave transactions hanging, when PostgreSQL ends a connection in the middle of a transaction
+(a failover, maintenance, `pg_terminate_backend`). An app that already depends on `postgres` 3.x
+should upgrade it.
 
 Then configure the store:
 
@@ -437,7 +442,7 @@ The scaffolded `server.ts` ships with SQLite by default. To switch to PostgreSQL
 1. Install the `postgres` package:
 
 ```bash
-npm install postgres
+npm install postgres@^4.3.0
 ```
 
 2. Update `server.ts`:

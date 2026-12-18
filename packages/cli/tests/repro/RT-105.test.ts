@@ -382,7 +382,7 @@ const PG_URL = process.env.KORA_PG_TEST_URL
 describe.skipIf(!PG_URL)('RT-105: kora migrate on a Postgres server store', () => {
 	test('add+remove field keeps the column types and the server keeps ingesting', async () => {
 		const requireServer = createRequire(resolve(cliRoot, '../server/package.json'))
-		const postgres = requireServer('postgres') as (
+		const postgres = (requireServer('postgres') as { default: unknown }).default as (
 			url: string,
 			options?: Record<string, unknown>,
 		) => { unsafe(query: string): Promise<unknown>; end(): Promise<void> }

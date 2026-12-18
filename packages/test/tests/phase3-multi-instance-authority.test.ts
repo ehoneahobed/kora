@@ -41,7 +41,10 @@ const serverRequire = createRequire(
 const pgSchemas: string[] = []
 
 function pgStore(name: string): PostgresServerStore {
-	const postgres = serverRequire('postgres') as (url: string, o?: object) => PgClient
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+		url: string,
+		o?: object,
+	) => PgClient
 	const { drizzle } = serverRequire('drizzle-orm/postgres-js') as {
 		drizzle: (client: PgClient) => ConstructorParameters<typeof PostgresServerStore>[0]
 	}
@@ -55,7 +58,10 @@ function pgStore(name: string): PostgresServerStore {
 
 afterAll(async () => {
 	if (!PG_URL || pgSchemas.length === 0) return
-	const postgres = serverRequire('postgres') as (url: string, o?: object) => PgClient
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+		url: string,
+		o?: object,
+	) => PgClient
 	const admin = postgres(PG_URL, { onnotice: () => {} })
 	for (const name of pgSchemas) await admin.unsafe(`DROP SCHEMA IF EXISTS ${name} CASCADE`)
 	await admin.end()
@@ -64,7 +70,10 @@ afterAll(async () => {
 describe.skipIf(!PG_URL)('authority across Postgres instances (prefix rule)', () => {
 	test('an instance started after the device connected wins server-authoritative fields on it', async () => {
 		const name = `kora_auth_mi_${process.pid}_${Date.now()}`
-		const postgres = serverRequire('postgres') as (url: string, o?: object) => PgClient
+		const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+			url: string,
+			o?: object,
+		) => PgClient
 		const admin = postgres(PG_URL as string, { onnotice: () => {} })
 		await admin.unsafe(`CREATE SCHEMA ${name}`)
 		await admin.end()

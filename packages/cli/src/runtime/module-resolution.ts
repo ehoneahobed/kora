@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 /** Stable Node resolution anchors that work in both ESM and CommonJS bundles. */
 export function runtimeResolutionAnchors(projectRoot?: string): string[] {
@@ -39,6 +40,22 @@ export function requireRuntimePackage(name: string, projectRoot?: string): unkno
 		}
 	}
 	throw new Error(errors.at(-1) ?? `Cannot resolve package "${name}"`)
+}
+
+/**
+ * Load a dependency that may be an ES module (such as `postgres` 4.x), resolved from the same
+ * runtime anchors as {@link requireRuntimePackage}. `require` of an ES module needs Node.js
+ * 20.19 or 22.12; `import()` works on every supported Node.js.
+ *
+ * @param name - The package to load
+ * @param projectRoot - The app, whose dependencies come first
+ * @returns The module namespace (a CommonJS package's exports are its `default`)
+ * @throws When the package cannot be resolved or loaded
+ */
+export async function importRuntimePackage(name: string, projectRoot?: string): Promise<unknown> {
+	const resolved = resolveRuntimePackageExport(name, projectRoot)
+	if (resolved === null) throw new Error(`Cannot resolve package "${name}"`)
+	return import(/* @vite-ignore */ pathToFileURL(resolved).href)
 }
 
 /** Find the installed CLI root, including when executing a packed binary. */

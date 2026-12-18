@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import postgresDriver from 'postgres'
 import { describe, expect, test } from 'vitest'
 import { PostgresUserStore } from './postgres-user-store'
 import { SqliteUserStore } from './sqlite-user-store'
@@ -27,7 +28,7 @@ if (PG_URL) {
 	factories.push([
 		'postgres',
 		async () => {
-			const postgres = require('postgres')
+			const postgres = postgresDriver
 			const admin = postgres(PG_URL, { max: 1, onnotice: () => {} })
 			const database = `kora_auth_pw_${Math.random().toString(16).slice(2, 10)}`
 			await admin.unsafe(`CREATE DATABASE ${database}`)

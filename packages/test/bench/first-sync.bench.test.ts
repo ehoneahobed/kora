@@ -111,7 +111,10 @@ async function createServerStore(): Promise<ServerStore> {
 		// Each run gets its own schema, dropped afterwards: a reused database never holds a
 		// previous run's log (which would inflate the measurement or collide on seeding).
 		const schema = `kora_bench_first_sync_${process.pid}_${Date.now().toString(36)}`
-		const postgres = serverRequire('postgres') as (url: string, options?: object) => PgAdmin
+		const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+			url: string,
+			options?: object,
+		) => PgAdmin
 		const admin = postgres(url, { max: 1, onnotice: () => {} })
 		await admin.unsafe(`CREATE SCHEMA ${schema}`)
 		await admin.end()
