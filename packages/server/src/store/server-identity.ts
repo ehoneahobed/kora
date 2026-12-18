@@ -8,10 +8,12 @@
  * - `deploymentId` is generated once per database and persisted in `kora_server_meta`,
  *   so every instance that shares the database (and every restart) belongs to one
  *   deployment.
- * - `instanceId` is distinct per running instance, so two instances never author the
- *   same `(nodeId, sequenceNumber)`: SQLite persists one (a SQLite database has one
- *   writer process), Postgres allocates a fresh one from a counter in the database on
- *   every start unless the operator configures a stable `instanceId` per instance.
+ * - `instanceId` is drawn at random on every process start (unless the operator
+ *   configures one), so no two runs ever author the same `(nodeId, sequenceNumber)`.
+ *   It is deliberately not kept in the database: a database restored from a backup
+ *   would hand the restarted server an id it already used after the backup point, and
+ *   the server would count that node's sequences up again from the restored vector,
+ *   re-issuing pairs that devices and peers already hold for different operations.
  *
  * Authority (`merge('server-authoritative')`) is the prefix rule: any operation whose
  * node id starts with {@link SERVER_NODE_PREFIX} is authoritative, on the server and on
@@ -39,10 +41,17 @@ export const SERVER_DEPLOYMENT_ID_KEY = 'server_deployment_id'
 /** `kora_server_meta` key: the deployment's derivation secret (hex), generated once. */
 export const SERVER_DERIVATION_SECRET_KEY = 'server_derivation_secret'
 
-/** `kora_server_meta` key: the persisted instance id of a single-writer (SQLite) database. */
+/**
+ * `kora_server_meta` key: the instance id SQLite databases persisted before every start drew
+ * a fresh one. No longer read or written; operations authored under it stay authoritative
+ * by the `kora:server:` prefix.
+ */
 export const SERVER_INSTANCE_ID_KEY = 'server_instance_id'
 
-/** `kora_server_meta` key: the counter Postgres instances draw their instance ids from. */
+/**
+ * `kora_server_meta` key: the counter Postgres instances drew their instance ids from before
+ * every start drew a random one. No longer read or written.
+ */
 export const SERVER_INSTANCE_COUNTER_KEY = 'server_instance_counter'
 
 /** `kora_server_meta` key: JSON array of legacy authoritative node ids. */
@@ -85,8 +94,10 @@ export interface ServerIdentityOptions {
 	nodeId?: string
 	/**
 	 * Stable id of this instance within the deployment (`[A-Za-z0-9._-]`, at most 64
-	 * characters). Must be distinct per running instance. SQLite persists one on its own;
-	 * Postgres allocates a new one per start when it is not configured.
+	 * characters). Must be distinct per running instance. Leave it unset: every start then
+	 * draws a fresh random id, which is what keeps a server restored from a backup from
+	 * reusing sequence numbers it handed out after that backup. If you do configure one,
+	 * change it whenever the database is restored from a backup.
 	 */
 	instanceId?: string
 	/**
@@ -255,6 +266,16 @@ export function isServerNodeId(nodeId: string): boolean {
 /** A new deployment id (UUID v7, so deployments sort by creation). */
 export function generateDeploymentId(): string {
 	return generateUUIDv7()
+}
+
+/**
+ * A fresh instance id for one process start: 96 random bits, hex encoded. Drawn outside the
+ * database on purpose (see the module comment), and wide enough that two starts never meet.
+ */
+export function generateInstanceId(): string {
+	const bytes = new Uint8Array(12)
+	globalThis.crypto.getRandomValues(bytes)
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 /** A new 256-bit derivation secret, hex encoded. */

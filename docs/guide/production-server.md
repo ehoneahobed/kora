@@ -123,9 +123,13 @@ corrections) under the node id `kora:server:<deploymentId>:<instanceId>`:
   database (`kora_server_meta`), shared by every instance that uses it. Server-derived operation ids
   (cascades, corrections) are keyed with that secret, so every instance derives the same id and no
   client can predict one.
-- The **instance id**: SQLite persists one (one database, one process). Postgres draws a fresh one
-  from a database counter at every start; set `instanceId` per instance for a stable one, and never
-  give two running instances the same id.
+- The **instance id** is drawn at random at every start, on SQLite and Postgres alike, and is not
+  stored in the database. A database restored from a backup therefore never hands the server an id it
+  already used after that backup (which would re-issue sequence numbers devices already hold). You may
+  set `instanceId` per instance for a stable one: never give two running instances the same id, and
+  change it whenever the database is restored from a backup. Each start that authors a write adds
+  one server entry to the version vector devices keep; restarts are cheap, but a server restarted
+  in a tight loop (a file watcher in development) grows that vector by one entry per run.
 - Every `kora:server:` node id is authoritative for `merge('server-authoritative')` fields on every
   replica. Node ids that wrote such fields before the upgrade are recorded once as legacy
   authoritative ids and advertised in the handshake, so earlier server decisions keep winning.

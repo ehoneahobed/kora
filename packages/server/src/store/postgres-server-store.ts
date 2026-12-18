@@ -180,7 +180,6 @@ import {
 	SERVER_DEPLOYMENT_ID_KEY,
 	SERVER_DERIVATION_SECRET_KEY,
 	SERVER_EVER_AUTHORITY_KEY,
-	SERVER_INSTANCE_COUNTER_KEY,
 	SERVER_LEGACY_AUTHORITY_KEY,
 	SERVER_LEGACY_SCAN_KEY,
 	SERVER_NODE_PREFIX,
@@ -191,6 +190,7 @@ import {
 	deriveKeyedServerOpId,
 	generateDeploymentId,
 	generateDerivationSecret,
+	generateInstanceId,
 	normalizeLegacyAuthorities,
 	parseIdentityOptions,
 	parseLegacyAuthorities,
@@ -562,16 +562,9 @@ export class PostgresServerStore implements ServerStore {
 			}
 			const deploymentId = await setOnce(SERVER_DEPLOYMENT_ID_KEY, generateDeploymentId())
 			const secret = await setOnce(SERVER_DERIVATION_SECRET_KEY, generateDerivationSecret())
-			let instanceId = configured.instanceId
-			if (instanceId === null) {
-				// Every process start draws a new instance id, so two running instances never
-				// share a node id (and never collide on its sequence numbers).
-				await setOnce(SERVER_INSTANCE_COUNTER_KEY, '0')
-				const next = (await tx.execute(
-					sql`UPDATE kora_server_meta SET value = ((value)::bigint + 1)::text WHERE key = ${SERVER_INSTANCE_COUNTER_KEY} RETURNING value`,
-				)) as unknown as { value: string }[]
-				instanceId = String(next[0]?.value ?? '1')
-			}
+			// A fresh id per start, drawn outside the database: a counter kept in the database
+			// is rolled back by a restore and would hand out ids already used after the backup.
+			const instanceId = configured.instanceId ?? generateInstanceId()
 			const nodeId = configured.verbatimNodeId ?? serverNodeIdFor(deploymentId, instanceId)
 
 			let legacy = parseLegacyAuthorities(await meta(SERVER_LEGACY_AUTHORITY_KEY))
@@ -3546,9 +3539,12 @@ export class PostgresServerStore implements ServerStore {
 
 		if (merge) {
 			const merged = await mergeBackupOperations(operations, (op) => this.applyRemoteOperation(op))
-			// Re-seed the sequence counter from the (possibly advanced) version vector,
-			// in case the merge restored operations on this node with higher numbers.
-			this.sequenceCounter = null
+			// Advance past any operation the merge restored on this node, never below a number
+			// this process already reserved (some may not be committed yet).
+			this.sequenceCounter = Math.max(
+				this.sequenceCounter ?? 0,
+				this.versionVector.get(this.nodeId) ?? 0,
+			)
 			return merged
 		}
 		// Access rules are out of force until the index is rebuilt (for good, with the
@@ -3665,13 +3661,19 @@ export class PostgresServerStore implements ServerStore {
 		// After the snapshots, so the restored operations are filed under their values.
 		this.kickDeliveryBackfill()
 
+		// The highest number this node handed out before the restore. The node id is drawn
+		// fresh at every start, so every pair under it was issued by this process: a backup
+		// that predates them must not count them out again (devices already hold them).
+		const issuedBeforeRestore = Math.max(
+			this.sequenceCounter ?? 0,
+			this.versionVector.get(this.nodeId) ?? 0,
+		)
 		// Rebuild in-memory version vector
 		this.versionVector.clear()
 		for (const [nid, seq] of versionVector) {
 			this.versionVector.set(nid, seq)
 		}
-		// Re-seed the sequence counter from the restored version vector.
-		this.sequenceCounter = null
+		this.sequenceCounter = Math.max(issuedBeforeRestore, this.versionVector.get(this.nodeId) ?? 0)
 
 		return { operationsRestored: operations.length, success: true }
 	}

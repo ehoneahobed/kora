@@ -296,12 +296,12 @@ await server.start()
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `filename` | `string` | `':memory:'` | Path to the SQLite database file. Use `':memory:'` for in-memory (testing only). |
-| `instanceId` | `string` | Persisted (`1`) | Instance id within the deployment. Leave unset: one SQLite database has one server process. |
+| `instanceId` | `string` | New per start | Instance id within the deployment. Leave unset: each start draws a fresh random one, so a database restored from a backup never reuses sequence numbers handed out after that backup. |
 | `nodeId` | `string` | | Deprecated. Leave unset. A value set before beta.13 is kept as a legacy server id (its earlier decisions keep their authority). |
 | `authoritativeNodeIds` | `string[]` | -- | Extra node ids whose writes win `merge('server-authoritative')` fields (for example a back-office service). An id listed once stays authoritative, on the server and on every device, until it is revoked: removing it from this list does not revoke it. |
 | `revokedAuthoritativeNodeIds` | `string[]` | -- | Explicit authoritative ids to revoke. They stop winning on the server, every handshake tells devices to drop them (devices re-fold the affected records), and they are never accepted as device node ids. Permanent: a revoked id cannot be configured as authoritative again. |
 
-The server authors its writes (route mutations, cascades, constraint corrections) under the node id `kora:server:<deploymentId>:<instanceId>`. Both parts are stored in the database (`kora_server_meta`) on first start, so the id survives restarts, and devices keep treating earlier server decisions as the server's.
+The server authors its writes (route mutations, cascades, constraint corrections) under the node id `kora:server:<deploymentId>:<instanceId>`. The deployment id is stored in the database (`kora_server_meta`) on first start; the instance id is drawn fresh at every start and never stored, so a restored database cannot hand the server an id it already used. Every `kora:server:` id stays authoritative, so devices keep treating earlier server decisions as the server's.
 
 ### PostgreSQL (Recommended for Production)
 
@@ -334,7 +334,7 @@ await server.start()
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `connectionString` | `string` | -- | PostgreSQL connection URL. Required. |
-| `instanceId` | `string` | New per start | Stable id of this instance within the deployment (`[A-Za-z0-9._-]`, at most 64 characters). It must be different on every running instance. Unset, each start draws a fresh one from a counter in the database. |
+| `instanceId` | `string` | New per start | Stable id of this instance within the deployment (`[A-Za-z0-9._-]`, at most 64 characters). It must be different on every running instance. Unset, each start draws a fresh random one (not stored in the database, so a restore cannot hand back an id already used). If you set one, change it whenever the database is restored from a backup. |
 | `nodeId` | `string` | | Deprecated. Leave unset. A value set before beta.13 is kept as a legacy server id. |
 | `authoritativeNodeIds` | `string[]` | -- | Extra node ids whose writes win `merge('server-authoritative')` fields (for example a back-office service). An id listed once stays authoritative, on the server and on every device, until it is revoked: removing it from this list does not revoke it. |
 | `revokedAuthoritativeNodeIds` | `string[]` | -- | Explicit authoritative ids to revoke. They stop winning on the server, every handshake tells devices to drop them (devices re-fold the affected records), and they are never accepted as device node ids. Permanent: a revoked id cannot be configured as authoritative again. |

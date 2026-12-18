@@ -191,21 +191,24 @@ describe('keyed server-derived ids (RT-64)', () => {
 })
 
 describe('SQLite: persisted identity (RT-62)', () => {
-	test('a restart keeps the node id, the secret and the authority list', async () => {
+	test('a restart keeps the deployment, the secret and the authority list, with a fresh instance', async () => {
 		const dir = mkdtempSync(join(tmpdir(), 'kora-identity-'))
 		const filename = join(dir, 'server.db')
 		try {
 			const first = createSqliteServerStore({ filename })
 			const id = first.getNodeId()
+			const deployment = id.split(':')[2]
 			const derived = await first.deriveServerOperationId('p', 'r', 't')
 			await first.close()
 			const second = createSqliteServerStore({ filename })
-			expect(second.getNodeId()).toBe(id)
+			// A fresh instance per start (a restored file must never hand an old id back).
+			expect(second.getNodeId()).not.toBe(id)
+			expect(second.getNodeId().split(':')[2]).toBe(deployment)
 			expect(await second.deriveServerOperationId('p', 'r', 't')).toBe(derived)
-			expect(second.getAuthoritativeNodeIds()).toEqual([id])
+			expect(second.getAuthoritativeNodeIds()).toEqual([second.getNodeId()])
 			await second.close()
 			const pinned = createSqliteServerStore({ filename, instanceId: 'blue' })
-			expect(pinned.getNodeId()).toBe(id.replace(/:1$/, ':blue'))
+			expect(pinned.getNodeId()).toBe(`kora:server:${deployment}:blue`)
 			// The other instance authored nothing, so it is not advertised.
 			expect(pinned.getAuthoritativeNodeIds()).toEqual([pinned.getNodeId()])
 			await pinned.close()

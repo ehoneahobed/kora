@@ -181,7 +181,6 @@ import {
 	SERVER_DEPLOYMENT_ID_KEY,
 	SERVER_DERIVATION_SECRET_KEY,
 	SERVER_EVER_AUTHORITY_KEY,
-	SERVER_INSTANCE_ID_KEY,
 	SERVER_LEGACY_AUTHORITY_KEY,
 	SERVER_LEGACY_SCAN_KEY,
 	SERVER_NODE_PREFIX,
@@ -191,6 +190,7 @@ import {
 	deriveKeyedServerOpId,
 	generateDeploymentId,
 	generateDerivationSecret,
+	generateInstanceId,
 	normalizeLegacyAuthorities,
 	parseIdentityOptions,
 	parseLegacyAuthorities,
@@ -546,8 +546,9 @@ export class SqliteServerStore implements ServerStore {
 		return this.db.transaction((tx) => {
 			const deploymentId = setOnce(tx, SERVER_DEPLOYMENT_ID_KEY, generateDeploymentId())
 			const secret = setOnce(tx, SERVER_DERIVATION_SECRET_KEY, generateDerivationSecret())
-			// One SQLite database has one writer process, so one persisted instance id.
-			const instanceId = configured.instanceId ?? setOnce(tx, SERVER_INSTANCE_ID_KEY, '1')
+			// A fresh id per start, never one kept in the database: a restored file would
+			// otherwise hand back an id already used after the backup (server-identity.ts).
+			const instanceId = configured.instanceId ?? generateInstanceId()
 			const nodeId = configured.verbatimNodeId ?? serverNodeIdFor(deploymentId, instanceId)
 
 			let legacy = parseLegacyAuthorities(meta(tx, SERVER_LEGACY_AUTHORITY_KEY))

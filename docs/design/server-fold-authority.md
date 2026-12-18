@@ -34,9 +34,9 @@ every node id in the reserved `kora:server:` namespace (the prefix rule) plus th
 explicit legacy ids. Every server-authored operation's node id is
 `kora:server:<deploymentId>:<instanceId>`: the deployment id is persisted in
 `kora_server_meta` on first start and shared by every instance of the database; the
-instance id is persisted (SQLite) or drawn per start from a database counter
-(Postgres, unless configured), so no two instances share a node id or its sequence
-numbers. When a database that predates per-instance server ids first starts, the store records every node id whose
+instance id is drawn at random per start, outside the database (unless configured),
+so no two instances or runs share a node id or its sequence numbers, and a restored
+database cannot hand back an id used after its backup point. When a database that predates per-instance server ids first starts, the store records every node id whose
 operations hold authority class 1 in a stored fold state (decisions folded under an
 earlier, per-process server id), plus a configured plain `nodeId`, as legacy
 authoritative ids; the fold plan fingerprint covers them. `KoraSyncServer.authoritativeNodeIds`
