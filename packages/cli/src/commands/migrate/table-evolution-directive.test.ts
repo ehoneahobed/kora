@@ -222,7 +222,7 @@ describe('evolve-table directive (RT-105)', () => {
 		'--apply on Postgres keeps server column types and converts kinds',
 		async () => {
 			const requireFromServer = createRequire(resolve(__dirname, '../../../../server/package.json'))
-			const postgres = requireFromServer('postgres') as (
+			const postgres = (requireFromServer('postgres') as { default: unknown }).default as (
 				url: string,
 				options?: Record<string, unknown>,
 			) => {

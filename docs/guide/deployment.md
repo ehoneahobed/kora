@@ -685,7 +685,7 @@ const store = createSqliteServerStore({ filename: './kora-server.db' })
 **PostgreSQL** (recommended for production):
 
 ```bash
-pnpm add postgres
+pnpm add postgres@^4.3.0
 ```
 
 ```typescript

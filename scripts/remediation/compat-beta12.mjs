@@ -450,7 +450,9 @@ async function serverStoreFor(pkg, kind, dir, name) {
 }
 
 async function resetPg() {
-	const postgres = createRequire(join(here, 'packages/server/package.json'))('postgres')
+	// postgres.js 4 is an ES module: `require` returns its namespace, whose `default` is the client.
+	const loaded = createRequire(join(here, 'packages/server/package.json'))('postgres')
+	const postgres = typeof loaded === 'function' ? loaded : loaded.default
 	const sql = postgres(PG_URL, { onnotice: () => {} })
 	await sql.unsafe('DROP SCHEMA public CASCADE; CREATE SCHEMA public;')
 	await sql.end()

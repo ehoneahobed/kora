@@ -212,7 +212,7 @@ describe('relax-value-domain migration directive (RT-101)', () => {
 		'--apply on Postgres drops a single-value enum CHECK, with and without `enums` (RT-108)',
 		async () => {
 			const requireFromServer = createRequire(resolve(__dirname, '../../../../server/package.json'))
-			const postgres = requireFromServer('postgres') as (
+			const postgres = (requireFromServer('postgres') as { default: unknown }).default as (
 				url: string,
 				options?: { max?: number; onnotice?: () => void },
 			) => {
@@ -263,7 +263,7 @@ describe('relax-value-domain migration directive (RT-101)', () => {
 
 	test.skipIf(!pgUrl)('--apply on Postgres drops the enum CHECK and NOT NULL', async () => {
 		const requireFromServer = createRequire(resolve(__dirname, '../../../../server/package.json'))
-		const postgres = requireFromServer('postgres') as (
+		const postgres = (requireFromServer('postgres') as { default: unknown }).default as (
 			url: string,
 			options?: { max?: number; onnotice?: () => void },
 		) => {

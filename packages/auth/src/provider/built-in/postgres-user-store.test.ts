@@ -1,4 +1,4 @@
-import { createRequire } from 'node:module'
+import postgresDriver from 'postgres'
 import { describe, expect, it, vi } from 'vitest'
 import { PostgresUserStore } from './postgres-user-store'
 
@@ -15,7 +15,6 @@ function stubClient(): Client & { end: ReturnType<typeof vi.fn> } {
 }
 
 const PG_URL = process.env.KORA_PG_TEST_URL
-const require = createRequire(import.meta.url)
 
 describe('PostgresUserStore.close (F11)', () => {
 	it('ends a client the store owns, once', async () => {
@@ -36,7 +35,7 @@ describe('PostgresUserStore.close (F11)', () => {
 
 	it.skipIf(!PG_URL)('releases the connections of a store that owns its client', async () => {
 		// What createPostgresUserStore builds (its dynamic import does not run under Vitest).
-		const postgres = require('postgres') as (url: string) => Client
+		const postgres = postgresDriver as unknown as (url: string) => Client
 		const store = new PostgresUserStore(postgres(PG_URL as string), { ownsClient: true })
 		expect(await store.findByEmail('nobody@example.com')).toBeNull()
 		await store.close()

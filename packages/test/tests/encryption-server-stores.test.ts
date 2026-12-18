@@ -77,7 +77,7 @@ interface PgClient {
 const serverRequire = createRequire(
 	createRequire(import.meta.url).resolve('@korajs/server/package.json'),
 )
-const postgres = serverRequire('postgres') as (
+const postgres = (serverRequire('postgres') as { default: unknown }).default as (
 	url: string,
 	options?: Record<string, unknown>,
 ) => PgClient

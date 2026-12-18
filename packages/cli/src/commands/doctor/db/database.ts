@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
 import { KoraError } from '@korajs/core'
-import { requireRuntimePackage } from '../../../runtime/module-resolution'
+import { importRuntimePackage, requireRuntimePackage } from '../../../runtime/module-resolution'
 
 /** SQL dialect of a database `kora doctor --db` inspects. */
 export type DoctorDialect = 'postgres' | 'sqlite'
@@ -160,6 +160,31 @@ function loadDriver(name: string, projectRoot: string): unknown {
 	}
 }
 
+/**
+ * Load `postgres` from the app, else from the CLI's own install. postgres.js 4 is an ES module,
+ * so it is imported, not required.
+ */
+async function loadPostgresDriver(projectRoot: string): Promise<PostgresFactory> {
+	let loaded: unknown
+	try {
+		loaded = await importRuntimePackage('postgres', projectRoot)
+	} catch {
+		throw new DoctorDatabaseError(
+			'kora doctor --db needs the "postgres" package to read this database. Install it in the app (pnpm add -D postgres).',
+			{ package: 'postgres' },
+		)
+	}
+	const factory =
+		typeof loaded === 'function' ? loaded : (loaded as { default?: unknown } | null)?.default
+	if (typeof factory !== 'function') {
+		throw new DoctorDatabaseError(
+			'kora doctor --db could not load the "postgres" package: it exports no client function.',
+			{ package: 'postgres' },
+		)
+	}
+	return factory as PostgresFactory
+}
+
 /** Convert `?` placeholders to Postgres `$n` (the doctor's SQL never has `?` in literals). */
 function toPostgresPlaceholders(sql: string): string {
 	let n = 0
@@ -184,10 +209,7 @@ export async function withDoctorDatabase<T>(
 	work: (db: DoctorDatabase) => Promise<T>,
 ): Promise<T> {
 	if (target.dialect === 'postgres') {
-		const loaded = loadDriver('postgres', projectRoot) as
-			| PostgresFactory
-			| { default: PostgresFactory }
-		const factory = typeof loaded === 'function' ? loaded : loaded.default
+		const factory = await loadPostgresDriver(projectRoot)
 		const client = factory(target.location, {
 			max: 1,
 			onnotice: () => {},

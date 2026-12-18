@@ -37,7 +37,10 @@ const serverRequire = createRequire(
 const schemas: string[] = []
 
 async function pgStore(): Promise<PostgresServerStore> {
-	const postgres = serverRequire('postgres') as (url: string, o?: object) => PgClient
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+		url: string,
+		o?: object,
+	) => PgClient
 	const { drizzle } = serverRequire('drizzle-orm/postgres-js') as {
 		drizzle: (client: PgClient) => ConstructorParameters<typeof PostgresServerStore>[0]
 	}
@@ -57,7 +60,10 @@ async function pgStore(): Promise<PostgresServerStore> {
 
 afterAll(async () => {
 	if (!PG_URL) return
-	const postgres = serverRequire('postgres') as (url: string, o?: object) => PgClient
+	const postgres = (serverRequire('postgres') as { default: unknown }).default as (
+		url: string,
+		o?: object,
+	) => PgClient
 	const admin = postgres(PG_URL, { onnotice: () => {} })
 	for (const name of schemas) await admin.unsafe(`DROP SCHEMA IF EXISTS ${name} CASCADE`)
 	await admin.end()

@@ -298,7 +298,7 @@ export const deployCommand = defineCommand({
 				nativeDependencies: {
 					'better-sqlite3': '^12.8.0',
 					'drizzle-orm': '^0.45.2',
-					postgres: '^3.4.0',
+					postgres: '^4.3.0',
 				},
 			})
 		if (!cloud) await writeDockerIgnoreArtifact(deployDirectory)

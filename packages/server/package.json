@@ -52,7 +52,7 @@
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "postgres": "^3.4.0"
+    "postgres": "^4.3.0"
   },
   "peerDependenciesMeta": {
     "postgres": {

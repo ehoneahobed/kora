@@ -395,7 +395,9 @@ async function runOne(spec) {
 			dir,
 		}
 	} else {
-		const pgModule = createRequire(join(here, 'packages/server/package.json'))('postgres')
+		// postgres.js 4 is an ES module: `require` returns its namespace, whose `default` is the client.
+		const pgLoaded = createRequire(join(here, 'packages/server/package.json'))('postgres')
+		const pgModule = typeof pgLoaded === 'function' ? pgLoaded : pgLoaded.default
 		const dbName = `kora_compat_auth_${process.pid}_${Math.floor(Math.random() * 1e6)}`
 		const admin = pgModule(process.env.KORA_PG_TEST_URL, { max: 1, onnotice: () => {} })
 		await admin.unsafe(`CREATE DATABASE ${dbName}`)
