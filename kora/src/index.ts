@@ -23,6 +23,24 @@ export {
 } from '@korajs/store'
 export type { InstantUpdatesOptions, WriteDurabilityState, WriteOptions } from '@korajs/store'
 
+// === Outbox (deliver records to systems outside Kora: docs/guide/outbox.md) ===
+export {
+	createOutboxSender,
+	defaultOutboxBackoff,
+	outboxCollectionFrom,
+	outboxFields,
+	outboxIndexes,
+} from '@korajs/store'
+export type {
+	OutboxCollection,
+	OutboxEntry,
+	OutboxResult,
+	OutboxRunSummary,
+	OutboxSender,
+	OutboxSenderOptions,
+	OutboxState,
+} from '@korajs/store'
+
 // === App types ===
 export type {
 	AdapterType,

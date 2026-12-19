@@ -139,6 +139,24 @@ export {
 	serializeVersionVectorToMeta,
 } from './sync/sync-state'
 
+// === Outbox (deliver records to systems outside Kora, at least once) ===
+export {
+	createOutboxSender,
+	defaultOutboxBackoff,
+	outboxCollectionFrom,
+	outboxFields,
+	outboxIndexes,
+} from './outbox/outbox'
+export type {
+	OutboxCollection,
+	OutboxEntry,
+	OutboxResult,
+	OutboxRunSummary,
+	OutboxSender,
+	OutboxSenderOptions,
+	OutboxState,
+} from './outbox/outbox'
+
 // === Store ===
 export { Store } from './store/store'
 export type { CollectionAccessor } from './store/store'
