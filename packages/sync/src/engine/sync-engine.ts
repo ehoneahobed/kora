@@ -7695,6 +7695,10 @@ export class SyncEngine {
 				// A listener must never break a state transition.
 			}
 		}
+		// The status is read from the state: a transition that no event announces (a schema
+		// or clock block that moves the engine to 'error' after its event) must still reach
+		// status subscribers, or they keep showing the state before it.
+		this.notifyStatusChange()
 		if (newState === 'syncing' && previous === 'handshaking') {
 			// A handshake was accepted (a connect or a reconnect): the blob channel can carry
 			// requests again, so pending pulls are re-sent. In a microtask, so no re-send

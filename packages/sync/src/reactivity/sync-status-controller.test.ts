@@ -27,6 +27,30 @@ describe('createSyncStatusController', () => {
 		controller.destroy()
 	})
 
+	test('follows the engine’s own change signal, not only events', () => {
+		let status = createStatus({ status: 'syncing' })
+		const changeListeners = new Set<() => void>()
+		const events: KoraEventEmitter = { on: () => () => {}, off: () => {}, emit: () => {} }
+		const controller = createSyncStatusController({
+			syncEngine: {
+				getStatus: () => status,
+				onStatusChange: (listener) => {
+					changeListeners.add(listener)
+					return () => changeListeners.delete(listener)
+				},
+			},
+			subscribeSyncStatus: null,
+			events,
+		})
+		const seen = vi.fn()
+		controller.subscribe(seen)
+		status = createStatus({ status: 'schema-mismatch' })
+		for (const listener of changeListeners) listener()
+		expect(controller.getSnapshot().status).toBe('schema-mismatch')
+		controller.destroy()
+		expect(changeListeners.size).toBe(0)
+	})
+
 	test('uses subscribeSyncStatus bridge when provided', () => {
 		const listeners: Array<(status: SyncStatusInfo) => void> = []
 		const controller = createSyncStatusController({

@@ -94,9 +94,16 @@ const SYNC_STATUS_EVENT_TYPES = [
 	'sync:local-node',
 ] as const satisfies readonly KoraEventType[]
 
+/** What the controller reads: the engine's status, and (when it offers it) a change signal. */
+interface StatusSource {
+	getStatus(): SyncStatusInfo
+	/** Changes no event announces (a state transition, an ack lowering the pending count). */
+	onStatusChange?(listener: () => void): () => void
+}
+
 export interface SyncStatusControllerOptions {
-	syncEngine?: { getStatus(): SyncStatusInfo } | null
-	getSyncEngine?: () => { getStatus(): SyncStatusInfo } | null
+	syncEngine?: StatusSource | null
+	getSyncEngine?: () => StatusSource | null
 	subscribeSyncStatus: ((listener: (status: SyncStatusInfo) => void) => () => void) | null
 	events: KoraEventEmitter | null
 }
@@ -119,7 +126,7 @@ export function createSyncStatusController(
 	const listeners = new Set<() => void>()
 	let cleanup: (() => void) | null = null
 
-	const resolveEngine = (): { getStatus(): SyncStatusInfo } | null => {
+	const resolveEngine = (): StatusSource | null => {
 		return options.getSyncEngine?.() ?? options.syncEngine ?? null
 	}
 
@@ -160,6 +167,9 @@ export function createSyncStatusController(
 
 		if (options.events) {
 			const unsubs = SYNC_STATUS_EVENT_TYPES.map((type) => options.events?.on(type, refresh))
+			// Events alone miss changes no event announces (an event emitted before the state
+			// it reports, a block entered after it): follow the engine's own signal too.
+			unsubs.push(resolveEngine()?.onStatusChange?.(refresh))
 			refresh()
 			cleanup = () => {
 				for (const unsub of unsubs) {
