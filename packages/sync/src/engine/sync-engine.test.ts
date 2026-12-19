@@ -10,6 +10,7 @@ import type {
 	OperationBatchMessage,
 } from '../protocol/messages'
 import { JsonMessageSerializer } from '../protocol/serializer'
+import { createSyncStatusController } from '../reactivity/sync-status-controller'
 import { type MemoryTransport, createMemoryTransportPair } from '../transport/memory-transport'
 import type {
 	SyncTransport,
@@ -258,6 +259,30 @@ describe('SyncEngine clock integrity', () => {
 		expect(skew).not.toBeNull()
 		expect(Math.abs((skew ?? 0) - 5_000)).toBeLessThan(2_000)
 		expect(engine.getStatus().clockSkewMs).toBe(skew)
+		await engine.stop()
+	})
+
+	test('a status subscriber driven by events sees a fast-clock block', async () => {
+		const { client, server } = createMemoryTransportPair()
+		setupServerResponder(server, { serverTime: Date.now() - 5 * 60_000 })
+		const emitter = createMockEmitter()
+		const engine = new SyncEngine({
+			transport: client,
+			store: createMockStore(),
+			config: { url: 'ws://test' },
+			emitter,
+		})
+		// What React's useSyncStatus does: re-read the status on sync events.
+		const controller = createSyncStatusController({
+			syncEngine: engine,
+			subscribeSyncStatus: null,
+			events: emitter,
+		})
+		await engine.start()
+		await new Promise((resolve) => setTimeout(resolve, 10))
+
+		expect(controller.getSnapshot().status).toBe('clock-error')
+		controller.destroy()
 		await engine.stop()
 	})
 
@@ -672,6 +697,33 @@ describe('SyncEngine state transitions', () => {
 		await new Promise((resolve) => setTimeout(resolve, 10))
 		expect(engine.isSchemaBlocked()).toBe(true)
 		expect(engine.getState()).toBe('error')
+	})
+
+	test('a status subscriber driven by events sees a schema block', async () => {
+		const { client, server } = createMemoryTransportPair()
+		const emitter = createMockEmitter()
+		setupServerResponder(server, {
+			accept: false,
+			rejectReason: 'SCHEMA_MISMATCH: client schema version 99 not in supported range [1, 1]',
+		})
+		const engine = new SyncEngine({
+			transport: client,
+			store: createMockStore(),
+			config: { url: 'ws://test', schemaVersion: 99 },
+			emitter,
+		})
+		// What React's useSyncStatus does: re-read the status on sync events.
+		const controller = createSyncStatusController({
+			syncEngine: engine,
+			subscribeSyncStatus: null,
+			events: emitter,
+		})
+
+		await engine.start()
+		await new Promise((resolve) => setTimeout(resolve, 10))
+
+		expect(controller.getSnapshot().status).toBe('schema-mismatch')
+		controller.destroy()
 	})
 
 	test('strictHandshake waits for delta batch ACKs before streaming', async () => {

@@ -2752,7 +2752,7 @@ export class SyncEngine {
 	 * by server ingest beyond 60s). Positive skew = slow (accepted but surfaced).
 	 * Zero developer work required: the result flows into sync status and events.
 	 */
-	private evaluateClockSkew(serverTime: number): void {
+	private evaluateClockSkew(serverTime: number): KoraEvent & { type: 'sync:clock-skew' } {
 		const skewMs = serverTime - Date.now()
 		this.clockSkewMs = skewMs
 		// The replica's clock validates the staged stream: it needs the offset the live clock gets.
@@ -2765,7 +2765,15 @@ export class SyncEngine {
 		} else if (skewMs > SLOW_WARN_MS) {
 			severity = 'slow-warning'
 		}
-		this.emitter?.emit({ type: 'sync:clock-skew', skewMs, severity, source: 'handshake' })
+		// Returned, not emitted: the caller announces it once the engine is in the state it
+		// reports (a block moves the engine to 'error' first, so a status read on the event
+		// sees 'clock-error', not the handshake still in progress).
+		const event = {
+			type: 'sync:clock-skew' as const,
+			skewMs,
+			severity,
+			source: 'handshake' as const,
+		}
 		if (severity === 'fast-blocked') {
 			this.clockBlocked = true
 		} else {
@@ -2775,6 +2783,7 @@ export class SyncEngine {
 			// longer applies and must not require a manual clearClockBlock().
 			this.clockBlocked = false
 		}
+		return event
 	}
 
 	private async handleHandshakeResponse(msg: HandshakeResponseMessage): Promise<void> {
@@ -2791,13 +2800,15 @@ export class SyncEngine {
 		this.clearDeviceStatusTimer()
 
 		if (typeof msg.serverTime === 'number') {
-			this.evaluateClockSkew(msg.serverTime)
+			const skew = this.evaluateClockSkew(msg.serverTime)
 			if (this.clockBlocked) {
 				this.metricsCollector.updateStatus('error')
 				this.transitionTo('error')
+				this.emitter?.emit(skew)
 				void this.transport.disconnect()
 				return
 			}
+			this.emitter?.emit(skew)
 		}
 
 		if (msg.accepted) {
@@ -2820,6 +2831,10 @@ export class SyncEngine {
 				this.schemaBlocked = true
 				const supportedMin = msg.supportedSchemaMin ?? msg.schemaVersion
 				const supportedMax = msg.supportedSchemaMax ?? msg.schemaVersion
+				// Blocked first, then announced: a status read on the event (useSyncStatus re-reads
+				// on sync events) must see 'schema-mismatch', not the handshake still in progress.
+				this.metricsCollector.updateStatus('error')
+				this.transitionTo('error')
 				this.emitter?.emit({
 					type: 'sync:schema-mismatch',
 					clientSchemaVersion: this.config.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
@@ -2828,8 +2843,6 @@ export class SyncEngine {
 					supportedMax,
 					reason,
 				})
-				this.metricsCollector.updateStatus('error')
-				this.transitionTo('error')
 				void this.transport.disconnect()
 				return
 			}
