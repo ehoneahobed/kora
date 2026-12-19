@@ -1,5 +1,12 @@
 # @korajs/svelte
 
+## 1.0.0-beta.16
+
+### Patch Changes
+
+- Updated dependencies [df73be3]
+  - @korajs/store@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes

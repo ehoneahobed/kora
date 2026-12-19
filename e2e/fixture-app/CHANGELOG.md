@@ -1,5 +1,14 @@
 # kora-e2e-fixture
 
+## 0.1.9-beta.6
+
+### Patch Changes
+
+- Updated dependencies [df73be3]
+  - @korajs/store@1.0.0-beta.16
+  - korajs@1.0.0-beta.16
+  - @korajs/react@1.0.0-beta.16
+
 ## 0.1.9-beta.5
 
 ### Patch Changes

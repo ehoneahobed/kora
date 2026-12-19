@@ -1,5 +1,16 @@
 # kora-full-stack
 
+## 0.0.5-beta.6
+
+### Patch Changes
+
+- Updated dependencies [df73be3]
+- Updated dependencies [7bbb7e9]
+  - @korajs/store@1.0.0-beta.16
+  - korajs@1.0.0-beta.16
+  - @korajs/auth@1.0.0-beta.16
+  - @korajs/react@1.0.0-beta.16
+
 ## 0.0.5-beta.5
 
 ### Patch Changes
