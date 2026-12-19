@@ -1,6 +1,6 @@
 {
   "name": "@korajs/spaces",
-  "version": "1.0.0-beta.15",
+  "version": "1.0.0-beta.16",
   "description": "Sharing for Kora.js apps: email invitations, roles, members and ownership on top of access rules",
   "type": "module",
   "main": "./dist/index.cjs",

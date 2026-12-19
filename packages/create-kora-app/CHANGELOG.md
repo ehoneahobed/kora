@@ -1,5 +1,12 @@
 # create-kora-app
 
+## 0.1.25-beta.15
+
+### Patch Changes
+
+- Updated dependencies [7bbb7e9]
+  - @korajs/cli@1.0.0-beta.16
+
 ## 0.1.25-beta.14
 
 ### Patch Changes

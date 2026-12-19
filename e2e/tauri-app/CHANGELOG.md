@@ -1,5 +1,13 @@
 # kora-e2e-tauri-app
 
+## 0.0.1-beta.1
+
+### Patch Changes
+
+- Updated dependencies [df73be3]
+  - korajs@1.0.0-beta.16
+  - @korajs/tauri@0.5.0-beta.14
+
 ## 0.0.1-beta.0
 
 ### Patch Changes
