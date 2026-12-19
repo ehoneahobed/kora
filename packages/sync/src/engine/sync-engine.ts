@@ -2820,6 +2820,10 @@ export class SyncEngine {
 				this.schemaBlocked = true
 				const supportedMin = msg.supportedSchemaMin ?? msg.schemaVersion
 				const supportedMax = msg.supportedSchemaMax ?? msg.schemaVersion
+				// Blocked first, then announced: a status read on the event (useSyncStatus re-reads
+				// on sync events) must see 'schema-mismatch', not the handshake still in progress.
+				this.metricsCollector.updateStatus('error')
+				this.transitionTo('error')
 				this.emitter?.emit({
 					type: 'sync:schema-mismatch',
 					clientSchemaVersion: this.config.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
@@ -2828,8 +2832,6 @@ export class SyncEngine {
 					supportedMax,
 					reason,
 				})
-				this.metricsCollector.updateStatus('error')
-				this.transitionTo('error')
 				void this.transport.disconnect()
 				return
 			}
@@ -7695,10 +7697,6 @@ export class SyncEngine {
 				// A listener must never break a state transition.
 			}
 		}
-		// The status is read from the state: a transition that no event announces (a schema
-		// or clock block that moves the engine to 'error' after its event) must still reach
-		// status subscribers, or they keep showing the state before it.
-		this.notifyStatusChange()
 		if (newState === 'syncing' && previous === 'handshaking') {
 			// A handshake was accepted (a connect or a reconnect): the blob channel can carry
 			// requests again, so pending pulls are re-sent. In a microtask, so no re-send

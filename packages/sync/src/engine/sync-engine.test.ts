@@ -675,7 +675,7 @@ describe('SyncEngine state transitions', () => {
 		expect(engine.getState()).toBe('error')
 	})
 
-	test('a status subscriber driven by events sees a schema block (the event comes before the block)', async () => {
+	test('a status subscriber driven by events sees a schema block', async () => {
 		const { client, server } = createMemoryTransportPair()
 		const emitter = createMockEmitter()
 		setupServerResponder(server, {
@@ -688,7 +688,7 @@ describe('SyncEngine state transitions', () => {
 			config: { url: 'ws://test', schemaVersion: 99 },
 			emitter,
 		})
-		// What React's useSyncStatus does: re-read the status on sync events (and the engine's signal).
+		// What React's useSyncStatus does: re-read the status on sync events.
 		const controller = createSyncStatusController({
 			syncEngine: engine,
 			subscribeSyncStatus: null,
