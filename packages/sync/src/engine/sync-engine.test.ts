@@ -262,6 +262,26 @@ describe('SyncEngine clock integrity', () => {
 		await engine.stop()
 	})
 
+	test('a status subscriber driven by events sees a fast-clock block', async () => {
+		const { client, server } = createMemoryTransportPair()
+		setupServerResponder(server, { serverTime: Date.now() - 5 * 60_000 })
+		const emitter = createMockEmitter()
+		const engine = new SyncEngine({
+			transport: client,
+			store: createMockStore(),
+			config: { url: 'ws://test' },
+			emitter,
+		})
+		// What React's useSyncStatus does: re-read the status on sync events.
+		const controller = createSyncStatusController({ syncEngine: engine, subscribeSyncStatus: null, events: emitter })
+		await engine.start()
+		await new Promise((resolve) => setTimeout(resolve, 10))
+
+		expect(controller.getSnapshot().status).toBe('clock-error')
+		controller.destroy()
+		await engine.stop()
+	})
+
 	test('blocks sync with clock-error status when the device clock is fast', async () => {
 		const { client, server } = createMemoryTransportPair()
 		// Server reports time 5 minutes BEHIND local: local clock is fast.
