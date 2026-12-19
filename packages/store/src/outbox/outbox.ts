@@ -7,48 +7,66 @@ import { t } from '@korajs/core'
  * Each entry is an ordinary synced record, written in the same mutation as the record it is about,
  * so the two can't exist apart, and it survives being offline, a restart or a move. A sender
  * (createOutboxSender) runs where the app decides, on its server or on a device with no server, and
- * is the only writer of an entry's state:
+ * is the only writer of an entry's delivery fields:
  *
  *   queued → sending → accepted (response kept) | rejected (reason kept)
  *      ↑________|  a failed attempt goes back to queued, to be retried with backoff
  *
- * Run exactly one sender per outbox: on the authority that owns the data (a hub, or a cell holding
- * the tenant's lease). Each claim is also recorded on the entry with a lease, so a sender that
- * restarts, or a second one started by mistake, leaves an entry another holds alone until its lease
- * runs out. An entry found `sending` past its lease may or may not have reached the other system:
- * the sender asks `status` (when given) before sending it again, and every attempt carries the
- * entry's stable `key` so the other system can refuse a duplicate.
+ * Run exactly one sender per outbox, on the authority that owns the data (a sync server, or a
+ * device with no server). The lease recorded on each claim is a guard, not a lock: it keeps a
+ * restarted sender off an entry the old process may still be sending, but it is a read then a
+ * write, and replicas merge it last-writer-wins, so two senders running at once can both send.
+ * Delivery is therefore at least once. Exactly once needs the other system to refuse a second
+ * delivery of the entry's `key`, which every attempt carries; and once an entry may have reached
+ * the other system, the sender asks `status` (when given) before sending it again.
+ *
+ * Settling is final across replicas: `settledAt` merges by maximum, and an entry with it set is
+ * never sent again whatever its `state` says after a merge.
  *
  * Kora has no knowledge of any external system: `send` and `status` are the app's.
  */
 
+/** Where an entry is in its delivery. */
 export type OutboxState = 'queued' | 'sending' | 'accepted' | 'rejected'
 
-/** The fields an outbox collection needs. Add your own payload fields beside them. */
+/** How long a claim lasts by default (ms). */
+export const DEFAULT_OUTBOX_LEASE_MS = 120_000
+/** Most entries tried in one run by default. */
+export const DEFAULT_OUTBOX_BATCH_SIZE = 50
+
+/**
+ * The fields an outbox collection needs. Add your own payload fields beside them. Only the sender
+ * writes `state`, `attempts`, `nextAttemptAt`, the lease, `responseJson`, `lastError`, `sentAt`
+ * and `settledAt`; the app writes `key`, `subjectId` and its payload, once, when it makes the entry.
+ */
 export const outboxFields = {
 	/** Stable idempotency key: the same for every attempt at this entry. */
 	key: t.string(),
 	/** What the entry is about (for example a sale's id), so an app can find its entry. */
 	subjectId: t.string(),
 	state: t.enum(['queued', 'sending', 'accepted', 'rejected']).default('queued'),
-	attempts: t.number().default(0),
+	/** Attempts made so far (merges by maximum: a count never goes back). */
+	attempts: t.number().default(0).merge('max'),
 	/** When the entry may next be tried (ms). */
 	nextAttemptAt: t.number().default(0),
-	/** Who holds the entry while sending, and until when. */
+	/** Who holds the entry while sending, and until when (the holder's clock, ms). */
 	leaseHolder: t.string().optional(),
 	leaseUntil: t.number().optional(),
 	/** The other system's answer (JSON), once accepted. */
 	responseJson: t.string().optional(),
 	/** Why it was rejected, or why the last attempt failed. */
 	lastError: t.string().optional(),
+	/** When the last attempt was sent (not when a status check ran). */
 	sentAt: t.number().optional(),
-	settledAt: t.number().optional(),
+	/** When it was accepted or rejected: set once, merges by maximum, and makes the entry final. */
+	settledAt: t.number().optional().merge('max'),
 	createdAt: t.timestamp().auto(),
 }
 
 /** Indexes an outbox collection should declare. */
 export const outboxIndexes = ['key', 'subjectId', 'state', 'nextAttemptAt'] as const
 
+/** An outbox entry as the sender sees it, with the app's payload fields. */
 export interface OutboxEntry {
 	id: string
 	key: string
@@ -58,6 +76,7 @@ export interface OutboxEntry {
 	nextAttemptAt: number
 	leaseHolder?: string | null
 	leaseUntil?: number | null
+	settledAt?: number | null
 	createdAt?: number | null
 	[field: string]: unknown
 }
@@ -72,39 +91,62 @@ export type OutboxResult =
 export interface OutboxCollection {
 	/** Entries in these states (any order). */
 	list(states: readonly OutboxState[]): Promise<OutboxEntry[]>
+	/** One entry as stored now (null: gone). Used to confirm a claim and a lease before settling. */
+	get(id: string): Promise<OutboxEntry | null>
 	update(id: string, data: Record<string, unknown>): Promise<unknown>
 }
 
+/** Options for {@link createOutboxSender}. */
 export interface OutboxSenderOptions {
 	entries: OutboxCollection
-	/** Deliver one entry. Throwing counts as `retry`. */
+	/** Deliver one entry, passing its `key` to the other system. Throwing counts as `retry`. */
 	send: (entry: OutboxEntry) => Promise<OutboxResult>
-	/** Ask the other system what became of an entry that may have been sent (null: unknown, send it). */
+	/**
+	 * Ask the other system what became of an entry that may already have reached it (after a
+	 * crash, a timeout or a failed attempt). null: it never arrived, so send it.
+	 */
 	status?: (entry: OutboxEntry) => Promise<OutboxResult | null>
-	/** This sender's name, recorded on entries it holds (for example the server's node id). */
+	/**
+	 * This sender's name (for example the server's node id). A random suffix is added per instance,
+	 * so a restarted process never takes over its predecessor's claims before their lease runs out.
+	 */
 	holder: string
-	/** How long a claim lasts (ms). Default 2 minutes. */
+	/** How long a claim lasts (ms). Default {@link DEFAULT_OUTBOX_LEASE_MS}. */
 	leaseMs?: number
-	/** Wait before attempt n+1 after n failures (ms). Default: 5 s doubling to 15 min. */
+	/** Longest one `send` or `status` call may take (ms); then it counts as `retry`. Default half the lease. */
+	callTimeoutMs?: number
+	/** Wait before attempt n+1 after n failures (ms). Default {@link defaultOutboxBackoff}. */
 	backoff?: (attempts: number) => number
-	/** Most entries per run. Default 50. */
+	/** Most entries per run. Default {@link DEFAULT_OUTBOX_BATCH_SIZE}. */
 	batchSize?: number
+	/**
+	 * Strict order: stop a run at the first entry not yet due (in backoff, or held), so no entry is
+	 * delivered before an older one. Default false: entries are tried oldest first, and one in
+	 * backoff does not hold back the rest. Order is by `createdAt`, the writer's clock.
+	 */
+	strictOrder?: boolean
 	now?: () => number
-	/** Called after each settled or failed attempt, for logs and metrics. */
+	/** Called after each attempt with its outcome, for logs and metrics. */
 	onResult?: (entry: OutboxEntry, result: OutboxResult) => void
-	/** Called when a scheduled run fails as a whole (for example the store is closed). */
-	onRunError?: (error: unknown) => void
+	/** Called when a run, or one entry in it, fails on the store (it is retried on the next run). */
+	onRunError?: (error: unknown, entry?: OutboxEntry) => void
 }
 
+/** What one run did. */
 export interface OutboxRunSummary {
 	attempted: number
 	accepted: number
 	rejected: number
 	retrying: number
+	/** Entries skipped because the store failed on them, or their lease was lost mid-send. */
+	failed: number
 }
 
+/** A running sender. */
 export interface OutboxSender {
-	/** Try every entry that is due, once. */
+	/** This instance's holder name, as recorded on its claims. */
+	readonly holder: string
+	/** Try every entry that is due, once. Overlapping calls share one run. */
 	runOnce(): Promise<OutboxRunSummary>
 	/** Run every `intervalMs` until stop(). One run at a time. */
 	start(intervalMs: number): void
@@ -113,6 +155,7 @@ export interface OutboxSender {
 	oldestUnsentAt(): Promise<number | null>
 }
 
+/** The default wait before the next attempt: 5 s, doubling, at most 15 minutes. */
 export function defaultOutboxBackoff(attempts: number): number {
 	return Math.min(5_000 * 2 ** Math.max(0, attempts - 1), 15 * 60_000)
 }
@@ -120,18 +163,62 @@ export function defaultOutboxBackoff(attempts: number): number {
 const errorText = (error: unknown): string =>
 	error instanceof Error ? error.message : String(error)
 
+const isSettled = (entry: OutboxEntry): boolean => (entry.settledAt ?? 0) > 0
+
+function responseJson(response: unknown): string | null {
+	if (response === undefined) return null
+	try {
+		return JSON.stringify(response) ?? null
+	} catch {
+		return JSON.stringify({ unserializable: String(response) })
+	}
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms)
+	})
+	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Creates the sender for one outbox: it delivers due entries with `send` and records each answer.
+ *
+ * @example
+ * ```typescript
+ * const sender = createOutboxSender({
+ *   entries: outboxCollectionFrom(app.invoice_outbox),
+ *   holder: 'hub-1',
+ *   send: async (entry) => ({ outcome: 'accepted', response: await authority.submit(entry.key) }),
+ * })
+ * sender.start(10_000)
+ * ```
+ */
 export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
-	const leaseMs = options.leaseMs ?? 120_000
+	const leaseMs = options.leaseMs ?? DEFAULT_OUTBOX_LEASE_MS
+	const callTimeoutMs = options.callTimeoutMs ?? Math.floor(leaseMs / 2)
 	const backoff = options.backoff ?? defaultOutboxBackoff
-	const batchSize = options.batchSize ?? 50
+	const batchSize = options.batchSize ?? DEFAULT_OUTBOX_BATCH_SIZE
 	const now = options.now ?? Date.now
+	const holder = `${options.holder}#${Math.random().toString(36).slice(2, 10)}`
 	let running: Promise<OutboxRunSummary> | null = null
 	let timer: ReturnType<typeof setInterval> | null = null
 
 	function due(entry: OutboxEntry, at: number): boolean {
+		if (isSettled(entry)) return false
 		if (entry.state === 'queued') return entry.nextAttemptAt <= at
-		// `sending`: ours from a run that stopped part way, or anyone's whose lease ran out.
-		return entry.leaseHolder === options.holder || (entry.leaseUntil ?? 0) <= at
+		// `sending`: only once its lease has run out, whoever held it (an earlier instance included).
+		return (entry.leaseUntil ?? 0) <= at
+	}
+
+	async function update(id: string, data: Record<string, unknown>): Promise<void> {
+		try {
+			await options.entries.update(id, data)
+		} catch {
+			// One more try: losing an answer the other system already gave is the costly failure.
+			await options.entries.update(id, data)
+		}
 	}
 
 	async function settle(
@@ -140,79 +227,114 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		summary: OutboxRunSummary,
 	): Promise<void> {
 		const at = now()
-		const attempts = entry.attempts + 1
+		const lease = { leaseHolder: null, leaseUntil: null }
 		if (result.outcome === 'accepted') {
-			summary.accepted++
-			await options.entries.update(entry.id, {
+			await update(entry.id, {
 				state: 'accepted',
-				attempts,
 				settledAt: at,
-				leaseHolder: null,
-				leaseUntil: null,
 				lastError: null,
-				responseJson: result.response === undefined ? null : JSON.stringify(result.response),
+				responseJson: responseJson(result.response),
+				...lease,
 			})
+			summary.accepted++
 		} else if (result.outcome === 'rejected') {
-			summary.rejected++
-			await options.entries.update(entry.id, {
+			await update(entry.id, {
 				state: 'rejected',
-				attempts,
 				settledAt: at,
-				leaseHolder: null,
-				leaseUntil: null,
 				lastError: result.reason,
+				...lease,
 			})
+			summary.rejected++
 		} else {
-			summary.retrying++
-			await options.entries.update(entry.id, {
+			await update(entry.id, {
 				state: 'queued',
-				attempts,
-				nextAttemptAt: at + backoff(attempts),
-				leaseHolder: null,
-				leaseUntil: null,
+				nextAttemptAt: at + backoff(entry.attempts),
 				lastError: result.error,
+				...lease,
 			})
+			summary.retrying++
 		}
 		options.onResult?.(entry, result)
 	}
 
-	async function attempt(entry: OutboxEntry, summary: OutboxRunSummary): Promise<void> {
-		const wasSending = entry.state === 'sending'
-		// Claim it before anything leaves: a lease other senders respect.
-		await options.entries.update(entry.id, {
+	async function call(
+		what: string,
+		run: () => Promise<OutboxResult | null>,
+	): Promise<OutboxResult | null> {
+		try {
+			return await withTimeout(run(), callTimeoutMs, what)
+		} catch (error) {
+			return { outcome: 'retry', error: `${what}: ${errorText(error)}` }
+		}
+	}
+
+	async function attempt(listed: OutboxEntry, summary: OutboxRunSummary): Promise<void> {
+		// Any earlier attempt, or an entry left `sending`, may have reached the other system.
+		const maybeSent = listed.attempts > 0 || listed.state === 'sending'
+		const attempts = listed.attempts + 1
+		await options.entries.update(listed.id, {
 			state: 'sending',
-			leaseHolder: options.holder,
+			attempts,
+			leaseHolder: holder,
 			leaseUntil: now() + leaseMs,
-			sentAt: now(),
 		})
+		// Confirm the claim is ours as stored (another writer on this database may have claimed it).
+		const claimed = await options.entries.get(listed.id)
+		if (!claimed || claimed.leaseHolder !== holder || isSettled(claimed)) return
+		const entry: OutboxEntry = { ...claimed, attempts }
 		summary.attempted++
 		let result: OutboxResult | null = null
-		if (wasSending && options.status) {
-			try {
-				result = await options.status(entry)
-			} catch (error) {
-				result = { outcome: 'retry', error: `status check failed: ${errorText(error)}` }
-			}
+		if (maybeSent && options.status) {
+			const status = options.status
+			result = await call('status', () => status(entry))
 		}
 		if (!result) {
-			try {
-				result = await options.send(entry)
-			} catch (error) {
-				result = { outcome: 'retry', error: errorText(error) }
+			await options.entries.update(entry.id, { sentAt: now() })
+			result = (await call('send', () => options.send(entry))) ?? {
+				outcome: 'retry',
+				error: 'send returned nothing',
 			}
+		}
+		// A lease lost mid-call (the call outlived it and another sender took over) is not ours to
+		// settle; the answer is reported, and the other system's duplicate check covers the rest.
+		const current = await options.entries.get(entry.id)
+		if (!current || current.leaseHolder !== holder || isSettled(current)) {
+			summary.failed++
+			options.onResult?.(entry, result)
+			return
 		}
 		await settle(entry, result, summary)
 	}
 
 	async function run(): Promise<OutboxRunSummary> {
-		const summary: OutboxRunSummary = { attempted: 0, accepted: 0, rejected: 0, retrying: 0 }
+		const summary: OutboxRunSummary = {
+			attempted: 0,
+			accepted: 0,
+			rejected: 0,
+			retrying: 0,
+			failed: 0,
+		}
 		const at = now()
-		const pending = (await options.entries.list(['queued', 'sending']))
-			.filter((entry) => due(entry, at))
+		const open = (await options.entries.list(['queued', 'sending']))
+			.filter((entry) => !isSettled(entry))
 			.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || (a.id < b.id ? -1 : 1))
-			.slice(0, batchSize)
-		// In order, one at a time: an authority usually wants documents in the order they were made.
-		for (const entry of pending) await attempt(entry, summary)
+		const pending: OutboxEntry[] = []
+		for (const entry of open) {
+			if (pending.length >= batchSize) break
+			if (due(entry, at)) pending.push(entry)
+			else if (options.strictOrder) break
+		}
+		// One at a time, in order: an authority usually wants documents in the order they were made.
+		for (const entry of pending) {
+			try {
+				await attempt(entry, summary)
+			} catch (error) {
+				// The store failed on this entry; the rest still go, and this one is retried next run.
+				summary.failed++
+				options.onRunError?.(error, entry)
+				if (options.strictOrder) break
+			}
+		}
 		return summary
 	}
 
@@ -226,11 +348,11 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 	}
 
 	return {
+		holder,
 		runOnce,
 		start(intervalMs) {
 			if (timer) return
 			timer = setInterval(() => {
-				// A failed run (the store unreachable) is retried on the next tick; entries are untouched.
 				runOnce().catch((error: unknown) => options.onRunError?.(error))
 			}, intervalMs)
 		},
@@ -240,37 +362,50 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 			if (running) await running.catch(() => undefined)
 		},
 		async oldestUnsentAt() {
-			const open = await options.entries.list(['queued', 'sending'])
-			return open.reduce<number | null>((oldest, entry) => {
-				const created = entry.createdAt ?? null
-				return created !== null && (oldest === null || created < oldest) ? created : oldest
-			}, null)
+			const open = (await options.entries.list(['queued', 'sending'])).filter(
+				(entry) => !isSettled(entry),
+			)
+			if (open.length === 0) return null
+			return Math.min(...open.map((entry) => entry.createdAt ?? 0))
 		},
 	}
 }
 
-/** An outbox collection from a Kora collection (`app.collections.<name>`, or a server's `kora`). */
-export function outboxCollectionFrom(collection: {
+function toEntry(row: Record<string, unknown>): OutboxEntry {
+	return {
+		...row,
+		id: String(row.id),
+		key: String(row.key),
+		subjectId: String(row.subjectId),
+		state: row.state as OutboxState,
+		attempts: Number(row.attempts ?? 0),
+		nextAttemptAt: Number(row.nextAttemptAt ?? 0),
+		leaseHolder: (row.leaseHolder as string | null | undefined) ?? null,
+		leaseUntil: row.leaseUntil == null ? null : Number(row.leaseUntil),
+		settledAt: row.settledAt == null ? null : Number(row.settledAt),
+		createdAt: row.createdAt == null ? null : Number(row.createdAt),
+	}
+}
+
+/** The parts of a Kora collection (`app.<collection>`, or a store's) the sender uses. */
+export interface OutboxSourceCollection {
 	where(filter: Record<string, unknown>): { exec(): Promise<unknown> }
+	findById(id: string): Promise<unknown>
 	update(id: string, data: never): Promise<unknown>
-}): OutboxCollection {
+}
+
+/** An outbox collection from a Kora collection (`app.<collection>`, or a store's collection). */
+export function outboxCollectionFrom(collection: OutboxSourceCollection): OutboxCollection {
 	return {
 		async list(states) {
 			const rows = (await collection.where({ state: { $in: [...states] } }).exec()) as Array<
 				Record<string, unknown>
 			>
-			return rows.map((row) => ({
-				...row,
-				id: String(row.id),
-				key: String(row.key),
-				subjectId: String(row.subjectId),
-				state: row.state as OutboxState,
-				attempts: Number(row.attempts ?? 0),
-				nextAttemptAt: Number(row.nextAttemptAt ?? 0),
-				leaseHolder: (row.leaseHolder as string | null | undefined) ?? null,
-				leaseUntil: row.leaseUntil == null ? null : Number(row.leaseUntil),
-				createdAt: row.createdAt == null ? null : Number(row.createdAt),
-			}))
+			return rows.map(toEntry)
+		},
+		async get(id) {
+			const row = (await collection.findById(id)) as Record<string, unknown> | null
+			return row ? toEntry(row) : null
 		},
 		update: (id, data) => collection.update(id, data as never),
 	}

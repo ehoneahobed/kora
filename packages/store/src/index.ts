@@ -141,6 +141,8 @@ export {
 
 // === Outbox (deliver records to systems outside Kora, at least once) ===
 export {
+	DEFAULT_OUTBOX_BATCH_SIZE,
+	DEFAULT_OUTBOX_LEASE_MS,
 	createOutboxSender,
 	defaultOutboxBackoff,
 	outboxCollectionFrom,
@@ -154,6 +156,7 @@ export type {
 	OutboxRunSummary,
 	OutboxSender,
 	OutboxSenderOptions,
+	OutboxSourceCollection,
 	OutboxState,
 } from './outbox/outbox'
 

@@ -15,6 +15,10 @@ function memoryOutbox(entries: OutboxEntry[]): OutboxCollection & { rows: Outbox
 		async list(states: readonly OutboxState[]) {
 			return rows.filter((row) => states.includes(row.state)).map((row) => ({ ...row }))
 		},
+		async get(id: string) {
+			const row = rows.find((candidate) => candidate.id === id)
+			return row ? { ...row } : null
+		},
 		async update(id: string, data: Record<string, unknown>) {
 			const row = rows.find((candidate) => candidate.id === id)
 			if (row) Object.assign(row, data)
@@ -56,7 +60,13 @@ describe('createOutboxSender', () => {
 				return { outcome: 'accepted', response: { authorityNumber: `GRA-${e.id}` } }
 			},
 		})
-		expect(await sender.runOnce()).toEqual({ attempted: 2, accepted: 2, rejected: 0, retrying: 0 })
+		expect(await sender.runOnce()).toEqual({
+			attempted: 2,
+			accepted: 2,
+			rejected: 0,
+			retrying: 0,
+			failed: 0,
+		})
 		expect(sent).toEqual(['key-e1', 'key-e2'])
 		const first = outbox.rows.find((row) => row.id === 'e1')
 		expect(first?.state).toBe('accepted')
@@ -84,7 +94,7 @@ describe('createOutboxSender', () => {
 		expect(outbox.rows[0]).toMatchObject({
 			state: 'queued',
 			attempts: 1,
-			lastError: 'network down',
+			lastError: 'send: network down',
 			nextAttemptAt: 11_000,
 		})
 		expect((await sender.runOnce()).attempted).toBe(0)
@@ -176,6 +186,166 @@ describe('createOutboxSender', () => {
 			send: async () => ({ outcome: 'retry', error: 'x' }),
 		})
 		expect(await sender.oldestUnsentAt()).toBe(3)
+	})
+
+	test('after a failed attempt, the next one asks status before sending again', async () => {
+		const time = clock()
+		const outbox = memoryOutbox([entry('e1')])
+		const calls: string[] = []
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'hub-1',
+			now: time.now,
+			backoff: () => 0,
+			// The first send reached the authority, then the connection dropped.
+			send: async () => {
+				calls.push('send')
+				if (calls.length === 1) throw new Error('timed out')
+				return { outcome: 'accepted' }
+			},
+			status: async () => {
+				calls.push('status')
+				return { outcome: 'accepted', response: { found: true } }
+			},
+		})
+		await sender.runOnce()
+		await sender.runOnce()
+		expect(calls).toEqual(['send', 'status'])
+		expect(outbox.rows[0]).toMatchObject({ state: 'accepted', responseJson: '{"found":true}' })
+	})
+
+	test('a send that outlives its time limit counts as a retry', async () => {
+		const outbox = memoryOutbox([entry('e1')])
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'hub-1',
+			now: clock().now,
+			callTimeoutMs: 5,
+			send: () => new Promise<OutboxResult>(() => undefined),
+		})
+		const summary = await sender.runOnce()
+		expect(summary.retrying).toBe(1)
+		expect(outbox.rows[0]?.lastError).toContain('took longer than 5 ms')
+	})
+
+	test('an answer that arrives after the lease was taken over is not written over the new holder', async () => {
+		const outbox = memoryOutbox([entry('e1')])
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'hub-1',
+			now: clock().now,
+			send: async (e) => {
+				// Another sender took the entry while this call ran.
+				Object.assign(outbox.rows[0] ?? {}, { leaseHolder: 'hub-2#x', leaseUntil: 999_999 })
+				return { outcome: 'rejected', reason: `late ${e.id}` }
+			},
+		})
+		const summary = await sender.runOnce()
+		expect(summary.failed).toBe(1)
+		expect(outbox.rows[0]).toMatchObject({ state: 'sending', leaseHolder: 'hub-2#x' })
+	})
+
+	test('a restarted sender with the same name leaves a live claim alone', async () => {
+		const time = clock(1_000)
+		const outbox = memoryOutbox([entry('e1')])
+		let sends = 0
+		const first = createOutboxSender({
+			entries: outbox,
+			holder: 'hub-1',
+			now: time.now,
+			send: () => new Promise<OutboxResult>(() => undefined),
+			callTimeoutMs: 60_000,
+		})
+		void first.runOnce()
+		await new Promise((resolve) => setTimeout(resolve, 0))
+		expect(outbox.rows[0]).toMatchObject({ state: 'sending', leaseHolder: first.holder })
+		const second = createOutboxSender({
+			entries: outbox,
+			holder: 'hub-1',
+			now: time.now,
+			send: async () => {
+				sends++
+				return { outcome: 'accepted' }
+			},
+		})
+		expect(second.holder).not.toBe(first.holder)
+		await second.runOnce()
+		expect(sends).toBe(0)
+	})
+
+	test('a settled entry is final, whatever its state says after a merge', async () => {
+		const outbox = memoryOutbox([entry('e1', { state: 'queued', settledAt: 500 })])
+		let sends = 0
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			send: async () => {
+				sends++
+				return { outcome: 'accepted' }
+			},
+		})
+		await sender.runOnce()
+		expect(sends).toBe(0)
+		expect(await sender.oldestUnsentAt()).toBeNull()
+	})
+
+	test('a store failure on one entry does not hold back the rest', async () => {
+		const outbox = memoryOutbox([entry('e1'), entry('e2')])
+		const update = outbox.update
+		outbox.update = async (id, data) => {
+			if (id === 'e1') throw new Error('disk full')
+			return update(id, data)
+		}
+		const errors: string[] = []
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			send: async () => ({ outcome: 'accepted' }),
+			onRunError: (error, e) => errors.push(`${e?.id}: ${(error as Error).message}`),
+		})
+		const summary = await sender.runOnce()
+		expect(summary).toMatchObject({ accepted: 1, failed: 1 })
+		expect(errors).toEqual(['e1: disk full'])
+	})
+
+	test('batch size and strict order limit a run', async () => {
+		const outbox = memoryOutbox([entry('e1', { nextAttemptAt: 99_999 }), entry('e2'), entry('e3')])
+		const sent: string[] = []
+		const send = async (e: OutboxEntry): Promise<OutboxResult> => {
+			sent.push(e.id)
+			return { outcome: 'accepted' }
+		}
+		await createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			send,
+			strictOrder: true,
+		}).runOnce()
+		expect(sent).toEqual([])
+		await createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			send,
+			batchSize: 1,
+		}).runOnce()
+		expect(sent).toEqual(['e2'])
+	})
+
+	test('a response with no JSON form is kept as text', async () => {
+		const outbox = memoryOutbox([entry('e1')])
+		const cyclic: Record<string, unknown> = {}
+		cyclic.self = cyclic
+		await createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			send: async () => ({ outcome: 'accepted', response: cyclic }),
+		}).runOnce()
+		expect(outbox.rows[0]?.responseJson).toContain('unserializable')
 	})
 
 	test('the default backoff doubles from 5 seconds to at most 15 minutes', () => {

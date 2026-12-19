@@ -53,7 +53,7 @@ const sender = createOutboxSender({
   entries: outboxCollectionFrom(app.invoice_outbox),
   holder: 'hub-1',
   send: async (entry) => {
-    const response = await authority.submit(entry.key, JSON.parse(String(entry.payloadJson)))
+    const response = await authority.submit(entry.key, JSON.parse(String(entry.payloadJson)))  // payload fields are `unknown`
     if (response.ok) return { outcome: 'accepted', response: response.body }
     if (response.permanent) return { outcome: 'rejected', reason: response.reason }
     return { outcome: 'retry', error: response.reason }
@@ -75,11 +75,17 @@ queued → sending → accepted (answer kept) | rejected (reason kept)
 - the sync server;
 - or, for an app with no server, the device itself.
 
-Every claim is recorded on the entry as a lease, as a guard:
-- an entry another sender holds is left alone until its lease runs out;
-- an entry left in `sending` (the process stopped mid-send) is passed to `status` before it is sent again.
+Delivery is **at least once**. Every claim is recorded on the entry as a lease, which guards against:
+- a restarted sender taking over an entry the old process may still be sending (each instance gets its own holder name);
+- a slow call being settled over another sender's work (`callTimeoutMs`, half the lease by default).
 
-Every attempt carries the same `key`. Pass it to the other system, so it can refuse a duplicate.
+The lease is not a lock. Two senders running at once can both send, because it is a read then a write and replicas merge it last-writer-wins. So:
+- pass `key` to the other system, so it can refuse a duplicate;
+- give `status`, so an entry that may already have arrived is asked about before it is sent again. That covers an entry left `sending` by a crash, and an entry whose earlier attempt failed or timed out.
+
+**Only the sender writes the delivery fields:** `state`, `attempts`, `nextAttemptAt`, the lease, `responseJson`, `lastError`, `sentAt` and `settledAt`. The app writes `key`, `subjectId` and its payload once, when it makes the entry. Settling is final everywhere: `settledAt` merges by maximum, and an entry with it set is never sent again, whatever `state` reads after a merge.
+
+**Order.** Entries are tried oldest first by `createdAt`, the writer's clock. An entry in backoff doesn't hold back the rest unless you pass `strictOrder: true`.
 
 ## Alarm on age
 
