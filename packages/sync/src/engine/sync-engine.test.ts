@@ -273,7 +273,11 @@ describe('SyncEngine clock integrity', () => {
 			emitter,
 		})
 		// What React's useSyncStatus does: re-read the status on sync events.
-		const controller = createSyncStatusController({ syncEngine: engine, subscribeSyncStatus: null, events: emitter })
+		const controller = createSyncStatusController({
+			syncEngine: engine,
+			subscribeSyncStatus: null,
+			events: emitter,
+		})
 		await engine.start()
 		await new Promise((resolve) => setTimeout(resolve, 10))
 

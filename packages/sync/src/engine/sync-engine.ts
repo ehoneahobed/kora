@@ -2768,7 +2768,12 @@ export class SyncEngine {
 		// Returned, not emitted: the caller announces it once the engine is in the state it
 		// reports (a block moves the engine to 'error' first, so a status read on the event
 		// sees 'clock-error', not the handshake still in progress).
-		const event = { type: 'sync:clock-skew' as const, skewMs, severity, source: 'handshake' as const }
+		const event = {
+			type: 'sync:clock-skew' as const,
+			skewMs,
+			severity,
+			source: 'handshake' as const,
+		}
 		if (severity === 'fast-blocked') {
 			this.clockBlocked = true
 		} else {
