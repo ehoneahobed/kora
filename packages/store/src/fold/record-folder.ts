@@ -356,6 +356,7 @@ export class RecordFolder {
 		recordId: string,
 		options: { clearRetraction?: boolean } = {},
 	): Promise<FoldState | null> {
+		const before = await this.loadState(tx, collection, recordId)
 		const state = await this.foldFromLog(tx, collection, recordId)
 		if (state === null) {
 			await tx.execute(`DELETE FROM ${FOLD_STATE_TABLE} WHERE collection = ? AND record_id = ?`, [
@@ -367,8 +368,14 @@ export class RecordFolder {
 			return null
 		}
 		await this.saveState(tx, state)
+		// A field only the left-out operations set is no longer in the state: empty its
+		// column, or the row would keep the refused value (a full rewrite writes only the
+		// fields the state holds). Only such fields: a column the state never held (one a
+		// migration added with a default) is left as it is.
+		const dropped = before ? Object.keys(before.f).filter((field) => !(field in state.f)) : []
 		await this.materializeRow(tx, state, 'all', {
 			clearRetraction: options.clearRetraction ?? false,
+			...(dropped.length > 0 ? { cleared: dropped } : {}),
 		})
 		return state
 	}
@@ -690,6 +697,8 @@ export class RecordFolder {
 			 * hides the record: nothing is read.
 			 */
 			known?: { row: { deleted: boolean } | null }
+			/** Fields the state no longer holds whose columns are emptied (refoldInTx). */
+			cleared?: readonly string[]
 		},
 	): Promise<void> {
 		const collection = state.c
@@ -755,6 +764,11 @@ export class RecordFolder {
 				'$koraBytes' in value
 					? mergeYjsUpdates([base64ToBytes(String((value as { $koraBytes: string }).$koraBytes))])
 					: value
+		}
+		if (writable.length > 0 || deleted === 0) {
+			for (const field of options.cleared ?? []) {
+				if (field in definition.fields && !(field in fieldValues)) fieldValues[field] = null
+			}
 		}
 		const serialized = serializeRecord(fieldValues, definition.fields)
 		const meta: Record<string, unknown> = {
