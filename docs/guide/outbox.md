@@ -52,14 +52,15 @@ import { createOutboxSender, outboxCollectionFrom } from 'korajs'
 const sender = createOutboxSender({
   entries: outboxCollectionFrom(app.invoice_outbox),
   holder: 'hub-1',
-  send: async (entry) => {
-    const response = await authority.submit(entry.key, JSON.parse(String(entry.payloadJson)))  // payload fields are `unknown`
+  send: async (entry, signal) => {
+    // Payload fields come back as `unknown`; pass `signal` so a timed-out call is cancelled.
+    const response = await authority.submit(entry.key, JSON.parse(String(entry.payloadJson)), { signal })
     if (response.ok) return { outcome: 'accepted', response: response.body }
     if (response.permanent) return { outcome: 'rejected', reason: response.reason }
     return { outcome: 'retry', error: response.reason }
   },
   // Optional: ask what became of an entry that may already have been sent.
-  status: async (entry) => authority.lookup(entry.key),
+  status: async (entry, signal) => authority.lookup(entry.key, { signal }),
 })
 sender.start(10_000)
 ```
@@ -77,13 +78,15 @@ queued → sending → accepted (answer kept) | rejected (reason kept)
 
 Delivery is **at least once**. Every claim is recorded on the entry as a lease, which guards against:
 - a restarted sender taking over an entry the old process may still be sending (each instance gets its own holder name);
-- a slow call being settled over another sender's work (`callTimeoutMs`, half the lease by default).
+- a slow call being settled over another sender's work. `send` and `status` get an `AbortSignal`, aborted after `callTimeoutMs` (half the lease by default), and the next attempt waits at least that long, so a request still in flight lands before `status` is asked.
 
 The lease is not a lock. Two senders running at once can both send, because it is a read then a write and replicas merge it last-writer-wins. So:
 - pass `key` to the other system, so it can refuse a duplicate;
 - give `status`, so an entry that may already have arrived is asked about before it is sent again. That covers an entry left `sending` by a crash, and an entry whose earlier attempt failed or timed out.
 
 **Only the sender writes the delivery fields:** `state`, `attempts`, `nextAttemptAt`, the lease, `responseJson`, `lastError`, `sentAt` and `settledAt`. The app writes `key`, `subjectId` and its payload once, when it makes the entry. Settling is final everywhere: `settledAt` merges by maximum, and an entry with it set is never sent again, whatever `state` reads after a merge.
+
+If two senders ever settle the same entry, `state` and `lastError` may come from different senders. Trust `settledAt` (set means final) and `responseJson` (set means accepted).
 
 **Order.** Entries are tried oldest first by `createdAt`, the writer's clock. An entry in backoff doesn't hold back the rest unless you pass `strictOrder: true`.
 

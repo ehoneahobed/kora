@@ -179,7 +179,12 @@ describe('createOutboxSender', () => {
 	})
 
 	test('the oldest unsent entry is reported, for alarms', async () => {
-		const outbox = memoryOutbox([entry('e7'), entry('e3'), entry('e9', { state: 'accepted' })])
+		const outbox = memoryOutbox([
+			entry('e7'),
+			entry('e3'),
+			entry('e9', { state: 'accepted' }),
+			entry('x', { createdAt: null }),
+		])
 		const sender = createOutboxSender({
 			entries: outbox,
 			holder: 'h',
@@ -346,6 +351,44 @@ describe('createOutboxSender', () => {
 			send: async () => ({ outcome: 'accepted', response: cyclic }),
 		}).runOnce()
 		expect(outbox.rows[0]?.responseJson).toContain('unserializable')
+	})
+
+	test('a timed-out send is aborted, and the retry waits until it has surely landed', async () => {
+		const time = clock(1_000)
+		const outbox = memoryOutbox([entry('e1')])
+		let aborted = false
+		const sender = createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: time.now,
+			callTimeoutMs: 5,
+			backoff: () => 1,
+			send: (_e, signal) =>
+				new Promise<OutboxResult>(() => {
+					signal.addEventListener('abort', () => {
+						aborted = true
+					})
+				}),
+		})
+		await sender.runOnce()
+		expect(aborted).toBe(true)
+		expect(outbox.rows[0]?.nextAttemptAt).toBe(1_005)
+	})
+
+	test('strict order stops a run at an entry that is to be retried', async () => {
+		const outbox = memoryOutbox([entry('e1'), entry('e2')])
+		const sent: string[] = []
+		await createOutboxSender({
+			entries: outbox,
+			holder: 'h',
+			now: clock().now,
+			strictOrder: true,
+			send: async (e) => {
+				sent.push(e.id)
+				return { outcome: 'retry', error: 'busy' }
+			},
+		}).runOnce()
+		expect(sent).toEqual(['e1'])
 	})
 
 	test('the default backoff doubles from 5 seconds to at most 15 minutes', () => {

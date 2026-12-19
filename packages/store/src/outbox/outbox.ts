@@ -100,12 +100,12 @@ export interface OutboxCollection {
 export interface OutboxSenderOptions {
 	entries: OutboxCollection
 	/** Deliver one entry, passing its `key` to the other system. Throwing counts as `retry`. */
-	send: (entry: OutboxEntry) => Promise<OutboxResult>
+	send: (entry: OutboxEntry, signal: AbortSignal) => Promise<OutboxResult>
 	/**
 	 * Ask the other system what became of an entry that may already have reached it (after a
 	 * crash, a timeout or a failed attempt). null: it never arrived, so send it.
 	 */
-	status?: (entry: OutboxEntry) => Promise<OutboxResult | null>
+	status?: (entry: OutboxEntry, signal: AbortSignal) => Promise<OutboxResult | null>
 	/**
 	 * This sender's name (for example the server's node id). A random suffix is added per instance,
 	 * so a restarted process never takes over its predecessor's claims before their lease runs out.
@@ -113,7 +113,11 @@ export interface OutboxSenderOptions {
 	holder: string
 	/** How long a claim lasts (ms). Default {@link DEFAULT_OUTBOX_LEASE_MS}. */
 	leaseMs?: number
-	/** Longest one `send` or `status` call may take (ms); then it counts as `retry`. Default half the lease. */
+	/**
+	 * Longest one `send` or `status` call may take (ms); then its `signal` is aborted and it counts
+	 * as `retry`, and the next attempt waits at least this long (a request still in flight lands
+	 * first). Pass the signal to your HTTP client. Default half the lease.
+	 */
 	callTimeoutMs?: number
 	/** Wait before attempt n+1 after n failures (ms). Default {@link defaultOutboxBackoff}. */
 	backoff?: (attempts: number) => number
@@ -174,12 +178,22 @@ function responseJson(response: unknown): string | null {
 	}
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+class OutboxCallTimeout extends Error {}
+
+function withTimeout<T>(
+	run: (signal: AbortSignal) => Promise<T>,
+	ms: number,
+	what: string,
+): Promise<T> {
+	const controller = new AbortController()
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms)
+		timer = setTimeout(() => {
+			controller.abort()
+			reject(new OutboxCallTimeout(`${what} took longer than ${ms} ms`))
+		}, ms)
 	})
-	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+	return Promise.race([run(controller.signal), timeout]).finally(() => clearTimeout(timer))
 }
 
 /**
@@ -225,9 +239,14 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		entry: OutboxEntry,
 		result: OutboxResult,
 		summary: OutboxRunSummary,
+		call: { sentAt: number | null; timedOut: boolean },
 	): Promise<void> {
 		const at = now()
-		const lease = { leaseHolder: null, leaseUntil: null }
+		const lease = {
+			leaseHolder: null,
+			leaseUntil: null,
+			...(call.sentAt === null ? {} : { sentAt: call.sentAt }),
+		}
 		if (result.outcome === 'accepted') {
 			await update(entry.id, {
 				state: 'accepted',
@@ -248,7 +267,8 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		} else {
 			await update(entry.id, {
 				state: 'queued',
-				nextAttemptAt: at + backoff(entry.attempts),
+				// After a timeout the request may still be in flight: wait until it has surely landed.
+				nextAttemptAt: at + Math.max(backoff(entry.attempts), call.timedOut ? callTimeoutMs : 0),
 				lastError: result.error,
 				...lease,
 			})
@@ -259,16 +279,21 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 
 	async function call(
 		what: string,
-		run: () => Promise<OutboxResult | null>,
+		run: (signal: AbortSignal) => Promise<OutboxResult | null>,
+		flags: { timedOut: boolean },
 	): Promise<OutboxResult | null> {
 		try {
-			return await withTimeout(run(), callTimeoutMs, what)
+			return await withTimeout(run, callTimeoutMs, what)
 		} catch (error) {
+			if (error instanceof OutboxCallTimeout) flags.timedOut = true
 			return { outcome: 'retry', error: `${what}: ${errorText(error)}` }
 		}
 	}
 
-	async function attempt(listed: OutboxEntry, summary: OutboxRunSummary): Promise<void> {
+	async function attempt(
+		listed: OutboxEntry,
+		summary: OutboxRunSummary,
+	): Promise<OutboxResult['outcome'] | null> {
 		// Any earlier attempt, or an entry left `sending`, may have reached the other system.
 		const maybeSent = listed.attempts > 0 || listed.state === 'sending'
 		const attempts = listed.attempts + 1
@@ -280,17 +305,18 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		})
 		// Confirm the claim is ours as stored (another writer on this database may have claimed it).
 		const claimed = await options.entries.get(listed.id)
-		if (!claimed || claimed.leaseHolder !== holder || isSettled(claimed)) return
+		if (!claimed || claimed.leaseHolder !== holder || isSettled(claimed)) return null
 		const entry: OutboxEntry = { ...claimed, attempts }
 		summary.attempted++
 		let result: OutboxResult | null = null
+		const flags = { sentAt: null as number | null, timedOut: false }
 		if (maybeSent && options.status) {
 			const status = options.status
-			result = await call('status', () => status(entry))
+			result = await call('status', (signal) => status(entry, signal), flags)
 		}
 		if (!result) {
-			await options.entries.update(entry.id, { sentAt: now() })
-			result = (await call('send', () => options.send(entry))) ?? {
+			flags.sentAt = now()
+			result = (await call('send', (signal) => options.send(entry, signal), flags)) ?? {
 				outcome: 'retry',
 				error: 'send returned nothing',
 			}
@@ -301,9 +327,10 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		if (!current || current.leaseHolder !== holder || isSettled(current)) {
 			summary.failed++
 			options.onResult?.(entry, result)
-			return
+			return null
 		}
-		await settle(entry, result, summary)
+		await settle(entry, result, summary, flags)
+		return result.outcome
 	}
 
 	async function run(): Promise<OutboxRunSummary> {
@@ -327,7 +354,9 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 		// One at a time, in order: an authority usually wants documents in the order they were made.
 		for (const entry of pending) {
 			try {
-				await attempt(entry, summary)
+				const outcome = await attempt(entry, summary)
+				// Strict order: nothing after an entry that is still to be delivered.
+				if (options.strictOrder && outcome !== 'accepted' && outcome !== 'rejected') break
 			} catch (error) {
 				// The store failed on this entry; the rest still go, and this one is retried next run.
 				summary.failed++
@@ -365,8 +394,10 @@ export function createOutboxSender(options: OutboxSenderOptions): OutboxSender {
 			const open = (await options.entries.list(['queued', 'sending'])).filter(
 				(entry) => !isSettled(entry),
 			)
-			if (open.length === 0) return null
-			return Math.min(...open.map((entry) => entry.createdAt ?? 0))
+			const times = open
+				.map((entry) => entry.createdAt)
+				.filter((at): at is number => typeof at === 'number' && at > 0)
+			return times.length === 0 ? null : Math.min(...times)
 		},
 	}
 }
