@@ -42,6 +42,15 @@ describe('runCli prints a failure once', () => {
 		expect(text).toMatch(/KORA_DEBUG=1/)
 	})
 
+	test('a failure leaves standard output empty, so --json output stays readable by a program', async () => {
+		const printed: unknown[] = []
+		vi.spyOn(console, 'log').mockImplementation((...parts) => {
+			printed.push(...parts)
+		})
+		await expect(runCli(failing(new Error('boom')), ['go'])).rejects.toBeInstanceOf(Exited)
+		expect(printed).toEqual([])
+	})
+
 	test('with KORA_DEBUG the stack is shown too, still with the message once', async () => {
 		vi.stubEnv('KORA_DEBUG', '1')
 		await expect(runCli(failing(new Error('boom')), ['go'])).rejects.toBeInstanceOf(Exited)

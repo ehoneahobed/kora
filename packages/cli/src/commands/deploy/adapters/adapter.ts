@@ -1,3 +1,5 @@
+import type { CloudDeploymentDetails } from '../../../cloud/deployment-details'
+
 export const DEPLOY_PLATFORMS = [
 	'fly',
 	'railway',
@@ -82,6 +84,12 @@ export interface DeploymentStatus {
 	liveUrl?: string
 }
 
+/** A platform's status with what else it knows: today only Kora Cloud's details. */
+export interface DeploymentStatusReport {
+	status: DeploymentStatus
+	cloud: CloudDeploymentDetails | null
+}
+
 /**
  * Contract implemented by each deployment platform integration.
  */
@@ -96,6 +104,8 @@ export interface DeployAdapter {
 	rollback(deploymentId: string): Promise<void>
 	logs(options: LogOptions): AsyncIterable<LogLine>
 	status(): Promise<DeploymentStatus>
+	/** The status with the platform's own details, where there are any. */
+	statusReport?(): Promise<DeploymentStatusReport>
 	/** Restarts the running version in place (same release and data), where the platform can. */
 	restart?(): Promise<void>
 }

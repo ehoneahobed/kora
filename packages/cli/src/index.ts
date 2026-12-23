@@ -39,12 +39,14 @@ export {
 	type DeployAdapter,
 	type DeployPlatform,
 	type DeploymentStatus,
+	type DeploymentStatusReport,
 	type DeployResult,
 	type LogLine,
 	type LogOptions,
 	type ProjectConfig,
 	type ProvisionResult,
 } from './commands/deploy/adapters/adapter'
+export type { CloudDeploymentDetails, VersionSource } from './cloud/deployment-details'
 export {
 	FlyAdapter,
 	NodeFlyCommandRunner,

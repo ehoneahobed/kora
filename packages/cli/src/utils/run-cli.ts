@@ -39,7 +39,8 @@ export async function runCli<T extends ArgsDef = ArgsDef>(
 		if (process.env.KORA_DEBUG && error instanceof Error && error.stack) {
 			console.error(error.stack)
 		} else {
-			logger.step('Run again with KORA_DEBUG=1 to see where it happened.')
+			// On standard error, like the message: standard output may be a program's to read (--json).
+			console.error('  Run again with KORA_DEBUG=1 to see where it happened.')
 		}
 		process.exit(1)
 	}

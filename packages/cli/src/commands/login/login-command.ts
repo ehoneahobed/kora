@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
 import { defineCommand } from 'citty'
 import { KoraCloudClient } from '../../cloud/cloud-client'
@@ -11,6 +10,7 @@ import {
 } from '../../cloud/credentials'
 import { KoraCloudError, KoraCloudSignInRequiredError } from '../../errors'
 import { type Logger, createLogger } from '../../utils/logger'
+import { openBrowser } from '../../utils/open-browser'
 
 export interface LoginOptions {
 	client?: KoraCloudClient | undefined
@@ -85,30 +85,14 @@ export async function runLogout(
 	logger.success(`Signed out${credentials.email ? ` ${credentials.email}` : ''}.`)
 }
 
-function openBrowser(url: string): void {
-	const [command, args] =
-		process.platform === 'darwin'
-			? ['open', [url]]
-			: process.platform === 'win32'
-				? ['cmd', ['/c', 'start', '""', url]]
-				: ['xdg-open', [url]]
-	try {
-		const child = spawn(command, args, { stdio: 'ignore', detached: true })
-		// No browser (a server, a container) is fine: the link is printed above.
-		child.on('error', () => undefined)
-		child.unref()
-	} catch {
-		// Same: the printed link is enough.
-	}
-}
-
 export const loginCommand = defineCommand({
 	meta: { name: 'login', description: 'Sign in to Kora Cloud' },
 	args: {
-		'no-browser': {
+		// citty reads --no-browser as "browser is false", so an option named no-browser never hears of it.
+		browser: {
 			type: 'boolean',
-			description: 'Only print the link, without opening a browser',
-			default: false,
+			description: 'Open the link in a browser (--no-browser only prints it)',
+			default: true,
 		},
 	},
 	async run({ args }) {
@@ -119,7 +103,7 @@ export const loginCommand = defineCommand({
 			logger.step(`Currently signed in as ${existing.email}; signing in again replaces it.`)
 		await runLogin({
 			logger,
-			...(args['no-browser'] === true ? { openBrowser: () => undefined } : {}),
+			...(args.browser === false ? { openBrowser: () => undefined } : {}),
 		})
 	},
 })

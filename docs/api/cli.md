@@ -462,10 +462,10 @@ Compacts a local SQLite database's operation log once the server has acknowledge
 
 ```bash
 kora deploy [--platform kora-cloud|fly|railway|aws-ecs|aws-lightsail] [--app <name>] [--region iad] [--prod] [--confirm] [--reset]
-kora deploy status
-kora deploy logs
-kora deploy restart
-kora deploy rollback [id]
+kora deploy status [--platform <name>] [--json]
+kora deploy logs [--platform <name>]
+kora deploy restart [--platform <name>]
+kora deploy rollback [id] [--platform <name>]
 ```
 
 Generates a Dockerfile, bundles `server.ts`, builds the client with Vite, provisions the app and
@@ -498,8 +498,76 @@ deploy the CLI lists the settings production still needs (with what each is for,
 
 Kora Cloud deploys to production from the CLI; previews come from pull requests.
 `kora deploy status` says how the running version is doing (healthy or failing, why, and when Kora
-Cloud last checked), `kora deploy logs` shows its recent log lines, and a rollback is made from
+Cloud last checked), which commit it runs and where that came from, a newer deployment if there is
+one, and the connected repository. `kora deploy logs` shows its recent log lines, and a rollback is made from
 the console.
+
+### Status as JSON: `--json` {#deploy-status-json}
+
+`kora deploy status --json` prints one JSON object on standard output and nothing else. Errors go to
+standard error, with exit code 1. Fields are only ever added while `schemaVersion` is `1`, and new
+values can appear in `kind`, `startedBy`, `status`, `stage`, `problem` and `code`, so treat one you
+don't know as unknown. A field is `null` when it doesn't apply or the platform doesn't say.
+
+```json
+{
+  "schemaVersion": 1,
+  "platform": "kora-cloud",
+  "app": "my-app",
+  "region": null,
+  "state": "healthy",
+  "message": "Latest deployment: ready.",
+  "liveUrl": "https://my-app.onkora.app",
+  "syncUrl": "wss://my-app.onkora.app/kora-sync",
+  "lastDeploymentId": "dpl_1",
+  "alsoLinkedTo": null,
+  "cloud": {
+    "project": { "id": "prj_1", "name": "My app", "slug": "my-app" },
+    "running": {
+      "deploymentId": "dpl_1",
+      "releaseId": "rel_1",
+      "createdAt": "2026-12-23T10:00:00.000Z",
+      "source": {
+        "kind": "git",
+        "commit": "a84f2de0123456789abcdef0123456789abcdef0",
+        "repository": "acme/my-app",
+        "branch": "main",
+        "startedBy": "push"
+      }
+    },
+    "latestDeployment": {
+      "deploymentId": "dpl_1",
+      "releaseId": "rel_1",
+      "status": "ready",
+      "stage": "ready",
+      "failure": null,
+      "source": { "kind": "git", "commit": "a84f2de0123456789abcdef0123456789abcdef0", "repository": "acme/my-app", "branch": "main", "startedBy": "push" }
+    },
+    "buildingCommit": null,
+    "repository": {
+      "status": "connected",
+      "name": "acme/my-app",
+      "productionBranch": "main",
+      "deployOnPush": true,
+      "problem": null
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `platform` | `null` when this folder was never deployed to the platform asked about; `message` says so. Without `--platform`, that means nowhere, and it isn't linked to Kora Cloud either |
+| `state` | `healthy`, `pending`, `failed` or `unknown` |
+| `lastDeploymentId` | The last deployment made from this folder, which need not be the newest |
+| `alsoLinkedTo` | `kora-cloud` when this reports another platform (or none) while the folder is linked to a Kora Cloud project. `--platform kora-cloud` asks that one |
+| `cloud` | `null` on every platform but Kora Cloud |
+| `cloud.running` | The version production runs, `null` before the first deployment is live |
+| `cloud.latestDeployment` | The newest deployment: the running version's own, unless a newer one is under way, failed or was cancelled. `failure` has a `code` and a `message` |
+| `cloud.*.source.kind` | `git`, `cli` (uploaded with `kora deploy`) or `unknown`. `commit` is `null` for an upload that wasn't one clean commit |
+| `cloud.buildingCommit` | The commit of a push being built, which has no deployment yet |
+| `cloud.repository.status` | `connected`, `not_connected`, or `unknown` when this Kora Cloud is too old to say |
+| `cloud.repository.problem` | Why Kora Cloud can't build from the repository at the moment, such as `repository_removed` |
 
 ### AWS ECS
 
@@ -517,6 +585,29 @@ tokens, `KORA_TRUST_PROXY`, `KORA_ALLOWED_ORIGINS` and the blob store settings (
 `KORA_BLOB_DIR`) to the container: every setting the template server and `createProductionServer`
 read. A legacy `AUTH_SECRET` is forwarded as `KORA_AUTH_SECRET`,
 with a warning.
+
+---
+
+## cloud repo
+
+```bash
+kora cloud repo connect [--no-browser]
+kora cloud repo disconnect [--confirm]
+kora cloud repo auto-deploy on|off [--confirm]
+```
+
+Manages the GitHub repository a Kora Cloud project deploys from, for the project this folder is
+linked to.
+
+- `connect` opens the console page that connects a repository, or changes the repository, folder or
+  branch, and prints its address (`--no-browser` only prints it). It is finished in the browser,
+  because GitHub asks you to approve it there.
+- `disconnect` stops deploying from the repository. The running version and the project's data,
+  settings, secrets, domains and backups stay, and `kora deploy` keeps working. A push that is
+  waiting, building or deploying is stopped, unless it has already started going live.
+- `auto-deploy` turns deploying on every push to the production branch on or off, from the next push.
+
+`disconnect` and `auto-deploy` ask first. Without a terminal, as in CI, they need `--confirm`.
 
 ---
 

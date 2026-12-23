@@ -228,7 +228,7 @@ The `--confirm` flag tells Kora to fail fast instead of prompting.
 kora deploy status
 ```
 
-Shows whether your app is healthy, its URL, and sync endpoint. On Kora Cloud it also says how the running version is doing (Kora Cloud reads it every few minutes), not only whether the latest deployment finished.
+Shows whether your app is healthy, its URL, and sync endpoint. On Kora Cloud it also says how the running version is doing (Kora Cloud reads it every few minutes), not only whether the latest deployment finished, which commit is running and where it came from, and the connected repository. `--json` prints it all as [one object](/api/cli#deploy-status-json) for scripts.
 
 ### Restart
 
