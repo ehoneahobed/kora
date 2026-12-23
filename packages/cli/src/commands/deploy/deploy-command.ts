@@ -104,6 +104,7 @@ export const deployCommand = defineCommand({
 				const logger = createLogger()
 				if (!report.platform) {
 					logger.warn(report.message)
+					if (report.alsoLinkedTo) logger.info(LINKED_TOO)
 					return
 				}
 				logger.banner()
@@ -116,10 +117,7 @@ export const deployCommand = defineCommand({
 				logger.step(`Live URL: ${report.liveUrl ?? 'n/a'}`)
 				logger.step(`Sync URL: ${report.syncUrl ?? 'n/a'}`)
 				if (report.cloud) for (const line of describeDetails(report.cloud)) logger.step(line)
-				if (report.alsoLinkedTo)
-					logger.info(
-						`This folder is linked to a Kora Cloud project too: kora deploy status --platform ${report.alsoLinkedTo}`,
-					)
+				if (report.alsoLinkedTo) logger.info(LINKED_TOO)
 			},
 		}),
 		rollback: defineCommand({
@@ -128,6 +126,7 @@ export const deployCommand = defineCommand({
 				description: 'Rollback the current deployment',
 			},
 			args: {
+				platform: platformArg,
 				id: {
 					type: 'positional',
 					description: 'Optional deployment identifier',
@@ -137,24 +136,18 @@ export const deployCommand = defineCommand({
 			async run({ args }) {
 				const logger = createLogger()
 				const projectRoot = await requireProjectRoot()
-				const state = await readDeployState(projectRoot)
-				if (!state) {
-					logger.warn('No deployment state found. Run `kora deploy` first.')
+				const target = await findDeployment(projectRoot, args.platform)
+				if (!target.platform) {
+					logger.warn(target.message)
 					return
 				}
-
-				const adapter = createDeployAdapter(state.platform)
-				configureAdapterContext(adapter, {
-					projectRoot,
-					appName: state.appName,
-					region: state.region,
-				})
+				const { adapter, platform, state } = target
 				const deploymentId =
 					typeof args.id === 'string' && args.id.length > 0
 						? args.id
-						: (state.lastDeploymentId ?? 'latest')
+						: (state?.lastDeploymentId ?? 'latest')
 				await adapter.rollback(deploymentId)
-				logger.success(`Rolled back ${state.platform} deployment to ${deploymentId}.`)
+				logger.success(`Rolled back ${platform} deployment to ${deploymentId}.`)
 			},
 		}),
 		restart: defineCommand({
@@ -167,8 +160,8 @@ export const deployCommand = defineCommand({
 				const logger = createLogger()
 				const projectRoot = await requireProjectRoot()
 				const target = await findDeployment(projectRoot, args.platform)
-				if (!target) {
-					logger.warn(NOT_DEPLOYED)
+				if (!target.platform) {
+					logger.warn(target.message)
 					return
 				}
 				const { adapter, platform } = target
@@ -180,7 +173,7 @@ export const deployCommand = defineCommand({
 				}
 				await adapter.restart()
 				logger.success(
-					'Restarting: the running version starts again with the same release and data. `kora deploy status` shows how it is running.',
+					`Restarting: the running version starts again with the same release and data. \`kora deploy status${args.platform ? ` --platform ${platform}` : ''}\` shows how it is running.`,
 				)
 			},
 		}),
@@ -194,8 +187,8 @@ export const deployCommand = defineCommand({
 				const logger = createLogger()
 				const projectRoot = await requireProjectRoot()
 				const target = await findDeployment(projectRoot, args.platform)
-				if (!target) {
-					logger.warn(NOT_DEPLOYED)
+				if (!target.platform) {
+					logger.warn(target.message)
 					return
 				}
 				const { adapter, platform } = target
@@ -346,6 +339,8 @@ export const deployCommand = defineCommand({
 	},
 })
 
+const LINKED_TOO =
+	'This folder is linked to a Kora Cloud project too: kora deploy status --platform kora-cloud'
 const NOT_DEPLOYED = 'No deployment state found. Run `kora deploy` first.'
 
 interface DeploymentTarget {
@@ -357,6 +352,13 @@ interface DeploymentTarget {
 	adapter: DeployAdapter
 }
 
+interface NoDeploymentTarget {
+	platform: null
+	/** Why there is nothing to ask about. */
+	message: string
+	linked: boolean
+}
+
 /**
  * The deployment to ask about: on the platform asked for, else where this folder last deployed,
  * else the Kora Cloud project it is linked to, even if nothing was ever deployed from here.
@@ -364,7 +366,7 @@ interface DeploymentTarget {
 async function findDeployment(
 	projectRoot: string,
 	asked?: unknown,
-): Promise<DeploymentTarget | null> {
+): Promise<DeploymentTarget | NoDeploymentTarget> {
 	const saved = await readDeployState(projectRoot)
 	const linked = (await readProjectLink(projectRoot)) !== null
 	if (asked !== undefined && !(typeof asked === 'string' && isDeployPlatform(asked)))
@@ -372,9 +374,14 @@ async function findDeployment(
 			`Unknown platform "${String(asked)}". Choose one of: ${DEPLOY_PLATFORMS.join(', ')}.`,
 		)
 	const platform = asked ?? saved?.platform ?? (linked ? 'kora-cloud' : null)
-	if (!platform) return null
+	if (!platform) return { platform: null, message: NOT_DEPLOYED, linked }
 	const state = saved?.platform === platform ? saved : null
-	if (!state && !(platform === 'kora-cloud' && linked)) return null
+	if (!state && !(platform === 'kora-cloud' && linked))
+		return {
+			platform: null,
+			message: `Nothing was deployed to ${platform} from this folder.`,
+			linked,
+		}
 	const adapter = createDeployAdapter(platform)
 	configureAdapterContext(adapter, {
 		projectRoot,
@@ -404,24 +411,30 @@ interface StatusReport {
 
 async function readStatusReport(projectRoot: string, asked?: unknown): Promise<StatusReport> {
 	const target = await findDeployment(projectRoot, asked)
-	if (!target)
+	if (!target.platform)
 		return {
 			schemaVersion: 1,
 			platform: null,
 			app: null,
 			region: null,
 			state: 'unknown',
-			message: NOT_DEPLOYED,
+			message: target.message,
 			liveUrl: null,
 			syncUrl: null,
 			lastDeploymentId: null,
-			alsoLinkedTo: null,
+			alsoLinkedTo: target.linked ? 'kora-cloud' : null,
 			cloud: null,
 		}
 	const { platform, state, linked, adapter } = target
-	const { status, cloud } = adapter.statusReport
-		? await adapter.statusReport()
-		: { status: await adapter.status(), cloud: null }
+	const alsoLinkedTo = linked && platform !== 'kora-cloud' ? 'kora-cloud' : null
+	const { status, cloud } = await (adapter.statusReport
+		? adapter.statusReport()
+		: adapter.status().then((found) => ({ status: found, cloud: null }))
+	).catch((error: unknown) => {
+		// The project it is linked to may be the one that matters now, so an error doesn't hide it.
+		if (alsoLinkedTo) createLogger().warn(LINKED_TOO)
+		throw error
+	})
 	// What Kora Cloud answers is current. The addresses saved at the last deploy may not be.
 	const liveUrl = status.liveUrl ?? (cloud ? null : (state?.liveUrl ?? null))
 	return {
@@ -434,7 +447,7 @@ async function readStatusReport(projectRoot: string, asked?: unknown): Promise<S
 		liveUrl,
 		syncUrl: cloud ? (liveUrl ? syncUrlFor(liveUrl) : null) : (state?.syncUrl ?? null),
 		lastDeploymentId: state?.lastDeploymentId ?? null,
-		alsoLinkedTo: linked && platform !== 'kora-cloud' ? 'kora-cloud' : null,
+		alsoLinkedTo,
 		cloud,
 	}
 }

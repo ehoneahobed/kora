@@ -185,11 +185,23 @@ async function supported(change: Promise<void>): Promise<void> {
 	}
 }
 
-/** Whether --confirm was given. citty takes `--confirm=no` as a yes, so any such value is refused. */
-export function confirmed(rawArgs: readonly string[], value: unknown): boolean {
+/**
+ * Whether --confirm was given, and nothing beside it says otherwise. citty takes `--confirm=no` as a
+ * yes and `--confirm no` as a yes with a stray word, so both are refused. `words` is how many words
+ * the command itself takes.
+ */
+export function confirmed(
+	rawArgs: readonly string[],
+	args: { confirm?: unknown; _: readonly string[] },
+	words: number,
+): boolean {
 	const odd = rawArgs.find((arg) => /^--confirm=(?!(true|false)$)/.test(arg))
 	if (odd) throw new CliError(`${odd} isn't clear. Pass --confirm to go ahead, or leave it out.`)
-	return value === true
+	const extra = args._[words]
+	if (extra !== undefined)
+		throw new CliError(`"${extra}" isn't expected here, so nothing was changed.`)
+	if (rawArgs.includes('--confirm=false') || rawArgs.includes('--no-confirm')) return false
+	return args.confirm === true
 }
 
 const confirmArg = {
@@ -223,7 +235,7 @@ const repoCommand = defineCommand({
 			meta: { name: 'disconnect', description: 'Stop deploying from the connected repository' },
 			args: confirmArg,
 			async run({ args, rawArgs }) {
-				await runRepoDisconnect({ confirmed: confirmed(rawArgs, args.confirm) })
+				await runRepoDisconnect({ confirmed: confirmed(rawArgs, args, 0) })
 			},
 		}),
 		'auto-deploy': defineCommand({
@@ -237,7 +249,7 @@ const repoCommand = defineCommand({
 			},
 			async run({ args, rawArgs }) {
 				await runRepoAutoDeploy(String(args.state ?? ''), {
-					confirmed: confirmed(rawArgs, args.confirm),
+					confirmed: confirmed(rawArgs, args, 1),
 				})
 			},
 		}),

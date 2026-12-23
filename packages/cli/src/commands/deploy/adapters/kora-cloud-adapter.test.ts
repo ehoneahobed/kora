@@ -238,7 +238,7 @@ test('status says how the running version is doing, not only that the deployment
 	expect(status.message).toContain(
 		'Running: failing (The container keeps restarting), checked 3 minutes ago.',
 	)
-	expect(status.message).toContain('`kora deploy restart`')
+	expect(status.message).toContain('`kora deploy restart --platform kora-cloud`')
 	const healthy = await linkedCloud({ state: 'healthy', detail: null, checkedAt })
 	expect(await healthy.adapter.status()).toMatchObject({
 		state: 'healthy',

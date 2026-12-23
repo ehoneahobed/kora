@@ -1,8 +1,10 @@
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { defineCommand, runCommand } from 'citty'
 import { expect, test } from 'vitest'
 import { KoraCloudClient } from '../../cloud/cloud-client'
+import { foldOptionValues } from '../../utils/argv'
 import type { Logger } from '../../utils/logger'
 import { confirmed, runRepoAutoDeploy, runRepoConnect, runRepoDisconnect } from './cloud-command'
 
@@ -175,10 +177,27 @@ test('a folder that is not linked says to deploy first', async () => {
 	await expect(runRepoConnect(cloud.options)).rejects.toThrow(/not linked/)
 })
 
-test('--confirm=no is refused, never taken as a yes', () => {
-	expect(() => confirmed(['--confirm=no'], true)).toThrow(/--confirm=no/)
-	expect(confirmed(['--confirm'], true)).toBe(true)
-	expect(confirmed(['--confirm=true'], true)).toBe(true)
-	expect(confirmed(['--confirm=false'], false)).toBe(false)
-	expect(confirmed([], false)).toBe(false)
+test('only a plain --confirm is a yes, however else it is written', async () => {
+	const seen: boolean[] = []
+	const command = defineCommand({
+		args: { state: { type: 'positional', required: false }, confirm: { type: 'boolean' } },
+		run: ({ args, rawArgs }) => {
+			seen.push(confirmed(rawArgs, args, 1))
+		},
+	})
+	const read = async (...typed: string[]) => {
+		const rawArgs = foldOptionValues(['cloud', ...typed]).slice(1)
+		await runCommand(command, { rawArgs })
+		return seen.pop()
+	}
+	expect(await read('off', '--confirm')).toBe(true)
+	expect(await read('--confirm', 'off')).toBe(true)
+	expect(await read('off', '--confirm=true')).toBe(true)
+	expect(await read('off')).toBe(false)
+	expect(await read('off', '--confirm', 'false')).toBe(false)
+	expect(await read('off', '--confirm=false')).toBe(false)
+	expect(await read('off', '--no-confirm')).toBe(false)
+	expect(await read('off', '--confirm=false', '--confirm')).toBe(false)
+	await expect(read('off', '--confirm=no')).rejects.toThrow(/--confirm=no/)
+	await expect(read('off', '--confirm', 'no')).rejects.toThrow(/"no"/)
 })

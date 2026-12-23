@@ -246,7 +246,7 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 						? 'pending'
 						: 'unknown'
 		const running = runtime
-			? ` Running: ${runtime.state === 'unhealthy' ? 'failing' : runtime.state}${runtime.detail ? ` (${runtime.detail})` : ''}, checked ${ago(runtime.checkedAt)}.${runtime.state === 'unhealthy' ? ' `kora deploy logs` shows why; `kora deploy restart` starts it again.' : ''}`
+			? ` Running: ${runtime.state === 'unhealthy' ? 'failing' : runtime.state}${runtime.detail ? ` (${runtime.detail})` : ''}, checked ${ago(runtime.checkedAt)}.${runtime.state === 'unhealthy' ? ' `kora deploy logs --platform kora-cloud` shows why; `kora deploy restart --platform kora-cloud` starts it again.' : ''}`
 			: ''
 		return {
 			status: {

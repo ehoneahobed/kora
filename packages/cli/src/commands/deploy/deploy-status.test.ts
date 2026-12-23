@@ -174,3 +174,32 @@ test('logs and restart work in a folder that is only linked, as status suggests 
 	expect(requests.some((request) => request.startsWith('POST'))).toBe(true)
 	expect(requests.some((request) => request.includes('/logs'))).toBe(true)
 })
+
+test('rollback --platform acts on that platform or refuses, never on the one deployed to last', async () => {
+	await link()
+	await deployedBefore('railway')
+	const rollback = vi.spyOn(RailwayAdapter.prototype, 'rollback').mockResolvedValue()
+	await expect(run('rollback', 'dpl_x', '--platform=kora-cloud')).rejects.toThrow(/console/i)
+	await run('rollback', 'dpl_x', '--platform=fly')
+	expect(printed.join('')).toContain('Nothing was deployed to fly from this folder')
+	expect(rollback).not.toHaveBeenCalled()
+	await run('rollback', 'dpl_x')
+	expect(rollback).toHaveBeenCalledWith('dpl_x')
+})
+
+test('a platform this folder never deployed to is said as that, with the project it is linked to', async () => {
+	await link()
+	expect(JSON.parse(await status('--json', '--platform=fly'))).toMatchObject({
+		platform: null,
+		message: 'Nothing was deployed to fly from this folder.',
+		alsoLinkedTo: 'kora-cloud',
+	})
+})
+
+test('the link to Kora Cloud is still said when the other platform cannot be asked', async () => {
+	await link()
+	await deployedBefore('railway')
+	vi.spyOn(RailwayAdapter.prototype, 'status').mockRejectedValue(new Error('railway not found'))
+	await expect(status()).rejects.toThrow('railway not found')
+	expect(printed.join('')).toContain('kora deploy status --platform kora-cloud')
+})

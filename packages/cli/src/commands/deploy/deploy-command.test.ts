@@ -521,9 +521,7 @@ describe('deployCommand', () => {
 			rawArgs: [],
 			cmd: subCommands.status,
 		} as DeployRunContext)
-		expect(loggerMock.warn).toHaveBeenCalledWith(
-			'No deployment state found. Run `kora deploy` first.',
-		)
+		expect(loggerMock.warn).toHaveBeenCalledWith('Nothing was deployed to fly from this folder.')
 	})
 
 	test('status subcommand prints persisted state values', async () => {

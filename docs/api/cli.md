@@ -465,7 +465,7 @@ kora deploy [--platform kora-cloud|fly|railway|aws-ecs|aws-lightsail] [--app <na
 kora deploy status [--platform <name>] [--json]
 kora deploy logs [--platform <name>]
 kora deploy restart [--platform <name>]
-kora deploy rollback [id]
+kora deploy rollback [id] [--platform <name>]
 ```
 
 Generates a Dockerfile, bundles `server.ts`, builds the client with Vite, provisions the app and
@@ -557,10 +557,10 @@ don't know as unknown. A field is `null` when it doesn't apply or the platform d
 
 | Field | Meaning |
 |-------|---------|
-| `platform` | `null` when nothing was deployed from this folder and it isn't linked to Kora Cloud |
+| `platform` | `null` when this folder was never deployed to the platform asked about; `message` says so. Without `--platform`, that means nowhere, and it isn't linked to Kora Cloud either |
 | `state` | `healthy`, `pending`, `failed` or `unknown` |
 | `lastDeploymentId` | The last deployment made from this folder, which need not be the newest |
-| `alsoLinkedTo` | `kora-cloud` when this reports another platform while the folder is linked to a Kora Cloud project too. `--platform kora-cloud` asks that one |
+| `alsoLinkedTo` | `kora-cloud` when this reports another platform (or none) while the folder is linked to a Kora Cloud project. `--platform kora-cloud` asks that one |
 | `cloud` | `null` on every platform but Kora Cloud |
 | `cloud.running` | The version production runs, `null` before the first deployment is live |
 | `cloud.latestDeployment` | The newest deployment: the running version's own, unless a newer one is under way, failed or was cancelled. `failure` has a `code` and a `message` |

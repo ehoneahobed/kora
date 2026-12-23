@@ -40,3 +40,33 @@ test('a flag before a subcommand reaches the subcommand, instead of being droppe
 	])
 		expect(flagsAfterSubcommand(untouched)).toEqual(untouched)
 })
+
+test('a value written after its flag stays with it, so "--confirm false" never becomes a yes', () => {
+	const read = (...argv: string[]) => flagsAfterSubcommand(foldOptionValues(argv))
+	expect(read('cloud', 'repo', 'disconnect', '--confirm', 'false')).toEqual([
+		'cloud',
+		'repo',
+		'disconnect',
+		'--confirm=false',
+	])
+	expect(read('cloud', 'repo', '--confirm', 'false', 'disconnect')).toEqual([
+		'cloud',
+		'repo',
+		'disconnect',
+		'--confirm=false',
+	])
+	// What follows the subcommand keeps its order.
+	expect(read('cloud', 'repo', 'auto-deploy', '--confirm', 'off')).toEqual([
+		'cloud',
+		'repo',
+		'auto-deploy',
+		'--confirm',
+		'off',
+	])
+	expect(read('deploy', '--platform', 'fly', 'rollback', 'dpl_1')).toEqual([
+		'deploy',
+		'rollback',
+		'dpl_1',
+		'--platform=fly',
+	])
+})
