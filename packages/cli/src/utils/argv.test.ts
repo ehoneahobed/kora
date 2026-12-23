@@ -32,6 +32,9 @@ test('a flag before a subcommand reaches the subcommand, instead of being droppe
 		'off',
 		'--confirm',
 	])
+	expect(
+		flagsAfterSubcommand(['--confirm', 'deploy', '--platform=kora-cloud', 'rollback']),
+	).toEqual(['deploy', 'rollback', '--confirm', '--platform=kora-cloud'])
 	for (const untouched of [
 		['deploy', '--prod', '--confirm'],
 		['deploy', 'status', '--json'],

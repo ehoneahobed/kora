@@ -51,9 +51,10 @@ const SUBCOMMANDS: CommandTree = {
  * its order. Run it after foldOptionValues, which ties each value to its flag.
  */
 export function flagsAfterSubcommand(argv: readonly string[]): string[] {
-	let level = SUBCOMMANDS[argv[0] ?? '']
-	let last = 0
-	for (let index = 1; level && index < argv.length; index += 1) {
+	let last = argv.findIndex((arg) => !arg.startsWith('-'))
+	let level = SUBCOMMANDS[argv[last] ?? '']
+	if (!level) return [...argv]
+	for (let index = last + 1; level && index < argv.length; index += 1) {
 		const arg = argv[index] ?? ''
 		if (arg.startsWith('-')) continue
 		level = level[arg]
