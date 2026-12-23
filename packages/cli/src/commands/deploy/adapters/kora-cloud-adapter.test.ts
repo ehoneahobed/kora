@@ -192,7 +192,7 @@ test('without a sign-in, deploying says to run kora login', async () => {
 })
 
 /** A linked project whose overview reports `runtime`, recording restarts. */
-async function linkedCloud(runtime: unknown) {
+async function linkedCloud(runtime: unknown, latest = 'ready') {
 	const root = await mkdtemp(join(tmpdir(), 'kora-cloud-'))
 	await import('node:fs/promises').then(async ({ mkdir, writeFile }) => {
 		await mkdir(join(root, '.kora'), { recursive: true })
@@ -207,7 +207,7 @@ async function linkedCloud(runtime: unknown) {
 		if (pathname === '/v1/projects/prj_1/overview')
 			return Response.json({
 				production: { publicUrl: 'https://my-app.onkora.app' },
-				latestDeployment: { status: 'ready' },
+				latestDeployment: { status: latest },
 				...(runtime === undefined ? {} : { runtime }),
 			})
 		if (pathname === '/v1/projects/prj_1/restart' && init?.method === 'POST') {
@@ -250,6 +250,16 @@ test('status says how the running version is doing, not only that the deployment
 		message: 'Latest deployment: ready.',
 		liveUrl: 'https://my-app.onkora.app',
 	})
+})
+
+test('a deployment that was called off leaves the running version as the answer, not "pending"', async () => {
+	const cloud = await linkedCloud(
+		{ state: 'healthy', detail: null, checkedAt: new Date().toISOString() },
+		'cancelled',
+	)
+	expect((await cloud.adapter.status()).state).toBe('healthy')
+	const report = await cloud.adapter.statusReport()
+	expect(report.cloud?.repository.status).toBe('unknown')
 })
 
 test('restart asks Kora Cloud to restart production', async () => {

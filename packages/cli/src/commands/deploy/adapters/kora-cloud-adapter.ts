@@ -1,5 +1,6 @@
 import { type CloudDeploymentState, KoraCloudClient } from '../../../cloud/cloud-client'
 import { readCredentials } from '../../../cloud/credentials'
+import { ago, deploymentDetails } from '../../../cloud/deployment-details'
 import { type ProjectLink, readProjectLink, writeProjectLink } from '../../../cloud/project-link'
 import { MAX_UPLOAD_BYTES, type PackedSource, packSource } from '../../../cloud/source-archive'
 import { KoraCloudError, KoraCloudSignInRequiredError } from '../../../errors'
@@ -10,6 +11,7 @@ import type {
 	ContextAwareDeployAdapter,
 	DeployResult,
 	DeploymentStatus,
+	DeploymentStatusReport,
 	LogLine,
 	LogOptions,
 	ProjectConfig,
@@ -214,9 +216,17 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 	}
 
 	public async status(): Promise<DeploymentStatus> {
+		return (await this.statusReport()).status
+	}
+
+	public async statusReport(): Promise<DeploymentStatusReport> {
 		const client = await this.client()
 		const link = await readProjectLink(this.projectRoot)
-		if (!link) return { state: 'unknown', message: 'Not linked to a Kora Cloud project yet.' }
+		if (!link)
+			return {
+				status: { state: 'unknown', message: 'Not linked to a Kora Cloud project yet.' },
+				cloud: null,
+			}
 		const overview = await client.projectOverview(link.projectId)
 		const status = overview.latestDeployment?.status
 		const liveUrl = overview.production?.publicUrl ?? undefined
@@ -226,20 +236,24 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 		const state =
 			status === 'failed' || runtime?.state === 'unhealthy'
 				? 'failed'
-				: status === 'ready'
+				: // One called off changed nothing: what ran before still does.
+					status === 'ready' || (status === 'cancelled' && liveUrl)
 					? runtime?.state === 'unknown'
 						? 'unknown'
 						: 'healthy'
-					: status
+					: status && status !== 'cancelled'
 						? 'pending'
 						: 'unknown'
 		const running = runtime
 			? ` Running: ${runtime.state === 'unhealthy' ? 'failing' : runtime.state}${runtime.detail ? ` (${runtime.detail})` : ''}, checked ${ago(runtime.checkedAt)}.${runtime.state === 'unhealthy' ? ' `kora deploy logs` shows why; `kora deploy restart` starts it again.' : ''}`
 			: ''
 		return {
-			state,
-			message: status ? `Latest deployment: ${status}.${running}` : 'Not deployed yet.',
-			...(liveUrl ? { liveUrl } : {}),
+			status: {
+				state,
+				message: status ? `Latest deployment: ${status}.${running}` : 'Not deployed yet.',
+				...(liveUrl ? { liveUrl } : {}),
+			},
+			cloud: deploymentDetails(overview),
 		}
 	}
 
@@ -339,18 +353,9 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 	}
 }
 
-function syncUrlFor(publicUrl: string): string {
+export function syncUrlFor(publicUrl: string): string {
 	const url = new URL(publicUrl)
 	url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:'
 	url.pathname = DEFAULT_SYNC_PATH
 	return url.toString()
-}
-
-/** "3 minutes ago", for a reading's time. */
-function ago(at: string, now: number = Date.now()): string {
-	const minutes = Math.max(0, Math.round((now - Date.parse(at)) / 60_000))
-	if (minutes < 1) return 'just now'
-	if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'} ago`
-	const hours = Math.round(minutes / 60)
-	return `${hours} hour${hours === 1 ? '' : 's'} ago`
 }

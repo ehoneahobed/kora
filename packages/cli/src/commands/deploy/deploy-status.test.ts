@@ -1,0 +1,105 @@
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { runCommand } from 'citty'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { deployCommand } from './deploy-command'
+
+const server = createServer((request, response) => {
+	response.setHeader('content-type', 'application/json')
+	response.end(
+		JSON.stringify({
+			project: { id: 'prj_1', name: 'Forms', slug: 'forms' },
+			production: { publicUrl: 'https://forms.example', activeReleaseId: 'rel_1', running: null },
+			latestDeployment: { id: 'dpl_1', releaseId: 'rel_1', status: 'ready', currentStage: 'ready' },
+			repository: null,
+		}),
+	)
+})
+const cwd = process.cwd()
+let printed: string[] = []
+
+beforeEach(async () => {
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+	const root = await mkdtemp(join(tmpdir(), 'kora-status-'))
+	await writeFile(
+		join(root, 'package.json'),
+		JSON.stringify({ name: 'forms', dependencies: { korajs: '*' } }),
+	)
+	vi.stubEnv('KORA_CLOUD_API_URL', `http://127.0.0.1:${(server.address() as AddressInfo).port}`)
+	vi.stubEnv('KORA_CLOUD_TOKEN', 'kcli_test')
+	process.chdir(root)
+	printed = []
+	vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+		printed.push(String(chunk))
+		return true
+	})
+	for (const method of ['log', 'warn', 'error'] as const)
+		vi.spyOn(console, method).mockImplementation((...parts) => {
+			printed.push(`${parts.join(' ')}\n`)
+		})
+})
+
+afterEach(async () => {
+	process.chdir(cwd)
+	vi.restoreAllMocks()
+	vi.unstubAllEnvs()
+	await new Promise((resolve) => server.close(resolve))
+})
+
+async function status(...args: string[]): Promise<string> {
+	await runCommand(deployCommand, { rawArgs: ['status', ...args] })
+	return printed.join('')
+}
+
+async function link(): Promise<void> {
+	await mkdir('.kora', { recursive: true })
+	await writeFile(
+		'.kora/cloud.json',
+		JSON.stringify({ organizationId: 'org_1', projectId: 'prj_1' }),
+	)
+}
+
+test('--json prints one object and nothing else, also in a linked folder that never deployed', async () => {
+	await link()
+	const report = JSON.parse(await status('--json'))
+	expect(Object.keys(report)).toEqual([
+		'schemaVersion',
+		'platform',
+		'app',
+		'region',
+		'state',
+		'message',
+		'liveUrl',
+		'syncUrl',
+		'lastDeploymentId',
+		'cloud',
+	])
+	expect(report).toMatchObject({
+		schemaVersion: 1,
+		platform: 'kora-cloud',
+		app: 'forms',
+		state: 'healthy',
+		liveUrl: 'https://forms.example',
+		syncUrl: 'wss://forms.example/kora-sync',
+		cloud: { running: { releaseId: 'rel_1' }, repository: { status: 'not_connected' } },
+	})
+})
+
+test('--json is an object too when nothing was ever deployed or linked', async () => {
+	expect(JSON.parse(await status('--json'))).toMatchObject({
+		schemaVersion: 1,
+		platform: null,
+		state: 'unknown',
+		cloud: null,
+	})
+})
+
+test('without --json the same facts are lines to read', async () => {
+	await link()
+	const text = await status()
+	expect(text).toContain('Platform: kora-cloud')
+	expect(text).toContain('Repository: not connected')
+})

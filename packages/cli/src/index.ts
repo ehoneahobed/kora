@@ -39,6 +39,7 @@ export {
 	type DeployAdapter,
 	type DeployPlatform,
 	type DeploymentStatus,
+	type DeploymentStatusReport,
 	type DeployResult,
 	type LogLine,
 	type LogOptions,

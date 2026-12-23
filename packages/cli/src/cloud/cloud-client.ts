@@ -54,6 +54,66 @@ export interface CloudDeploymentEvent {
 	message: string
 }
 
+/** Where a version's code came from and what started its deployment. Kinds and causes may be added. */
+export interface CloudDeploymentSource {
+	startedBy: string | null
+	origin: {
+		kind: string
+		repository?: string | null
+		branch?: string | null
+		commitSha?: string | null
+		uploadedBy?: string | null
+	}
+}
+
+export interface CloudDeploymentItem {
+	id: string
+	releaseId: string
+	createdAt: string
+	commitSha: string | null
+	repository: string | null
+	branch: string | null
+	source?: CloudDeploymentSource
+}
+
+/** A project's overview, as far as the CLI reads it. What is optional is absent from older hosts. */
+export interface CloudProjectOverview {
+	project?: { id: string; name: string; slug: string }
+	production: {
+		publicUrl: string | null
+		activeReleaseId?: string | null
+		/** The deployment that put the running version live. */
+		running?: CloudDeploymentItem | null
+	} | null
+	latestDeployment: {
+		id?: string
+		releaseId?: string
+		status: string
+		currentStage?: string
+		failure?: { code: string; message: string }
+	} | null
+	latestCommitSha?: string | null
+	latestDeploymentSource?: CloudDeploymentSource | null
+	/** A push being built, which has no deployment yet. */
+	buildingCommitSha?: string | null
+	/** Null when no repository is connected. */
+	repository?: {
+		repository: string
+		productionBranch: string
+		automaticProductionDeployments?: boolean
+	} | null
+	/** Why the connected repository can't be built from now. */
+	githubProblem?: { reason: string } | null
+	/** Where this Kora Cloud's console is. */
+	consoleUrl?: string | null
+	/** Production's running version as Kora Cloud last read it. */
+	runtime?: {
+		state: 'healthy' | 'unhealthy' | 'unknown'
+		detail: string | null
+		checkedAt: string
+	} | null
+}
+
 export interface CloudLogLine {
 	time: string
 	stream: 'stdout' | 'stderr' | 'platform'
@@ -84,7 +144,7 @@ export interface CloudBackup {
 
 export class KoraCloudClient {
 	public constructor(
-		private readonly apiUrl: string,
+		public readonly apiUrl: string,
 		private readonly token: string | null,
 		private readonly fetchImpl: typeof fetch = fetch,
 	) {}
@@ -167,17 +227,22 @@ export class KoraCloudClient {
 		return Array.isArray(response) ? response : response.items
 	}
 
-	public async projectOverview(projectId: string): Promise<{
-		production: { publicUrl: string | null; status?: string } | null
-		latestDeployment: { status: string } | null
-		/** Production's running version as Kora Cloud last read it; absent from older hosts. */
-		runtime?: {
-			state: 'healthy' | 'unhealthy' | 'unknown'
-			detail: string | null
-			checkedAt: string
-		} | null
-	}> {
+	public async projectOverview(projectId: string): Promise<CloudProjectOverview> {
 		return await this.request('GET', `/v1/projects/${encodeURIComponent(projectId)}/overview`)
+	}
+
+	/** Whether every push to the production branch deploys, from the next push on. */
+	public async setDeployOnPush(projectId: string, enabled: boolean): Promise<void> {
+		await this.request(
+			'PUT',
+			`/v1/projects/${encodeURIComponent(projectId)}/repository/production-deployments`,
+			{ json: { enabled } },
+		)
+	}
+
+	/** Removes the project's connection to its repository. What runs stays. */
+	public async disconnectRepository(projectId: string): Promise<void> {
+		await this.request('DELETE', `/v1/projects/${encodeURIComponent(projectId)}/repository`)
 	}
 
 	/** Restarts production's running version: same release, settings and data. Kora Cloud does it within seconds. */

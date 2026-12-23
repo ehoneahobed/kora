@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty'
 import { agentsCommand } from './commands/agents/agents-command'
 import { backupCommand } from './commands/backup/backup-command'
+import { cloudCommand } from './commands/cloud/cloud-command'
 import { compactCommand } from './commands/compact/compact-command'
 import { createCommand } from './commands/create/create-command'
 import { deployCommand } from './commands/deploy/deploy-command'
@@ -26,6 +27,7 @@ const main = defineCommand({
 	subCommands: {
 		'agents-md': agentsCommand,
 		backup: backupCommand,
+		cloud: cloudCommand,
 		compact: compactCommand,
 		create: createCommand,
 		dev: devCommand,
