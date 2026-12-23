@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { defineCommand, runCommand } from 'citty'
 import { expect, test } from 'vitest'
 import { KoraCloudClient } from '../../cloud/cloud-client'
-import { foldOptionValues } from '../../utils/argv'
+import { readArgs } from '../../utils/argv'
 import type { Logger } from '../../utils/logger'
 import { confirmed, runRepoAutoDeploy, runRepoConnect, runRepoDisconnect } from './cloud-command'
 
@@ -186,7 +186,7 @@ test('only a plain --confirm is a yes, however else it is written', async () => 
 		},
 	})
 	const read = async (...typed: string[]) => {
-		const rawArgs = foldOptionValues(['cloud', ...typed]).slice(1)
+		const rawArgs = await readArgs(command, typed)
 		await runCommand(command, { rawArgs })
 		return seen.pop()
 	}
@@ -197,7 +197,7 @@ test('only a plain --confirm is a yes, however else it is written', async () => 
 	expect(await read('off', '--confirm', 'false')).toBe(false)
 	expect(await read('off', '--confirm=false')).toBe(false)
 	expect(await read('off', '--no-confirm')).toBe(false)
-	expect(await read('off', '--confirm=false', '--confirm')).toBe(false)
+	await expect(read('off', '--confirm=false', '--confirm')).rejects.toThrow(/both/)
 	await expect(read('off', '--confirm=no')).rejects.toThrow(/--confirm=no/)
-	await expect(read('off', '--confirm', 'no')).rejects.toThrow(/"no"/)
+	await expect(read('off', '--confirm', 'no')).rejects.toThrow(/--confirm no/)
 })

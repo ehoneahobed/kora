@@ -109,6 +109,7 @@ describe('a yes/no flag is only ever a clear yes or no', () => {
 		[['go', '-p=no']],
 		[['go', '-p', 'no']],
 		[['go', '--dryRun=no']],
+		[['--', 'go', '--prod=no']],
 		[['go', '--dry-run=no']],
 		[['go', '--no-prod=false']],
 		[['--prod=no', 'go']],

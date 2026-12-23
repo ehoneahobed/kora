@@ -16,7 +16,6 @@ import { migrateCommand } from './commands/migrate/migrate-command'
 import { statusCommand } from './commands/status/status-command'
 import { studioCommand } from './commands/studio/studio-command'
 import { upgradeCommand } from './commands/upgrade/upgrade-command'
-import { flagsAfterSubcommand, foldOptionValues } from './utils/argv'
 import { runCli } from './utils/run-cli'
 
 const main = defineCommand({
@@ -47,4 +46,4 @@ const main = defineCommand({
 	},
 })
 
-void runCli(main, flagsAfterSubcommand(foldOptionValues(process.argv.slice(2))))
+void runCli(main, process.argv.slice(2))

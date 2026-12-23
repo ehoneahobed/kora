@@ -15,6 +15,9 @@ pnpm add -D @korajs/cli@beta
 
 Run `kora <command> --help` for the options of any command.
 
+A yes/no flag is a yes when it is written (`--force`) and a no as `--no-force` or `--force=false`. Any
+other answer, such as `--force=no`, stops the command before it does anything.
+
 ---
 
 ## Vite plugins (`@korajs/cli/vite`) {#vite}

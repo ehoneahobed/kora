@@ -1,6 +1,6 @@
 import { KoraError } from '@korajs/core'
 import { type ArgsDef, type CommandDef, runCommand, runMain } from 'citty'
-import { refuseUnclearFlags } from './flags'
+import { readArgs } from './argv'
 import { createLogger } from './logger'
 
 /**
@@ -13,17 +13,17 @@ export async function runCli<T extends ArgsDef = ArgsDef>(
 	main: CommandDef<T>,
 	rawArgs: string[],
 ): Promise<void> {
-	if (
-		rawArgs.includes('--help') ||
-		rawArgs.includes('-h') ||
-		(rawArgs.length === 1 && rawArgs[0] === '--version')
-	) {
-		await runMain(main, { rawArgs })
-		return
-	}
 	try {
-		await refuseUnclearFlags(main, rawArgs)
-		await runCommand(main, { rawArgs })
+		const args = await readArgs(main, rawArgs)
+		if (
+			args.includes('--help') ||
+			args.includes('-h') ||
+			(args.length === 1 && args[0] === '--version')
+		) {
+			await runMain(main, { rawArgs: args })
+			return
+		}
+		await runCommand(main, { rawArgs: args })
 	} catch (error) {
 		const logger = createLogger()
 		if (error instanceof KoraError) {
