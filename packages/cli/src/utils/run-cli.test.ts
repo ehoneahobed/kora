@@ -118,6 +118,13 @@ describe('a yes/no flag is only ever a clear yes or no', () => {
 		expect(ran).toEqual([])
 	})
 
+	test('help is shown whatever else is on the line', async () => {
+		vi.spyOn(console, 'log').mockImplementation(() => undefined)
+		vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+		await expect(runCli(main, ['go', '--prod=no', '--help'])).resolves.toBeUndefined()
+		expect(ran).toEqual([])
+	})
+
 	test.each([
 		[['go', '--prod'], true],
 		[['go', '--prod=true'], true],

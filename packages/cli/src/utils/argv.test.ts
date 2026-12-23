@@ -77,7 +77,15 @@ test.each<[string, Record<string, unknown>]>([
 		{ command: 'cloud repo auto-deploy', confirm: true, state: 'off' },
 	],
 	['cloud repo --confirm false disconnect', { command: 'cloud repo disconnect', confirm: false }],
+	['deploy --confirm rollback dpl_1', { command: 'deploy rollback', id: 'dpl_1' }],
+	['deploy rollback --confirm dpl_1', { command: 'deploy rollback', id: 'dpl_1' }],
+	['--verbose import f.kora', { command: 'import', file: 'f.kora' }],
 	// A value stays with its flag.
+	['create --template= app', { command: 'create', name: 'app', template: '' }],
+	['create --yes off', { command: 'create', name: 'off', yes: true }],
+	// After a -- only words follow, unless a subcommand does.
+	['deploy -- --prod', { command: 'deploy', prod: false }],
+	['-- --verbose migrate --apply', { command: 'migrate', apply: true }],
 	[
 		'deploy --platform fly --prod --app a',
 		{ command: 'deploy', platform: 'fly', prod: true, app: 'a' },
@@ -128,8 +136,45 @@ test.each([
 	'create -y --yes=false x',
 	'cloud repo disconnect --confirm=no',
 	'cloud repo disconnect --confirm off',
+	'-- --verbose upgrade --yes=no',
+	'create x --tailwind off',
+	'create --sync 0 x',
 ])('kora %s is refused', async (line) => {
 	await expect(read(line)).rejects.toThrow(/isn't clear|both/)
+})
+
+test.each([
+	[
+		'deploy rollback dpl_1 --platform=fly',
+		{ command: 'deploy rollback', id: 'dpl_1', platform: 'fly' },
+	],
+	[
+		'cloud repo auto-deploy off --confirm',
+		{ command: 'cloud repo auto-deploy', state: 'off', confirm: true },
+	],
+	[
+		'import f.kora --platform=kora-cloud',
+		{ command: 'import', file: 'f.kora', platform: 'kora-cloud' },
+	],
+	['create app --template=react-sync -y', { command: 'create', name: 'app', yes: true }],
+	[
+		'backup restore --file=b.kora --merge',
+		{ command: 'backup restore', file: 'b.kora', merge: true },
+	],
+])(
+	'a flag the command has no use for changes nothing, wherever it stands: kora %s',
+	async (line, expected) => {
+		const typed = line.split(' ')
+		for (const stray of ['--verbose', '-x', '--prod', '--confirm'])
+			for (let at = 0; at <= typed.length; at += 1)
+				expect(await read(typed.toSpliced(at, 0, stray).join(' '))).toMatchObject(expected)
+	},
+)
+
+test('an option that takes the command for its value leaves no command to run', async () => {
+	for (const line of ['--app deploy --prod=no', '--app deploy --prod'])
+		expect((await read(line)).command).toBe('')
+	expect((await read('backup --url restore --merge')).command).toBe('backup')
 })
 
 test('the refusal says how to write each answer, with the name the command knows', async () => {

@@ -15,7 +15,10 @@ type Options = Map<string, Option>
  * definitions. By itself citty:
  * - picks a subcommand as the first word without a dash, so `--platform fly` names one called `fly`;
  * - gives a flag written before a subcommand to the parent command, which drops it;
+ * - takes the word after a flag it doesn't know for that flag's value, so an id can go missing;
  * - takes every value but `false` as a yes, so `kora deploy --prod=no` would deploy to production.
+ *
+ * So the words come first, then the flags, each with its value joined to it.
  *
  * A yes/no flag that isn't clear is refused here, before anything runs.
  */
@@ -24,26 +27,32 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 	argv: readonly string[],
 ): Promise<string[]> {
 	const { path, command, options, rest } = await findCommand(main as CommandDef, argv)
-	const takesWord = Object.values(await argsOf(command)).some((arg) => arg.type === 'positional')
+	const places = Object.values(await argsOf(command)).filter((arg) => arg.type === 'positional')
+	const end = rest.indexOf('--')
+	const typed = end === -1 ? rest : rest.slice(0, end)
+	const onlyWords = end === -1 ? [] : rest.slice(end)
+	const words: string[] = []
+	const flags: string[] = []
 	const answers = new Map<string, boolean>()
-	const read: string[] = []
+	let doubtful: CliError | undefined
 
-	for (let index = 0; index < rest.length; index += 1) {
-		const arg = rest[index] ?? ''
-		const next = rest[index + 1]
-		if (arg === '--') return [...path, ...read, ...rest.slice(index)]
+	for (let index = 0; index < typed.length; index += 1) {
+		const arg = typed[index] ?? ''
+		const next = typed[index + 1]
+		if (!arg.startsWith('-')) {
+			words.push(arg)
+			continue
+		}
 		const flag = parseFlag(arg, options)
 		if (!flag) {
-			read.push(arg)
+			flags.push(arg)
 			continue
 		}
 		const { option, value, saysNo, others } = flag
 		if (!option.yesNo) {
-			// An empty value can't be joined: citty would take the next argument for it.
-			const joins = value === undefined && next && !next.startsWith('-')
-			if (joins) index += 1
-			const given = joins ? next : value
-			read.push(given === undefined ? `--${option.name}` : `--${option.name}=${given}`)
+			const follows = value === undefined && next !== undefined && !next.startsWith('-')
+			if (follows) index += 1
+			flags.push(...withValue(`--${option.name}`, follows ? next : value))
 			continue
 		}
 		let answer = value
@@ -51,8 +60,10 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 			if (next === 'true' || next === 'false') {
 				answer = next
 				index += 1
-			} else if (/^(no|yes)$/i.test(next) || (!takesWord && LOOSE_ANSWER.test(next))) {
+			} else if (/^(no|yes)$/i.test(next)) {
 				throw unclear(`${arg} ${next}`, option)
+			} else if (LOOSE_ANSWER.test(next)) {
+				doubtful ??= unclear(`${arg} ${next}`, option)
 			}
 		}
 		// `--no-sync=false` could be meant either way.
@@ -67,10 +78,26 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 			if (before !== undefined)
 				throw new CliError(`--${name} is given as both yes and no. Write it once.`)
 			answers.set(name, yes)
-			read.push(yes ? `--${name}` : `--no-${name}`)
+			flags.push(yes ? `--${name}` : `--no-${name}`)
 		}
 	}
-	return [...path, ...read]
+	// `off` after a flag is the command's own word only while the command has room for its words.
+	if (doubtful && words.length + Math.max(0, onlyWords.length - 1) > places.length) throw doubtful
+	return [...path, ...words, ...flags, ...onlyWords]
+}
+
+/** The words that name the command to run, such as `deploy` and `status`. */
+export async function commandPath<T extends ArgsDef = ArgsDef>(
+	main: CommandDef<T>,
+	argv: readonly string[],
+): Promise<string[]> {
+	return (await findCommand(main as CommandDef, argv)).path
+}
+
+/** A flag and its value. An empty one stands apart: citty reads past `--name=` to the next argument. */
+function withValue(flag: string, value: string | undefined): string[] {
+	if (value === undefined) return [flag]
+	return value === '' ? [flag, ''] : [`${flag}=${value}`]
 }
 
 /** Words that look like an answer, but may be an argument of a command that takes one (`off`). */
@@ -136,18 +163,27 @@ async function findCommand(main: CommandDef, argv: readonly string[]): Promise<F
 		if (Object.keys(subCommands).length === 0) break
 		const arg = argv[index] ?? ''
 		if (arg.startsWith('-')) {
+			if (arg === '--') {
+				// citty looks for the subcommand past a `--` too. Without one there, only words follow.
+				const word = argv.slice(index + 1).find((later) => !later.startsWith('-'))
+				if (word === undefined || !Object.hasOwn(subCommands, word)) break
+				index += 1
+				continue
+			}
 			index += 1
-			// citty looks for the subcommand past a `--` too.
-			if (arg === '--') continue
-			flags.push(arg)
 			const next = argv[index]
 			if (next !== undefined && (await takesValue(arg, next, command, options))) {
-				flags.push(next)
+				// Joined, so that citty can't take the value for a command either.
+				flags.push(...withValue(arg, next))
 				index += 1
+			} else {
+				flags.push(arg)
 			}
 			continue
 		}
-		const found: CommandDef | undefined = await resolved(subCommands[arg])
+		const found: CommandDef | undefined = Object.hasOwn(subCommands, arg)
+			? await resolved(subCommands[arg])
+			: undefined
 		if (!found) break
 		command = found
 		await addOptions(options, command)
