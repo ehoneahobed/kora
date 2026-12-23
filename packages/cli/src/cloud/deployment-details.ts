@@ -10,7 +10,7 @@ import type {
  */
 export interface VersionSource {
 	kind: 'git' | 'cli' | 'unknown'
-	/** Null for an upload with uncommitted changes. */
+	/** Null for an upload that wasn't one clean commit: changes not committed, or no git at all. */
 	commit: string | null
 	repository: string | null
 	branch: string | null
@@ -56,6 +56,15 @@ export interface CloudDeploymentDetails {
 export function deploymentDetails(overview: CloudProjectOverview): CloudDeploymentDetails {
 	const { production, latestDeployment, repository } = overview
 	const running = production?.running ?? null
+	// Without word of which deployment runs, the newest one does if it made that very release live.
+	const newestRuns =
+		!running &&
+		latestDeployment?.status === 'ready' &&
+		latestDeployment.releaseId !== undefined &&
+		latestDeployment.releaseId === production?.activeReleaseId
+	const latestSource = versionSource(overview.latestDeploymentSource, {
+		commitSha: overview.latestCommitSha,
+	})
 	// An older Kora Cloud says only that production has an address, not what runs there.
 	const live =
 		production !== null &&
@@ -66,10 +75,10 @@ export function deploymentDetails(overview: CloudProjectOverview): CloudDeployme
 		project: overview.project ?? null,
 		running: live
 			? {
-					deploymentId: running?.id ?? null,
+					deploymentId: running?.id ?? (newestRuns ? latestDeployment.id : null) ?? null,
 					releaseId: running?.releaseId ?? production.activeReleaseId ?? null,
 					createdAt: running?.createdAt ?? null,
-					source: versionSource(running?.source, running),
+					source: newestRuns ? latestSource : versionSource(running?.source, running),
 				}
 			: null,
 		latestDeployment: latestDeployment
@@ -81,9 +90,7 @@ export function deploymentDetails(overview: CloudProjectOverview): CloudDeployme
 					failure: latestDeployment.failure
 						? { code: latestDeployment.failure.code, message: latestDeployment.failure.message }
 						: null,
-					source: versionSource(overview.latestDeploymentSource, {
-						commitSha: overview.latestCommitSha,
-					}),
+					source: latestSource,
 				}
 			: null,
 		buildingCommit: overview.buildingCommitSha ?? null,
@@ -184,7 +191,7 @@ function versionName(source: VersionSource): string | null {
 	if (source.kind === 'cli')
 		return commit
 			? `${commit}, uploaded with kora deploy`
-			: 'uploaded with kora deploy (uncommitted changes)'
+			: 'uploaded with kora deploy (no clean commit)'
 	if (!commit) return null
 	return `${commit}${source.repository ? ` from ${source.repository}` : ''}${source.branch ? ` (${source.branch})` : ''}`
 }

@@ -46,6 +46,7 @@ export {
 	type ProjectConfig,
 	type ProvisionResult,
 } from './commands/deploy/adapters/adapter'
+export type { CloudDeploymentDetails, VersionSource } from './cloud/deployment-details'
 export {
 	FlyAdapter,
 	NodeFlyCommandRunner,

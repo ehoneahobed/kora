@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { KoraCloudClient } from '../../cloud/cloud-client'
 import type { Logger } from '../../utils/logger'
-import { runRepoAutoDeploy, runRepoConnect, runRepoDisconnect } from './cloud-command'
+import { confirmed, runRepoAutoDeploy, runRepoConnect, runRepoDisconnect } from './cloud-command'
 
 interface Answers {
 	overview?: Record<string, unknown>
@@ -173,4 +173,12 @@ test('a Kora Cloud without these routes says so instead of "route does not exist
 test('a folder that is not linked says to deploy first', async () => {
 	const cloud = await setup({ linked: false })
 	await expect(runRepoConnect(cloud.options)).rejects.toThrow(/not linked/)
+})
+
+test('--confirm=no is refused, never taken as a yes', () => {
+	expect(() => confirmed(['--confirm=no'], true)).toThrow(/--confirm=no/)
+	expect(confirmed(['--confirm'], true)).toBe(true)
+	expect(confirmed(['--confirm=true'], true)).toBe(true)
+	expect(confirmed(['--confirm=false'], false)).toBe(false)
+	expect(confirmed([], false)).toBe(false)
 })

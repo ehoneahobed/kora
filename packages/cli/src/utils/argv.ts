@@ -25,3 +25,21 @@ export function foldOptionValues(argv: readonly string[]): string[] {
 	}
 	return folded
 }
+
+/** Commands made of subcommands, whose flags may be written before the subcommand's name. */
+const SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
+	deploy: ['status', 'rollback', 'restart', 'logs'],
+	cloud: ['repo'],
+}
+
+/**
+ * Moves flags written before a subcommand behind it: citty gives those to the parent command, so
+ * `kora deploy --json status` would drop `--json` without a word. Run it after foldOptionValues.
+ */
+export function flagsAfterSubcommand(argv: readonly string[]): string[] {
+	const words = argv.filter((arg) => !arg.startsWith('-'))
+	const [command, subcommand] = words
+	if (!command || !subcommand || argv[0] !== command) return [...argv]
+	if (!SUBCOMMANDS[command]?.includes(subcommand)) return [...argv]
+	return [...words, ...argv.filter((arg) => arg.startsWith('-'))]
+}

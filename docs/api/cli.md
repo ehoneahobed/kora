@@ -462,9 +462,9 @@ Compacts a local SQLite database's operation log once the server has acknowledge
 
 ```bash
 kora deploy [--platform kora-cloud|fly|railway|aws-ecs|aws-lightsail] [--app <name>] [--region iad] [--prod] [--confirm] [--reset]
-kora deploy status [--json]
-kora deploy logs
-kora deploy restart
+kora deploy status [--platform <name>] [--json]
+kora deploy logs [--platform <name>]
+kora deploy restart [--platform <name>]
 kora deploy rollback [id]
 ```
 
@@ -520,6 +520,7 @@ don't know as unknown. A field is `null` when it doesn't apply or the platform d
   "liveUrl": "https://my-app.onkora.app",
   "syncUrl": "wss://my-app.onkora.app/kora-sync",
   "lastDeploymentId": "dpl_1",
+  "alsoLinkedTo": null,
   "cloud": {
     "project": { "id": "prj_1", "name": "My app", "slug": "my-app" },
     "running": {
@@ -559,10 +560,11 @@ don't know as unknown. A field is `null` when it doesn't apply or the platform d
 | `platform` | `null` when nothing was deployed from this folder and it isn't linked to Kora Cloud |
 | `state` | `healthy`, `pending`, `failed` or `unknown` |
 | `lastDeploymentId` | The last deployment made from this folder, which need not be the newest |
+| `alsoLinkedTo` | `kora-cloud` when this reports another platform while the folder is linked to a Kora Cloud project too. `--platform kora-cloud` asks that one |
 | `cloud` | `null` on every platform but Kora Cloud |
 | `cloud.running` | The version production runs, `null` before the first deployment is live |
-| `cloud.latestDeployment` | The newest deployment: the running version's own, unless a newer one is under way or failed. `failure` has a `code` and a `message` |
-| `cloud.*.source.kind` | `git`, `cli` (uploaded with `kora deploy`) or `unknown`. `commit` is `null` for an upload with uncommitted changes |
+| `cloud.latestDeployment` | The newest deployment: the running version's own, unless a newer one is under way, failed or was cancelled. `failure` has a `code` and a `message` |
+| `cloud.*.source.kind` | `git`, `cli` (uploaded with `kora deploy`) or `unknown`. `commit` is `null` for an upload that wasn't one clean commit |
 | `cloud.buildingCommit` | The commit of a push being built, which has no deployment yet |
 | `cloud.repository.status` | `connected`, `not_connected`, or `unknown` when this Kora Cloud is too old to say |
 | `cloud.repository.problem` | Why Kora Cloud can't build from the repository at the moment, such as `repository_removed` |

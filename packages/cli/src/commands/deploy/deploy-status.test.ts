@@ -5,14 +5,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runCommand } from 'citty'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { RailwayAdapter } from './adapters/railway-adapter'
 import { deployCommand } from './deploy-command'
+import { writeDeployState } from './state/deploy-state'
 
+let publicUrl: string | null = 'https://forms.example'
+const requests: string[] = []
 const server = createServer((request, response) => {
+	requests.push(`${request.method} ${request.url}`)
 	response.setHeader('content-type', 'application/json')
 	response.end(
 		JSON.stringify({
+			lines: [],
 			project: { id: 'prj_1', name: 'Forms', slug: 'forms' },
-			production: { publicUrl: 'https://forms.example', activeReleaseId: 'rel_1', running: null },
+			production: { publicUrl, activeReleaseId: 'rel_1', running: null },
 			latestDeployment: { id: 'dpl_1', releaseId: 'rel_1', status: 'ready', currentStage: 'ready' },
 			repository: null,
 		}),
@@ -32,6 +38,8 @@ beforeEach(async () => {
 	vi.stubEnv('KORA_CLOUD_TOKEN', 'kcli_test')
 	process.chdir(root)
 	printed = []
+	publicUrl = 'https://forms.example'
+	requests.length = 0
 	vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
 		printed.push(String(chunk))
 		return true
@@ -49,9 +57,25 @@ afterEach(async () => {
 	await new Promise((resolve) => server.close(resolve))
 })
 
-async function status(...args: string[]): Promise<string> {
-	await runCommand(deployCommand, { rawArgs: ['status', ...args] })
+async function run(...rawArgs: string[]): Promise<string> {
+	await runCommand(deployCommand, { rawArgs })
 	return printed.join('')
+}
+
+const status = (...args: string[]): Promise<string> => run('status', ...args)
+
+/** What an earlier `kora deploy` from this folder left behind. */
+async function deployedBefore(platform: string): Promise<void> {
+	await writeDeployState(process.cwd(), {
+		platform: platform as 'fly',
+		appName: 'forms',
+		region: null,
+		projectRoot: process.cwd(),
+		liveUrl: 'https://old.example',
+		syncUrl: 'wss://old.example/kora-sync',
+		databaseId: null,
+		lastDeploymentId: 'dpl_old',
+	})
 }
 
 async function link(): Promise<void> {
@@ -75,6 +99,7 @@ test('--json prints one object and nothing else, also in a linked folder that ne
 		'liveUrl',
 		'syncUrl',
 		'lastDeploymentId',
+		'alsoLinkedTo',
 		'cloud',
 	])
 	expect(report).toMatchObject({
@@ -102,4 +127,50 @@ test('without --json the same facts are lines to read', async () => {
 	const text = await status()
 	expect(text).toContain('Platform: kora-cloud')
 	expect(text).toContain('Repository: not connected')
+})
+
+test('the addresses are the ones Kora Cloud gives now, never the ones saved at the last deploy', async () => {
+	await link()
+	await deployedBefore('kora-cloud')
+	expect(JSON.parse(await status('--json'))).toMatchObject({
+		liveUrl: 'https://forms.example',
+		syncUrl: 'wss://forms.example/kora-sync',
+		lastDeploymentId: 'dpl_old',
+	})
+	printed = []
+	publicUrl = null
+	expect(JSON.parse(await status('--json'))).toMatchObject({ liveUrl: null, syncUrl: null })
+})
+
+test('a folder last deployed elsewhere says it is linked to Kora Cloud too, and can ask it', async () => {
+	await link()
+	await deployedBefore('railway')
+	vi.spyOn(RailwayAdapter.prototype, 'status').mockResolvedValue({
+		state: 'healthy',
+		message: 'Up.',
+	})
+	expect(await status()).toContain('kora deploy status --platform kora-cloud')
+	printed = []
+	expect(JSON.parse(await status('--json'))).toMatchObject({
+		platform: 'railway',
+		alsoLinkedTo: 'kora-cloud',
+		liveUrl: 'https://old.example',
+	})
+	printed = []
+	expect(JSON.parse(await status('--json', '--platform=kora-cloud'))).toMatchObject({
+		platform: 'kora-cloud',
+		alsoLinkedTo: null,
+		liveUrl: 'https://forms.example',
+		lastDeploymentId: null,
+	})
+	await expect(status('--platform=nowhere')).rejects.toThrow(/nowhere/)
+})
+
+test('logs and restart work in a folder that is only linked, as status suggests them there', async () => {
+	await link()
+	await run('restart')
+	await run('logs')
+	expect(printed.join('')).not.toContain('No deployment state found')
+	expect(requests.some((request) => request.startsWith('POST'))).toBe(true)
+	expect(requests.some((request) => request.includes('/logs'))).toBe(true)
 })

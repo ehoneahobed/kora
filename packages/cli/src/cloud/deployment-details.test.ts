@@ -112,7 +112,7 @@ test('a version from the command line says so, with or without a commit, and nev
 		})
 	expect(lines(uploaded(sha))).toContain('Running version: a84f2de, uploaded with kora deploy')
 	expect(lines(uploaded(null))).toContain(
-		'Running version: uploaded with kora deploy (uncommitted changes)',
+		'Running version: uploaded with kora deploy (no clean commit)',
 	)
 	expect(JSON.stringify(deploymentDetails(uploaded(sha)))).not.toContain('someone@example.com')
 })
@@ -228,4 +228,23 @@ test('a kind of source this CLI does not know is unknown, not an error', () => {
 		startedBy: 'image_push',
 	})
 	expect(lines(image)).toContain('Running version: rel_1')
+})
+
+test('a host that does not say which deployment runs: the newest one does, when it is that release', () => {
+	const older = overview({
+		production: { publicUrl: 'https://forms.example', activeReleaseId: 'rel_1' },
+	})
+	expect(lines(older)).toContain('Running version: a84f2de from acme/forms (main)')
+	expect(lines(older)).not.toContain('Latest deployment')
+	const failed = overview({
+		production: { publicUrl: 'https://forms.example', activeReleaseId: 'rel_1' },
+		latestDeployment: {
+			id: 'dpl_2',
+			releaseId: 'rel_1',
+			status: 'failed',
+			currentStage: 'verifying',
+		},
+	})
+	expect(lines(failed)).toContain('Running version: rel_1')
+	expect(lines(failed)).toContain('Latest deployment: failed')
 })

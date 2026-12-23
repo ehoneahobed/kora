@@ -231,13 +231,14 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 		const status = overview.latestDeployment?.status
 		const liveUrl = overview.production?.publicUrl ?? undefined
 		const runtime = overview.runtime ?? null
+		const cloud = deploymentDetails(overview)
 		// A ready deployment says the release went live; whether it is still running well is the
 		// runtime reading, which Kora Cloud takes every few minutes.
 		const state =
 			status === 'failed' || runtime?.state === 'unhealthy'
 				? 'failed'
 				: // One called off changed nothing: what ran before still does.
-					status === 'ready' || (status === 'cancelled' && liveUrl)
+					status === 'ready' || (status === 'cancelled' && cloud.running)
 					? runtime?.state === 'unknown'
 						? 'unknown'
 						: 'healthy'
@@ -253,7 +254,7 @@ export class KoraCloudAdapter implements ContextAwareDeployAdapter {
 				message: status ? `Latest deployment: ${status}.${running}` : 'Not deployed yet.',
 				...(liveUrl ? { liveUrl } : {}),
 			},
-			cloud: deploymentDetails(overview),
+			cloud,
 		}
 	}
 

@@ -142,8 +142,12 @@ function consoleUrl(client: KoraCloudClient, overview: CloudProjectOverview): st
 	const said =
 		overview.consoleUrl ??
 		(client.apiUrl === DEFAULT_KORA_CLOUD_API_URL ? 'https://console.koracloud.app' : null)
+	if (!said || !URL.canParse(said)) return null
+	const { protocol, origin, pathname } = new URL(said)
 	// It is handed to the system to open, so only a web page will do.
-	return said && /^https?:\/\//.test(said) ? said.replace(/\/+$/, '') : null
+	return protocol === 'https:' || protocol === 'http:'
+		? `${origin}${pathname.replace(/\/+$/, '')}`
+		: null
 }
 
 function projectName(overview: CloudProjectOverview): string {
@@ -181,6 +185,13 @@ async function supported(change: Promise<void>): Promise<void> {
 	}
 }
 
+/** Whether --confirm was given. citty takes `--confirm=no` as a yes, so any such value is refused. */
+export function confirmed(rawArgs: readonly string[], value: unknown): boolean {
+	const odd = rawArgs.find((arg) => /^--confirm=(?!(true|false)$)/.test(arg))
+	if (odd) throw new CliError(`${odd} isn't clear. Pass --confirm to go ahead, or leave it out.`)
+	return value === true
+}
+
 const confirmArg = {
 	confirm: {
 		type: 'boolean',
@@ -211,8 +222,8 @@ const repoCommand = defineCommand({
 		disconnect: defineCommand({
 			meta: { name: 'disconnect', description: 'Stop deploying from the connected repository' },
 			args: confirmArg,
-			async run({ args }) {
-				await runRepoDisconnect({ confirmed: args.confirm === true })
+			async run({ args, rawArgs }) {
+				await runRepoDisconnect({ confirmed: confirmed(rawArgs, args.confirm) })
 			},
 		}),
 		'auto-deploy': defineCommand({
@@ -224,8 +235,10 @@ const repoCommand = defineCommand({
 				state: { type: 'positional', description: 'on or off', required: false },
 				...confirmArg,
 			},
-			async run({ args }) {
-				await runRepoAutoDeploy(String(args.state ?? ''), { confirmed: args.confirm === true })
+			async run({ args, rawArgs }) {
+				await runRepoAutoDeploy(String(args.state ?? ''), {
+					confirmed: confirmed(rawArgs, args.confirm),
+				})
 			},
 		}),
 	},
