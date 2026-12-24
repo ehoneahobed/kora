@@ -1,6 +1,7 @@
 import { promisify } from 'node:util'
 import { brotliCompress, gzip, constants as zlibConstants } from 'node:zlib'
 import type { BlobRef } from '@korajs/core'
+import { addressBucket } from '@korajs/core/internal'
 import {
 	type ContentAddressedBlobStore,
 	collectBlobGarbage,
@@ -9,7 +10,6 @@ import {
 } from '@korajs/store/blob-object'
 import type { AccessApi } from '../access/access-api'
 import { BackupValidationError } from '../apply/ingest-validation'
-import { addressBucket } from '../read/address-bucket'
 import {
 	MAX_TIMER_MS,
 	readBodyDeadlineMs,

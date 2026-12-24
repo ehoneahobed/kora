@@ -14,7 +14,11 @@ const MINUTE = 60_000
 /** How many entries a store's private maps hold (nothing public tells). */
 function held(store: object): number {
 	let count = 0
-	for (const value of Object.values(store)) if (value instanceof Map) count += value.size
+	for (const value of Object.values(store)) {
+		if (value instanceof Map) count += value.size
+		// The limiter keeps its maps one level down.
+		else if (typeof value === 'object' && value !== null) count += held(value)
+	}
 	return count
 }
 
@@ -82,14 +86,66 @@ describe('InMemoryRateLimiter keeps a bounded number of entries', () => {
 	})
 })
 
-describe('sign-in and the length of an email', () => {
-	const routes = (limiter: InMemoryRateLimiter): BuiltInAuthRoutes =>
-		new BuiltInAuthRoutes({
-			userStore: new InMemoryUserStore(),
-			tokenManager: new TokenManager({ secret: TokenManager.generateSecret() }),
-			rateLimiter: limiter,
-		})
+const routes = (limiter: InMemoryRateLimiter): BuiltInAuthRoutes =>
+	new BuiltInAuthRoutes({
+		userStore: new InMemoryUserStore(),
+		tokenManager: new TokenManager({ secret: TokenManager.generateSecret() }),
+		rateLimiter: limiter,
+	})
 
+describe('a client with many addresses', () => {
+	const noSignUp = { email: 'x', password: '' }
+	const signIn = { email: 'person@example.com', password: 'password-1' }
+
+	test('the addresses of one IPv6 /64 share one limit, on every route', async () => {
+		const limiter = new InMemoryRateLimiter(3, MINUTE)
+		const auth = routes(limiter)
+		const from = (i: number) => `2001:db8:0:1::${i.toString(16)}`
+		const signUps = []
+		for (let i = 0; i < 5; i++) signUps.push(await auth.handleSignUp(noSignUp, from(i)))
+		expect(signUps.map((r) => r.status)).toEqual([400, 400, 400, 429, 429])
+		const signIns = []
+		for (let i = 0; i < 5; i++) {
+			signIns.push(await auth.handleSignIn({ ...signIn, email: `p${i}@example.com` }, from(i)))
+		}
+		expect(signIns.map((r) => r.status)).toEqual([401, 401, 401, 429, 429])
+		expect((await auth.handleSignUp(noSignUp, '2001:db8:0:2::1')).status).toBe(400)
+	})
+
+	test('an IPv4 address counts as one, however it is written', async () => {
+		const auth = routes(new InMemoryRateLimiter(1, MINUTE))
+		expect((await auth.handleSignUp(noSignUp, '203.0.113.7')).status).toBe(400)
+		expect((await auth.handleSignUp(noSignUp, '::ffff:203.0.113.7')).status).toBe(429)
+	})
+
+	test('a flood of addresses locks nobody out, and frees no account', async () => {
+		const limiter = new InMemoryRateLimiter(3, MINUTE, 50)
+		const auth = routes(limiter)
+		for (let i = 0; i < 3; i++) await auth.handleSignIn(signIn, `198.51.100.${i}`)
+		for (let i = 0; i < 20_000; i++) {
+			await auth.handleSignUp(noSignUp, `2001:db8:${i.toString(16)}:1::1`)
+		}
+		expect(held(limiter)).toBeLessThan(200)
+		const others = []
+		for (let i = 0; i < 20; i++) {
+			const other = { ...signIn, email: `other-${i}@example.com` }
+			others.push((await auth.handleSignIn(other, `203.0.113.${i}`)).status)
+		}
+		expect(others).toEqual(others.map(() => 401))
+		expect((await auth.handleSignIn(signIn, '192.0.2.1')).status).toBe(429)
+	})
+
+	test('an email cannot pass for an address', async () => {
+		const limiter = new InMemoryRateLimiter(1, MINUTE, 1)
+		const auth = routes(limiter)
+		const odd = { ...signIn, email: 'signin:ip:1.2.3.4@example.com' }
+		await auth.handleSignIn(odd)
+		for (let i = 0; i < 5; i++) await auth.handleSignUp(noSignUp, `203.0.113.${i}`)
+		expect((await auth.handleSignIn(odd)).status).toBe(429)
+	})
+})
+
+describe('sign-in and the length of an email', () => {
 	test('an email over 254 characters is refused before anything is counted', async () => {
 		const limiter = new InMemoryRateLimiter()
 		const result = await routes(limiter).handleSignIn(
