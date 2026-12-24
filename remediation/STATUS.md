@@ -293,6 +293,6 @@ Suites run: node, Postgres. Do not edit by hand.
 - DX-2 is marked fixed without any repro or acceptance test
 - NEW-DX-3 is marked fixed without any repro or acceptance test
 - RT-100 is marked fixed without any repro or acceptance test
-- REGRESSION: RT-105 is marked fixed but 1/4 repro tests fail: packages/cli/tests/repro/RT-105.test.ts::RT-105: kora migrate keeps every internal column, constraint, table and index two devices, concurrent edits, compaction, add+remove field, continued sync (SQLite) [AssertionError: expected [ { …(7) }, { …(7) } ] to deeply equal [ { …(7) }, { …(7) } ] at /Users/ehoneahobed/Work/Kora/.worktrees/integrate-shared/packages/cli/tests/repro/RT-105.test.ts:296:32 at file:///Users/ehoneahobed/Work/Kora/.worktrees/integrate-shared/node_modules/.pnpm/@vitest+runn]
+- REGRESSION: RT-105 is marked fixed but 1/4 repro tests fail: packages/cli/tests/repro/RT-105.test.ts::RT-105: kora migrate keeps every internal column, constraint, table and index two devices, concurrent edits, compaction, add+remove field, continued sync (SQLite) [AssertionError: expected [ { …(7) }, { …(7) } ] to deeply equal [ { …(7) }, { …(7) } ] at packages/cli/tests/repro/RT-105.test.ts:296:32 at node_modules/.pnpm/@vitest+runn]
 - RT-113 is marked fixed without any repro or acceptance test
 

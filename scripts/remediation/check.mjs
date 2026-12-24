@@ -28,6 +28,9 @@ const TRACKER = join(ROOT, 'remediation/tracker.json')
 const BASELINE = join(ROOT, 'remediation/baseline.json')
 const STATUS = join(ROOT, 'remediation/STATUS.md')
 const args = new Set(process.argv.slice(2))
+/** STATUS.md is public: messages name files from the repository root, not from this computer's. */
+const withoutRoot = (message) =>
+	message.replaceAll(`file://${ROOT}/`, '').replaceAll(`${ROOT}/`, '')
 const onlyIdx = process.argv.indexOf('--only')
 const only = onlyIdx > -1 ? process.argv[onlyIdx + 1] : null
 const all = args.has('--all')
@@ -89,7 +92,7 @@ for (const dir of PACKAGE_DIRS) {
 				file: basename(rel),
 				path: rel,
 				title: 'suite failed to load',
-				msg: (file.message ?? '').slice(0, 300),
+				msg: withoutRoot(file.message ?? '').slice(0, 300),
 			})
 		}
 		for (const a of file.assertionResults) {
@@ -101,7 +104,7 @@ for (const dir of PACKAGE_DIRS) {
 				file: basename(rel),
 				path: rel,
 				title: a.fullName,
-				msg: (a.failureMessages?.[0] ?? '').slice(0, 300),
+				msg: withoutRoot(a.failureMessages?.[0] ?? '').slice(0, 300),
 			})
 		}
 	}
