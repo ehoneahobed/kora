@@ -9,7 +9,7 @@ description: "@korajs/server API reference: KoraSyncServer, createProductionServ
 explains every option and deployment concern; this page lists the API.
 
 <!-- docs-check-prelude
-import { createProductionServer, createSqliteServerStore } from '@korajs/server'
+import { createProductionServer, createSharedServer, createSqliteServerStore } from '@korajs/server'
 import { defineSchema, t } from '@korajs/core'
 const schema = defineSchema({
   version: 1,
@@ -50,7 +50,7 @@ const url = await server.start()
 | `httpRoutes` | `[]`: `{ path, handle(request), insights? }`, mounted before static files. `request` has `method`, `path`, `body`, `headers`, `query`, `ip`, `kora` (the [route context](#route-context)) and `access` (the [access API](/guide/access-rules#changing-who-belongs-where)); the response is `{ status, body?, html?, raw?, headers? }` (JSON by default, `html` as `text/html`, `raw` bytes with your `Content-Type`). `insights: { key, read() }` reports numeric counts under `http[key]` in `/__kora/insights` |
 | `shellMeta` | none: `({ path, query, headers, ip, kora }) => ShellMeta \| null`, per-URL title, description and Open Graph tags written into the app shell (values escaped; `null` or a throw serves the shell unchanged). `applyShellMeta(html, meta)` and `metaExcerpt(text, maxLength = 160)` are exported. See [Link previews](/guide/production-server#link-previews-and-per-page-metadata) |
 | `spaFallback` | `'navigation'`: browser navigations and non-browser clients (link-preview crawlers) asking for an extensionless path outside `/api/` and `/__kora` get the shell; `'strict'`: browser navigations only (the beta.14 behavior); `'extensionless'`: any extensionless path. Never under `/assets/` |
-| `operationalAuth` | `{ adminToken?, metricsToken?, backupToken?, insightsToken?, allowPublic? }`, defaulting to `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN` and `KORA_INSIGHTS_TOKEN` (metrics and backup fall back to the admin token; `/__kora/insights` also accepts the metrics or admin token). Endpoints without a token are disabled under `NODE_ENV=production` (403 `OPERATIONAL_ENDPOINT_DISABLED`) unless `allowPublic`, public otherwise. Tokens are compared in constant time |
+| `operationalAuth` | `{ adminToken?, metricsToken?, backupToken?, insightsToken?, allowPublic? }`, defaulting to `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN` and `KORA_INSIGHTS_TOKEN` (metrics and backup fall back to the admin token; `/__kora/insights` also accepts the metrics or admin token). Endpoints without a token are disabled under `NODE_ENV=production` (403 `OPERATIONAL_ENDPOINT_DISABLED`) unless `allowPublic`, public otherwise. Tokens are compared in constant time. `{ mode: 'disabled' }`, alone, removes every `/__kora` endpoint: see [No operational endpoints](/guide/production-server#no-operational-endpoints) |
 | `allowedOrigins` | none: other origins whose pages may call `httpRoutes` and `/health`. Always allowed: native app shells (`tauri://localhost`, `http(s)://tauri.localhost`), the comma-separated `KORA_ALLOWED_ORIGINS`, and, outside production, `http://localhost` on any port. Never with credentials |
 | `blobStore` | `KORA_BLOB_STORE_URL` or `KORA_BLOB_DIR`, else none: where the bytes behind `t.blob()` fields are kept (a `ContentAddressedBlobStore`, or `false` for none). Ignored when `syncOptions` wires `persistBlobChunk` / `resolveBlobChunk` |
 | `blobGarbageCollection` | on when the server holds a blob store: `{ intervalHours: 24, graceHours: 24 }`, first sweep 15 minutes after start; `false` turns it off |
@@ -76,6 +76,59 @@ answers 500 without stopping the server. The size and count options must be posi
 numbers (`routeBodyTimeoutMs` at most 2,147,483,647); anything else throws
 `InvalidServerConfigError` (`INVALID_SERVER_CONFIG`) when the server is created.
 
+## createSharedServer(config) {#shared-server}
+
+Several independent runtimes in one process, behind one port, chosen by host name. See
+[Several apps in one process](/guide/production-server#shared-server) for how to use it.
+
+<!-- docs-check: continue -->
+```typescript
+const northStore = createSqliteServerStore({ filename: './north.db' })
+await northStore.setSchema(schema)
+
+const shared = createSharedServer({
+  operationalAuth: { mode: 'disabled' },
+  platform: { hosts: ['ops.example.com'], readinessPath: '/ready', ready: () => true },
+  hosts: [
+    {
+      id: 'north',
+      hosts: ['north.example.com'],
+      staticDir: './dist',
+      unavailable: { status: 503, code: 'MAINTENANCE', retryAfterSeconds: 30 },
+      runtime: { store: northStore, syncOptions: { schemaVersion: schema.version } },
+    },
+  ],
+})
+await shared.start()
+```
+
+| Option | Description |
+|--------|-------------|
+| `port`, `trustProxy` | As for `createProductionServer`. |
+| `operationalAuth` | Must be `{ mode: 'disabled' }`. |
+| `platform` | `{ hosts, readinessPath, ready }`: the names that reach no runtime, the path of the readiness check, and what decides it. `ready` is synchronous; a throw counts as not ready. |
+| `hosts` | The entries, fixed for the life of the server: `{ id, hosts, staticDir, unavailable, runtime }`. `runtime: null` starts the entry unavailable. |
+| `logger` | Where to log. Lines a runtime logs carry its entry's `id` as `runtime`. |
+
+An entry's `runtime` (`HostRuntimeConfig`) takes `store`, `syncPath`, `syncOptions`, `httpRoutes`,
+`allowedOrigins`, `crossOriginEmbedderPolicy`, `maxRequestBodyBytes`, `maxConcurrentRequestBodies`,
+`routeBodyTimeoutMs`, `spaFallback`, `shellMeta`, `blobStore` (default `false`) and
+`blobGarbageCollection`, with their meaning in `createProductionServer`.
+
+The handle (`SharedServer`) has `start()` (resolves to the URL), `stop({ timeoutMs? })` (default 15 s; also
+the limit for a drain already in progress, and a second call can shorten it)
+and `runtime(id)`, which returns a `HostRuntimeHandle`:
+
+| Member | Description |
+|--------|-------------|
+| `state` | `'unavailable'`, `'serving'` or `'draining'`. |
+| `kora`, `access` | As on `ProductionServer`; `null` unless serving. |
+| `open(runtime)` | Serves an unavailable entry. |
+| `drain({ timeoutMs })` | Refuses new work and waits for the work under way. Resolves to `{ drained, remaining }`. Called again meanwhile, it waits for the same drain, which ends at the earlier limit. |
+| `close()` | Stops the runtime, cutting off work under way and any drain in progress. Afterwards nothing of it calls the store, which the caller closes. |
+
+A call that does not fit the state throws `SharedServerStateError` (`SHARED_SERVER_STATE`).
+
 ## KoraSyncServer
 
 `new KoraSyncServer(config)` (or `createKoraServer(config)`) runs sync alone, standalone with
@@ -84,6 +137,7 @@ numbers (`routeBodyTimeoutMs` at most 2,147,483,647); anything else throws
 | Method | Description |
 |--------|-------------|
 | `start(wsServerImpl?)` / `stop()` | Standalone WebSocket server on `port`. |
+| `drain({ timeoutMs, signal?, code?, message? })` | Before `stop()`: refuses new connections and messages, lets each session finish what it had received, then ends it with a retriable error (`SERVER_DRAINING` by default) and close code 1012. Resolves to `{ remaining }`, the messages still not handled when the time was up. Aborting `signal` ends the wait early. |
 | `handleWebSocket(ws)` / `handleConnection(transport)` | Attach a connection from your own server. |
 | `handleHttpRequest(request)` | HTTP long-polling: map `method`, `body`, `contentType`, `ifNoneMatch`, `authorization` and the `x-kora-session` header (`sessionId`). The handshake response carries a server-issued session id; every request is authenticated and must match the session's user and device. Idle sessions close after `httpSessionIdleTimeoutMs` (2 minutes). |
 | `terminateSessions({ userId?, deviceId?, code? })` | Ends matching live sessions (`AUTH_REVOKED` by default); returns how many. |

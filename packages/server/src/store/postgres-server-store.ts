@@ -287,6 +287,12 @@ const PRUNE_RESOLUTIONS_PAST_LOG_SQL = `DELETE FROM operation_resolutions r
 /** Postgres unique_violation. */
 const PG_UNIQUE_VIOLATION = '23505'
 
+/** The delivery stream's composite indexes on the operation log: name, then what it covers. */
+const DELIVERY_INDEXES = [
+	['idx_collection_delivery', 'operations (collection, delivery_seq)'],
+	['idx_node_delivery', 'operations (node_id, delivery_seq)'],
+] as const
+
 /**
  * Clients a store opened itself ({@link createPostgresServerStore}), ended by its
  * `close()`. Module-private, so no caller can hand a store a client to end; a store built
@@ -412,6 +418,10 @@ export class PostgresServerStore implements ServerStore {
 	private deliveryBackfillAgain = false
 	/** The running background index build and backfill. */
 	private deliveryIndexBuild: Promise<void> | null = null
+	/** The running build was told to end (see interruptDeliveryIndexBuild). */
+	private deliveryIndexBuildInterrupted = false
+	/** Marks this instance's build statements, to tell them from another instance's. */
+	private readonly deliveryIndexBuildTag = `/* kora-index-build ${randomUUID()} */`
 	private deliveryBackfill: Promise<void> | null = null
 	private closed = false
 	/** Ends the start delay of the queued live-view backfill (see cancellableDelay). */
@@ -794,8 +804,68 @@ export class PostgresServerStore implements ServerStore {
 		// while the setup runs on the pool's other connections, so a crashed instance releases
 		// it with its connection. The pool therefore needs a second connection (the store
 		// already needs more than one).
-		await this.withSchemaSetupLock(() => this.installSchemaLocked(schema, options, mutated))
+		//
+		// No concurrent index build of this instance may run meanwhile: it holds one of those
+		// connections until every transaction that was open when it started has ended, the setup
+		// transaction included, while setup waits for the connection. With a pool of two that
+		// never ends, and Postgres sees no deadlock (the setup transaction is only idle).
+		const interrupted = await this.interruptDeliveryIndexBuild()
+		try {
+			await this.withSchemaSetupLock(() => this.installSchemaLocked(schema, options, mutated))
+		} catch (error) {
+			// The schema set before stays in force, and so does its need for the indexes.
+			if (interrupted) this.kickDeliveryIndexBuild()
+			throw error
+		}
+		this.kickDeliveryIndexBuild()
 		this.kickLiveViewBackfill()
+	}
+
+	/**
+	 * Build the delivery indexes in the background, unless a build is running: on a large log it
+	 * can take a while. Until they are valid, sessions read through the global scan. Started only
+	 * once the schema is set up (see installSchema); without a schema nothing reads them.
+	 */
+	private kickDeliveryIndexBuild(): void {
+		if (this.closed || this.deliveryIndexBuild || this.deliveryIndexesValid) return
+		this.deliveryIndexBuildInterrupted = false
+		this.deliveryIndexBuild = this.ensureDeliveryIndexes()
+			.catch((error: unknown) => {
+				if (this.deliveryIndexBuildInterrupted) return
+				console.warn(
+					`[kora] delivery index build failed; sessions read through the global scan until the next start: ${error instanceof Error ? error.message : String(error)}`,
+				)
+			})
+			.finally(() => {
+				this.deliveryIndexBuild = null
+			})
+	}
+
+	/**
+	 * End the background index build now, for the caller to start it over. Left alone it can take
+	 * as long as the oldest transaction in the database (a dump, for example). The unfinished
+	 * index it leaves is invalid: the next build replaces it.
+	 *
+	 * @returns Whether a build was running
+	 */
+	private async interruptDeliveryIndexBuild(): Promise<boolean> {
+		if (!this.deliveryIndexBuild) return false
+		while (this.deliveryIndexBuild) {
+			this.deliveryIndexBuildInterrupted = true
+			// Repeated, because the build may be between two statements just now.
+			await this.db
+				.execute(
+					sql`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+						WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'
+						AND position(${this.deliveryIndexBuildTag} in query) > 0`,
+				)
+				.catch(() => undefined) // Not possible here: the build then ends by itself.
+			await Promise.race([
+				this.deliveryIndexBuild,
+				new Promise((resolve) => setTimeout(resolve, 50)),
+			])
+		}
+		return true
 	}
 
 	private async withSchemaSetupLock(body: () => Promise<void>): Promise<void> {
@@ -1034,12 +1104,9 @@ export class PostgresServerStore implements ServerStore {
 	 * CONCURRENTLY` (no write lock on `operations`; not allowed inside a transaction). An
 	 * index a crash left INVALID is treated as absent: dropped and built again, unless a
 	 * build by another instance is running, which is awaited instead of disturbed.
+	 * A new database already has them: ensureTables makes them with the log.
 	 */
 	private async ensureDeliveryIndexes(): Promise<void> {
-		const indexes: Array<[string, string]> = [
-			['idx_collection_delivery', 'operations (collection, delivery_seq)'],
-			['idx_node_delivery', 'operations (node_id, delivery_seq)'],
-		]
 		const state = async (name: string): Promise<'valid' | 'invalid' | 'absent'> => {
 			const rows = (await this.db.execute(
 				sql`SELECT i.indisvalid AS valid FROM pg_index i
@@ -1058,8 +1125,9 @@ export class PostgresServerStore implements ServerStore {
 			)) as unknown as unknown[]
 			return rows.length > 0
 		}
-		for (const [name, definition] of indexes) {
-			for (let attempt = 0; attempt < 3 && !this.closed; attempt++) {
+		for (const [name, definition] of DELIVERY_INDEXES) {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				if (this.closed || this.deliveryIndexBuildInterrupted) return
 				const current = await state(name)
 				if (current === 'valid') break
 				if (current === 'invalid') {
@@ -1068,11 +1136,15 @@ export class PostgresServerStore implements ServerStore {
 						await new Promise((resolve) => setTimeout(resolve, 500))
 						continue
 					}
-					await this.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`))
+					await this.db.execute(
+						sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${name} ${this.deliveryIndexBuildTag}`),
+					)
 				}
 				try {
 					await this.db.execute(
-						sql.raw(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${definition}`),
+						sql.raw(
+							`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${definition} ${this.deliveryIndexBuildTag}`,
+						),
 					)
 				} catch (error) {
 					// Two instances creating the same index at once: the loser re-checks.
@@ -1081,8 +1153,8 @@ export class PostgresServerStore implements ServerStore {
 			}
 		}
 		this.deliveryIndexesValid =
-			(await state(indexes[0]?.[0] ?? '')) === 'valid' &&
-			(await state(indexes[1]?.[0] ?? '')) === 'valid'
+			(await state(DELIVERY_INDEXES[0][0])) === 'valid' &&
+			(await state(DELIVERY_INDEXES[1][0])) === 'valid'
 	}
 
 	/** Start the background index backfill unless one is running. */
@@ -5319,18 +5391,6 @@ export class PostgresServerStore implements ServerStore {
 
 	private async initialize(): Promise<void> {
 		await this.ensureTables()
-		// The composite indexes cannot be created inside ensureTables' transaction
-		// (CONCURRENTLY), and building them on a large log can take a while: in the
-		// background. Until they are valid, sessions read through the global scan.
-		this.deliveryIndexBuild = this.ensureDeliveryIndexes()
-			.catch((error: unknown) => {
-				console.warn(
-					`[kora] delivery index build failed; sessions read through the global scan until the next start: ${error instanceof Error ? error.message : String(error)}`,
-				)
-			})
-			.finally(() => {
-				this.deliveryIndexBuild = null
-			})
 		await this.loadIdentity()
 		this.logIntegrity = await this.scanLogIntegrityOnce()
 		this.quarantine = buildQuarantineScope(
@@ -5566,6 +5626,14 @@ export class PostgresServerStore implements ServerStore {
 				'idx_delivery_seq',
 				sql`CREATE INDEX IF NOT EXISTS idx_delivery_seq ON operations (delivery_seq)`,
 			)
+			// The delivery stream's composite indexes, on a log this transaction just created: it is
+			// empty and nobody else sees it yet, so they cost nothing here. On an existing log they
+			// are built without blocking writes instead (ensureDeliveryIndexes).
+			if (!columns.has('operations.id')) {
+				for (const [name, definition] of DELIVERY_INDEXES) {
+					await tx.execute(sql.raw(`CREATE INDEX IF NOT EXISTS ${name} ON ${definition}`))
+				}
+			}
 			// Index for efficient per-record operation lookups during materialization
 			await createIndex(
 				'idx_collection_record',

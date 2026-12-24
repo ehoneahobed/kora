@@ -23,14 +23,17 @@ import type { StoreInsights } from '../store/store-insights'
 import type { WsWebSocket } from '../transport/ws-server-transport'
 import type { KoraSyncServerConfig } from '../types'
 import { corsPreflightHeaders, corsResponseHeaders, createOriginPolicy } from './cross-origin'
+import type { Deadline } from './deadline'
 import { withHostSettings } from './host-settings'
 import {
 	DEFAULT_MAX_MESSAGE_BYTES,
 	KoraSyncServer,
 	resolvePerMessageDeflate,
 } from './kora-sync-server'
+import { isOperationalPath, requestPathname, targetsOperational } from './operational-path'
 import { tokensMatch } from './operational-token'
 import type { OperationsCommittedHandler } from './operations-committed'
+import { NOT_FOUND_ANSWER, answerNotFound, refuseUpgrade } from './plain-answers'
 import type { ProductionHttpRouteContext } from './route-context'
 import { InvalidServerConfigError } from './server-config-error'
 import { type ShellMeta, applyShellMeta } from './shell-meta'
@@ -189,6 +192,21 @@ export const DEFAULT_MAX_BACKUP_BYTES = 256 * 1024 * 1024
 const INSIGHTS_CACHE_MS = 30_000
 
 export interface ProductionOperationalAuth {
+	/**
+	 * `'tokens'` (the default): the tokens below protect the operational endpoints, and one the
+	 * app leaves out is taken from the host's environment.
+	 *
+	 * `'disabled'`: the server has no operational endpoint. Every path under `/__kora` answers
+	 * `404` before any token is looked at, and the host's token variables are not read. For a
+	 * server whose data nobody outside the app may read in bulk, the hosting platform included.
+	 * `/health` stays. A token or `allowPublic` beside it throws `InvalidServerConfigError`.
+	 *
+	 * @example
+	 * ```typescript
+	 * createProductionServer({ store, operationalAuth: { mode: 'disabled' } })
+	 * ```
+	 */
+	mode?: 'tokens' | 'disabled'
 	/** Protects /__kora, /__kora/status, and /__kora/events. Defaults to `KORA_ADMIN_TOKEN`. */
 	adminToken?: string
 	/** Protects /__kora/metrics. Defaults to `KORA_METRICS_TOKEN`, then adminToken. */
@@ -361,21 +379,6 @@ const TOO_LARGE_DRAIN_MS = 5_000
 const TOO_LARGE_DRAIN_BYTES = 64 * 1024 * 1024
 
 /**
- * Creates a production server that serves both static files and WebSocket sync
- * on a single port, plus built-in dashboard and observability endpoints.
- *
- * @param config - Production server configuration
- * @returns A ProductionServer instance
- *
- * @example
- * ```typescript
- * const server = createProductionServer({
- *   store: createSqliteServerStore({ filename: './kora-server.db' }),
- * })
- * const url = await server.start()
- * ```
- */
-/**
  * @internal Tests read the number of custom route bodies being read through this key, to wait
  * on the server's state instead of on time. Not part of the API.
  */
@@ -387,10 +390,57 @@ export const ROUTE_BODIES_IN_FLIGHT = Symbol.for('kora.productionServer.routeBod
  */
 export const ROUTE_BODY_DEADLINE_MS = Symbol.for('kora.productionServer.routeBodyDeadlineMs')
 
-export function createProductionServer(appConfig: ProductionServerConfig): ProductionServer {
+/**
+ * Everything a production server does with a request except listening for one.
+ * `createProductionServer` puts one behind a port; `createSharedServer` puts several behind one
+ * port and picks by host name.
+ *
+ * @internal
+ */
+export interface ProductionRuntime {
+	readonly syncServer: KoraSyncServer
+	/** What the server handle offers beside `start` and `stop`. */
+	readonly handle: Omit<ProductionServer, 'start' | 'stop'>
+	/** Before listening: startup warnings, the file sweep, the WebSocket acceptor. */
+	prepare(): Promise<void>
+	/** Answer one request. Never rejects. */
+	answer(
+		req: import('node:http').IncomingMessage,
+		res: import('node:http').ServerResponse,
+	): Promise<void>
+	/** Accept a sync connection, or end one that is for no path of this server. After `prepare`. */
+	upgrade(
+		req: import('node:http').IncomingMessage,
+		socket: import('node:stream').Duplex,
+		head: Buffer,
+	): void
+	/**
+	 * Refuse new sync work with `refusal`, let the messages already received finish, end every
+	 * session and wait for its socket to close. Resolves with the messages still unhandled.
+	 * The deadline may be brought forward meanwhile.
+	 */
+	drain(deadline: Deadline, refusal: { code: string; message: string }): Promise<number>
+	/** Stops the sweep and the sync server, and ends the dashboard feeds. */
+	stop(): Promise<void>
+	/** Cut the sync sockets whose client never answered the close. After `stop`. */
+	terminateSockets(): void
+	routeBodiesInFlight(): number
+	routeBodyDeadlineFor(contentLength: number): number
+}
+
+/** How long a drain waits for clients to answer the close of their socket. */
+const SOCKET_CLOSE_WAIT_MS = 1_000
+
+/**
+ * @internal See {@link ProductionRuntime}.
+ * @param name - Names this runtime in what is logged outside its logger, when there are several
+ */
+export function createProductionRuntime(
+	appConfig: ProductionServerConfig,
+	name?: string,
+): ProductionRuntime {
 	// KORA_TRUST_PROXY and the operational tokens the host sets fill what the app left out.
 	const config = withHostSettings(appConfig)
-	const port = config.port ?? (Number(process.env.PORT) || 3001)
 	const staticDir = config.staticDir ?? './dist'
 	const syncPath = config.syncPath ?? '/kora-sync'
 	const readPath = `${syncPath.replace(/\/+$/, '')}/read`
@@ -400,6 +450,15 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 	const readBodies = { cold: 0, cached: 0, unattributed: 0 }
 	const readBodiesByAddress = new Map<string, number>()
 	const readBodiesByPrincipal = new Map<string, number>()
+	// Validated by withHostSettings: no /__kora endpoint exists on this server.
+	const operationalDisabled = config.operationalAuth?.mode === 'disabled'
+	if (operationalDisabled && isOperationalPath(syncPath)) {
+		throw new InvalidServerConfigError(
+			'syncPath',
+			syncPath,
+			"a path outside /__kora when operationalAuth.mode is 'disabled'",
+		)
+	}
 	const crossOriginEmbedderPolicy = config.crossOriginEmbedderPolicy ?? 'credentialless'
 	const originPolicy = createOriginPolicy(config.allowedOrigins)
 
@@ -410,7 +469,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 	const blobStore = resolveServerBlobStore(config, process.env)
 	const syncServer = new KoraSyncServer({
 		store: config.store,
-		enableDashboard: true,
+		enableDashboard: !operationalDisabled,
 		...(blobStore ? toServerBlobCallbacks(blobStore) : {}),
 		...config.syncOptions,
 	})
@@ -422,7 +481,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 	// operation validator. One shared context (it holds no per-request state).
 	const routeContext = syncServer.getKoraContext()
 
-	let httpServer: import('node:http').Server | null = null
+	let wss: import('ws').WebSocketServer | null = null
 	// Open dashboard feeds (/__kora/events): never-ending responses that `stop()` must
 	// end, or `httpServer.close()` would wait for them forever.
 	const eventStreams = new Set<import('node:http').ServerResponse>()
@@ -476,7 +535,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 
 	function getOperationalToken(kind: 'admin' | 'metrics' | 'backup'): string | undefined {
 		const auth = config.operationalAuth
-		if (!auth) return undefined
+		if (!auth || operationalDisabled) return undefined
 		if (kind === 'metrics') return auth.metricsToken || auth.adminToken
 		if (kind === 'backup') return auth.backupToken || auth.adminToken
 		return auth.adminToken
@@ -505,13 +564,21 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 	const production = process.env.NODE_ENV === 'production'
 	const allowPublic = config.operationalAuth?.allowPublic === true
 	const OPERATIONAL_GROUPS = ['admin', 'metrics', 'backup'] as const
-	const unprotectedGroups = OPERATIONAL_GROUPS.filter((kind) => !getOperationalToken(kind))
+	const unprotectedGroups = operationalDisabled
+		? []
+		: OPERATIONAL_GROUPS.filter((kind) => !getOperationalToken(kind))
 
 	function isOperationalRequestAllowed(
 		req: import('node:http').IncomingMessage,
 		res: import('node:http').ServerResponse,
 		kind: 'admin' | 'metrics' | 'backup',
 	): boolean {
+		// The request handler never gets here when they are switched off; this refuses anyway, so
+		// an endpoint added without that check stays shut.
+		if (operationalDisabled) {
+			answerNotFound(req, res)
+			return false
+		}
 		const expected = getOperationalToken(kind)
 		if (!expected) {
 			if (!production || allowPublic) return true
@@ -796,7 +863,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 		res.end(JSON.stringify(result.body ?? null))
 	}
 
-	const server: ProductionServer = {
+	const handle: ProductionRuntime['handle'] = {
 		kora: routeContext,
 		access: syncServer.access,
 
@@ -822,573 +889,670 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 		onOperationsCommitted(handler: OperationsCommittedHandler): () => void {
 			return syncServer.onOperationsCommitted(handler)
 		},
+	}
 
-		async start(): Promise<string> {
-			if (config.trustProxy === undefined && config.syncOptions?.readThrough?.enabled !== false) {
-				syncServer.getLogger().log({
-					timestamp: Date.now(),
-					level: 'warn',
-					event: 'read.trust_proxy_unset',
-					details: {
-						message:
-							"trustProxy is not set, so every client behind a reverse proxy or platform router (Fly, Railway, ...) has the proxy's address. The read endpoint therefore has no per-address protection against failed sign-ins (authentication is bounded per token and globally instead), and every anonymous read (a server without auth) shares one bucket. Set trustProxy to the number of proxy hops.",
-					},
-				})
-			}
-			if (unprotectedGroups.length > 0) {
-				const paths = unprotectedGroups.map((kind) => OPERATIONAL_PATHS[kind]).join(', ')
-				syncServer.getLogger().log({
-					timestamp: Date.now(),
-					level: 'warn',
-					event: 'server.operational_endpoints_unprotected',
-					details: {
-						groups: unprotectedGroups,
-						disabled: production && !allowPublic,
-						message:
-							production && !allowPublic
-								? `Operational endpoints without a token are disabled (${paths}). Set operationalAuth.adminToken and backupToken to use them.`
-								: `Operational endpoints without a token are PUBLIC (${paths}). Set operationalAuth.adminToken and backupToken before exposing this server.`,
-					},
-				})
-			}
-			if (blobStore) {
-				const location = (blobStore as { location?: string }).location
-				syncServer.getLogger().log({
-					timestamp: Date.now(),
-					level: 'info',
-					event: 'server.blob_store',
-					details: { location: location ?? 'configured in code' },
-				})
-				const sweep = config.blobGarbageCollection
-				if (sweep !== false) {
-					const intervalMs = Math.max(1, sweep?.intervalHours ?? 24) * 60 * 60 * 1000
-					const graceMs = Math.max(0, sweep?.graceHours ?? 24) * 60 * 60 * 1000
-					let running = false
-					const run = (): void => {
-						if (running) return
-						running = true
-						void (async () => {
-							try {
-								const result = await collectBlobGarbage(
-									blobStore,
-									await syncServer.getLiveBlobRefs(),
-									{ graceMs },
-								)
-								syncServer.getLogger().log({
-									timestamp: Date.now(),
-									level: 'info',
-									event: 'server.blob_gc',
-									details: {
-										scanned: result.scanned,
-										live: result.live,
-										collected: result.collected,
-									},
-								})
-							} catch (error) {
-								syncServer.getLogger().log({
-									timestamp: Date.now(),
-									level: 'warn',
-									event: 'server.blob_gc_failed',
-									details: { message: error instanceof Error ? error.message : String(error) },
-								})
-							} finally {
-								running = false
-							}
-						})()
-					}
-					// The first sweep waits a little, so a restart loop never turns into a sweep loop.
-					blobSweepStart = setTimeout(run, 15 * 60 * 1000)
-					blobSweepStart.unref?.()
-					blobSweep = setInterval(run, intervalMs)
-					blobSweep.unref?.()
-				}
-			} else if (
-				process.env.NODE_ENV === 'production' &&
-				!wiresBlobsItself &&
-				config.blobStore !== false
-			) {
-				syncServer.getLogger().log({
-					timestamp: Date.now(),
-					level: 'info',
-					event: 'server.blob_store_none',
-					details: {
-						message:
-							'No file store: uploaded files (t.blob() fields) stay on devices only. Set KORA_BLOB_STORE_URL or KORA_BLOB_DIR to keep them on the server.',
-					},
-				})
-			}
-			const { createServer } = await import('node:http')
-			const { WebSocketServer } = await import('ws')
-
-			const shellMeta = config.shellMeta
-			const serveStatic = createStaticFileHandler(staticDir, {
-				...(config.spaFallback ? { spaFallback: config.spaFallback } : {}),
-				...(shellMeta
-					? {
-							transformShell: async (req, pathname, html) => {
-								const url = new URL(req.url || '/', 'http://localhost')
-								const meta = await shellMeta({
-									path: pathname,
-									query: getQuery(url),
-									headers: req.headers,
-									ip: getClientIp(req),
-									kora: routeContext,
-								})
-								return meta ? applyShellMeta(html, meta) : null
-							},
-						}
-					: {}),
+	/** What a start does before it listens: warnings, the file sweep, the WebSocket acceptor. */
+	async function prepare(): Promise<void> {
+		if (config.trustProxy === undefined && config.syncOptions?.readThrough?.enabled !== false) {
+			syncServer.getLogger().log({
+				timestamp: Date.now(),
+				level: 'warn',
+				event: 'read.trust_proxy_unset',
+				details: {
+					message:
+						"trustProxy is not set, so every client behind a reverse proxy or platform router (Fly, Railway, ...) has the proxy's address. The read endpoint therefore has no per-address protection against failed sign-ins (authentication is bounded per token and globally instead), and every anonymous read (a server without auth) shares one bucket. Set trustProxy to the number of proxy hops.",
+				},
 			})
-
-			httpServer = createServer(async (req, res) => {
-				try {
-					await handleRequest(req, res)
-				} catch (error) {
-					// http.createServer never awaits its request listener, so a
-					// callback that rejects becomes an unhandled promise rejection
-					// process-wide, and Node's default `--unhandled-rejections=throw`
-					// crashes the entire server. One bad request (malformed body,
-					// a buggy custom httpRoute handler, anything unexpected) must
-					// only fail that one response, never take the whole process
-					// down with it.
-					console.error('[kora] Unhandled error in HTTP request handler:', error)
-					if (!res.headersSent) {
-						res.writeHead(500, { 'Content-Type': 'application/json' })
-						res.end(JSON.stringify({ error: 'Internal server error' }))
-					} else if (!res.writableEnded) {
-						res.end()
-					}
-				}
+		}
+		if (unprotectedGroups.length > 0) {
+			const paths = unprotectedGroups.map((kind) => OPERATIONAL_PATHS[kind]).join(', ')
+			syncServer.getLogger().log({
+				timestamp: Date.now(),
+				level: 'warn',
+				event: 'server.operational_endpoints_unprotected',
+				details: {
+					groups: unprotectedGroups,
+					disabled: production && !allowPublic,
+					message:
+						production && !allowPublic
+							? `Operational endpoints without a token are disabled (${paths}). Set operationalAuth.adminToken and backupToken to use them.`
+							: `Operational endpoints without a token are PUBLIC (${paths}). Set operationalAuth.adminToken and backupToken before exposing this server.`,
+				},
 			})
-
-			async function handleRequest(
-				req: import('node:http').IncomingMessage,
-				res: import('node:http').ServerResponse,
-			): Promise<void> {
-				// COOP/COEP headers required for SharedArrayBuffer (OPFS persistence)
-				res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-				res.setHeader('Cross-Origin-Embedder-Policy', crossOriginEmbedderPolicy)
-
-				const url = new URL(req.url || '/', `http://${req.headers.host}`)
-				const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
-				const crossOrigin = originPolicy.allows(origin) ? origin : null
-				const customRoute = config.httpRoutes?.find((route) =>
-					matchesRoutePrefix(url.pathname, route.path),
-				)
-
-				// ── Cross-origin calls from native app shells (cross-origin.ts) ──
-				if (crossOrigin && (customRoute || url.pathname === '/health')) {
-					const requestedMethod = req.headers['access-control-request-method']
-					if (req.method === 'OPTIONS' && requestedMethod) {
-						const requestedHeaders = req.headers['access-control-request-headers']
-						res.writeHead(
-							204,
-							corsPreflightHeaders(
-								crossOrigin,
-								Array.isArray(requestedHeaders) ? requestedHeaders.join(',') : requestedHeaders,
-							),
-						)
-						res.end()
-						return
-					}
-					for (const [name, value] of Object.entries(corsResponseHeaders(crossOrigin))) {
-						res.setHeader(name, value)
-					}
-				}
-
-				// ── Health check ──────────────────────────────────────────────
-				if (url.pathname === '/health') {
-					const status = await syncServer.getStatus()
-					res.writeHead(200, { 'Content-Type': 'application/json' })
-					res.end(
-						JSON.stringify({
-							status: 'ok',
-							version: status.version,
-							// Public, so booleans and numbers only: `kora doctor --production --url`
-							// reads these without credentials.
-							authRequired: status.authRequired,
-							protocolVersion: status.protocolVersion,
-							uptime: status.uptime,
-							connectedClients: status.connectedClients,
-							totalOperations: status.totalOperations,
-							timestamp: Date.now(),
-						}),
-					)
-					return
-				}
-
-				// ── Status endpoint ───────────────────────────────────────────
-				if (url.pathname === '/__kora/status') {
-					if (!isOperationalRequestAllowed(req, res, 'admin')) return
-					const status = await syncServer.getStatus()
-					res.writeHead(200, { 'Content-Type': 'application/json' })
-					res.end(JSON.stringify(status, null, 2))
-					return
-				}
-
-				// ── Operator insights ─────────────────────────────────────────
-				// Counts, timings, and schema names only, so it can be read without data access.
-				if (url.pathname === '/__kora/insights') {
-					const insightsToken =
-						config.operationalAuth?.insightsToken ?? process.env.KORA_INSIGHTS_TOKEN
-					if (
-						!(insightsToken && tokensMatch(extractRequestToken(req), insightsToken)) &&
-						!isOperationalRequestAllowed(req, res, 'metrics')
-					)
-						return
-					res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-					res.end(JSON.stringify(await readInsights()))
-					return
-				}
-
-				// ── Prometheus metrics endpoint ───────────────────────────────
-				if (url.pathname === '/__kora/metrics') {
-					if (!isOperationalRequestAllowed(req, res, 'metrics')) return
-					res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' })
-					res.end(formatPrometheusMetrics())
-					return
-				}
-
-				// ── Server-Sent Events endpoint ───────────────────────────────
-				if (url.pathname === '/__kora/events') {
-					if (!isOperationalRequestAllowed(req, res, 'admin')) return
-					res.writeHead(200, {
-						'Content-Type': 'text/event-stream',
-						'Cache-Control': 'no-cache',
-						Connection: 'keep-alive',
-						'X-Accel-Buffering': 'no',
-					})
-
-					eventStreams.add(res)
-					res.on('close', () => eventStreams.delete(res))
-
-					// Send initial status event
-					const status = await syncServer.getStatus()
-					// A client gone during the await has already closed: starting the poll
-					// below would leave it running for the life of the process.
-					if (res.destroyed || res.writableEnded) return
-					res.write(`event: status\ndata: ${JSON.stringify(status)}\n\n`)
-
-					// Poll metrics periodically and push as SSE events
-					const interval = setInterval(async () => {
+		}
+		if (blobStore) {
+			const location = (blobStore as { location?: string }).location
+			syncServer.getLogger().log({
+				timestamp: Date.now(),
+				level: 'info',
+				event: 'server.blob_store',
+				details: { location: location ?? 'configured in code' },
+			})
+			const sweep = config.blobGarbageCollection
+			if (sweep !== false) {
+				const intervalMs = Math.max(1, sweep?.intervalHours ?? 24) * 60 * 60 * 1000
+				const graceMs = Math.max(0, sweep?.graceHours ?? 24) * 60 * 60 * 1000
+				let running = false
+				const run = (): void => {
+					if (running) return
+					running = true
+					void (async () => {
 						try {
-							const s = await syncServer.getStatus()
-							res.write(`event: status\ndata: ${JSON.stringify(s)}\n\n`)
-						} catch {
-							// Connection may have closed
-						}
-					}, 2000)
-					res.on('close', () => clearInterval(interval))
-
-					return
-				}
-
-				// ── Dashboard HTML ────────────────────────────────────────────
-				if (url.pathname === '/__kora' || url.pathname === '/__kora/') {
-					if (!isOperationalRequestAllowed(req, res, 'admin')) return
-					const status = await syncServer.getStatus()
-					res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-					res.end(renderDashboardHtml(status))
-					return
-				}
-
-				// ── Backup export ─────────────────────────────────────────────
-				if (url.pathname === '/__kora/backup/export' && req.method === 'POST') {
-					if (!isOperationalRequestAllowed(req, res, 'backup')) return
-					try {
-						const backup = await config.store.exportBackup()
-						res.writeHead(200, {
-							'Content-Type': 'application/octet-stream',
-							'Content-Disposition': `attachment; filename="kora-backup-${Date.now()}.kora"`,
-							'Content-Length': String(backup.byteLength),
-						})
-						res.end(Buffer.from(backup))
-					} catch (error) {
-						res.writeHead(500, { 'Content-Type': 'application/json' })
-						res.end(JSON.stringify({ error: 'Backup failed', message: (error as Error).message }))
-					}
-					return
-				}
-
-				// ── Backup import ─────────────────────────────────────────────
-				if (url.pathname === '/__kora/backup/import' && req.method === 'POST') {
-					if (!isOperationalRequestAllowed(req, res, 'backup')) return
-					try {
-						const body = await readBodyBuffer(req, maxBackupBytes)
-						if (body === null) {
-							rejectTooLarge(req, res, maxBackupBytes)
-							return
-						}
-						const merge = url.searchParams.get('merge') === 'true'
-						const result = await config.store.importBackup(
-							new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
-							merge,
-						)
-						// A replace-mode restore rebuilds the membership index: sessions
-						// compiled before it reconnect and are re-scoped (access rules).
-						await syncServer.revalidateAccessSessions().catch((error: unknown) => {
-							// The restore succeeded; the next delivery poll retries this.
+							const result = await collectBlobGarbage(
+								blobStore,
+								await syncServer.getLiveBlobRefs(),
+								{ graceMs },
+							)
+							syncServer.getLogger().log({
+								timestamp: Date.now(),
+								level: 'info',
+								event: 'server.blob_gc',
+								details: {
+									scanned: result.scanned,
+									live: result.live,
+									collected: result.collected,
+								},
+							})
+						} catch (error) {
 							syncServer.getLogger().log({
 								timestamp: Date.now(),
 								level: 'warn',
-								event: 'access.revalidate_failed',
-								details: { error: error instanceof Error ? error.message : String(error) },
+								event: 'server.blob_gc_failed',
+								details: { message: error instanceof Error ? error.message : String(error) },
 							})
-						})
-						res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json' })
-						res.end(JSON.stringify(result))
-					} catch (error) {
-						// A backup that is truncated or fails its checksum, or whose operations
-						// fail ingest validation (far-future timestamps, malformed sequence
-						// numbers), is the caller's input, not a server fault: 400 with the
-						// details (SYNC-7).
-						const invalid =
-							error instanceof BackupValidationError || error instanceof BackupIntegrityError
-						res.writeHead(invalid ? 400 : 500, { 'Content-Type': 'application/json' })
-						res.end(
-							JSON.stringify({
-								error: 'Restore failed',
-								message: (error as Error).message,
-								...(invalid ? { code: error.code, details: error.context } : {}),
-							}),
-						)
-					}
-					return
-				}
-
-				// ── Read-through (first-visit parity): POST <syncPath>/read ───
-				if (url.pathname === readPath) {
-					const readLimit = config.syncOptions?.readThrough?.maxRequestBytes ?? DEFAULT_READ_BYTES
-					const readReply = (
-						status: number,
-						code: string,
-						message: string,
-						extra: Record<string, string> = {},
-					): void => {
-						res.writeHead(status, {
-							'Content-Type': 'application/json',
-							'Cache-Control': 'no-store, private',
-							Connection: 'close',
-							...extra,
-						})
-						res.end(
-							JSON.stringify({
-								error: { code, message, retriable: status !== 413, limit: readLimit },
-							}),
-							() => req.destroy(),
-						)
-					}
-					// Bodies are buffered before the service sees the request, so a cap on bodies
-					// being read and a read deadline come first: a slow or numerous senders cannot
-					// hold memory and sockets while they trickle bytes.
-					const principal = syncServer.cachedReadPrincipal(headerValue(req.headers.authorization))
-					const cached = principal !== null
-					const pool = cached ? 'cached' : 'cold'
-					// A real client address only when the host trusts its proxy headers: otherwise
-					// every client may be the proxy. Bucketed as the failure limiter does (an IPv6
-					// /64, an IPv4-mapped address as its IPv4), so rotating the low bits of an
-					// address does not multiply the slots.
-					const attributed =
-						config.trustProxy !== undefined
-							? (addressBucket(getClientIp(req)) ?? undefined)
-							: undefined
-					const addressCount =
-						attributed !== undefined ? (readBodiesByAddress.get(attributed) ?? 0) : 0
-					// A cached principal may not hold the whole cached pool either: per user.
-					const principalCount =
-						principal !== null ? (readBodiesByPrincipal.get(principal.userId) ?? 0) : 0
-					if (
-						req.method === 'POST' &&
-						(readBodies[pool] >= MAX_READ_BODIES_IN_FLIGHT ||
-							addressCount >= MAX_READ_BODIES_PER_ADDRESS ||
-							principalCount >= MAX_READ_BODIES_PER_PRINCIPAL ||
-							(attributed === undefined &&
-								!cached &&
-								readBodies.unattributed >= MAX_UNATTRIBUTED_READ_BODIES))
-					) {
-						readReply(429, 'TOO_MANY_READS', 'Too many reads. Retry after the hint.', {
-							'Retry-After': '1',
-						})
-						return
-					}
-					let body: Buffer | null | undefined
-					let timedOut = false
-					if (req.method === 'POST') {
-						readBodies[pool] += 1
-						if (attributed !== undefined) readBodiesByAddress.set(attributed, addressCount + 1)
-						else if (!cached) readBodies.unattributed += 1
-						if (principal !== null) {
-							readBodiesByPrincipal.set(principal.userId, principalCount + 1)
-						}
-						// A body must keep up with a minimum rate, so a sender that declares a size and
-						// stalls holds its slot for seconds, not for the full deadline.
-						const deadline = readBodyDeadlineMs(Number(req.headers['content-length']))
-						let timer: ReturnType<typeof setTimeout> | undefined
-						try {
-							body = await Promise.race([
-								readBodyBuffer(req, readLimit),
-								new Promise<never>((_, reject) => {
-									timer = setTimeout(() => {
-										timedOut = true
-										reject(new Error('read body timeout'))
-									}, deadline)
-								}),
-							])
-						} catch {
-							// Only the deadline rejects.
 						} finally {
-							clearTimeout(timer)
-							readBodies[pool] -= 1
-							if (attributed !== undefined) {
-								const left = (readBodiesByAddress.get(attributed) ?? 1) - 1
-								if (left <= 0) readBodiesByAddress.delete(attributed)
-								else readBodiesByAddress.set(attributed, left)
-							} else if (!cached) readBodies.unattributed -= 1
-							if (principal !== null) {
-								const left = (readBodiesByPrincipal.get(principal.userId) ?? 1) - 1
-								if (left <= 0) readBodiesByPrincipal.delete(principal.userId)
-								else readBodiesByPrincipal.set(principal.userId, left)
-							}
+							running = false
 						}
-					}
-					if (timedOut) {
-						readReply(408, 'REQUEST_TIMEOUT', 'The request body was not received in time.')
-						return
-					}
-					// A body past the limit is never buffered; the service answers the rest.
-					if (body === null) {
-						readReply(413, 'REQUEST_TOO_LARGE', 'The request is too large.')
-						return
-					}
-					const answered = await syncServer.handleReadRequest({
-						method: req.method ?? 'GET',
-						authorization: headerValue(req.headers.authorization),
-						body: body === undefined ? undefined : body.toString('utf8'),
-						contentType: headerValue(req.headers['content-type']),
-						hasCookie: req.headers.cookie !== undefined,
-						koraReadHeader: headerValue(req.headers['x-kora-read']),
-						origin: headerValue(req.headers.origin),
-						host: headerValue(req.headers.host),
-						clientKey: getClientIp(req),
-						clientKeyTrusted: config.trustProxy !== undefined,
-					})
-					const compressed = await compressReadBody(
-						answered.body,
-						headerValue(req.headers['accept-encoding']),
-					)
-					if (compressed === null) {
-						res.writeHead(answered.status, answered.headers)
-						res.end(answered.body ?? '')
-						return
-					}
-					res.writeHead(answered.status, {
-						...answered.headers,
-						'content-encoding': compressed.encoding,
-						'content-length': String(compressed.bytes.length),
-						// Keys are lower case, as the read service's own headers are.
-						vary: `${answered.headers.vary ?? 'Authorization, Cookie'}, Accept-Encoding`,
-					})
-					res.end(compressed.bytes)
-					return
+					})()
 				}
-
-				// ── Custom HTTP routes (auth, webhooks, app APIs) ─────────────
-				if (customRoute) {
-					const hasBody =
-						req.headers['transfer-encoding'] !== undefined ||
-						Number(req.headers['content-length'] ?? 0) > 0
-					if (hasBody && routeBodiesInFlight >= maxConcurrentRequestBodies) {
-						res.writeHead(503, {
-							'Content-Type': 'application/json',
-							'Retry-After': '1',
-							Connection: 'close',
-						})
-						res.end(JSON.stringify({ error: 'Too many requests in progress. Retry shortly.' }))
-						req.resume()
-						return
-					}
-					let parsed: Awaited<ReturnType<typeof readJsonBody>> | 'timeout'
-					if (hasBody) {
-						routeBodiesInFlight += 1
-						let timer: ReturnType<typeof setTimeout> | undefined
-						try {
-							parsed = await Promise.race([
-								readJsonBody(req),
-								new Promise<'timeout'>((resolve) => {
-									timer = setTimeout(
-										() => resolve('timeout'),
-										routeBodyDeadlineFor(Number(req.headers['content-length'])),
-									)
-								}),
-							])
-						} finally {
-							clearTimeout(timer)
-							routeBodiesInFlight -= 1
-						}
-					} else {
-						parsed = await readJsonBody(req)
-					}
-					if (parsed === 'timeout') {
-						// Too slow: answer, then close the connection (the rest is not waited for).
-						res.writeHead(408, { 'Content-Type': 'application/json', Connection: 'close' })
-						res.end(JSON.stringify({ error: 'The request body was not received in time.' }), () =>
-							req.destroy(),
-						)
-						return
-					}
-					if (parsed.tooLarge) {
-						rejectTooLarge(req, res, maxRequestBodyBytes)
-						return
-					}
-					const result = await customRoute.handle({
-						method: req.method ?? 'GET',
-						path: url.pathname,
-						body: parsed.body,
-						headers: req.headers,
-						query: getQuery(url),
-						ip: getClientIp(req),
-						kora: routeContext,
-						access: syncServer.access,
-					})
-					writeJsonResponse(res, result)
-					return
-				}
-
-				// ── Static file serving (NEW-SRV-8) ───────────────────────────
-				await serveStatic(req, res, url.pathname)
+				// The first sweep waits a little, so a restart loop never turns into a sweep loop.
+				blobSweepStart = setTimeout(run, 15 * 60 * 1000)
+				blobSweepStart.unref?.()
+				blobSweep = setInterval(run, intervalMs)
+				blobSweep.unref?.()
 			}
+		} else if (
+			process.env.NODE_ENV === 'production' &&
+			!wiresBlobsItself &&
+			config.blobStore !== false
+		) {
+			syncServer.getLogger().log({
+				timestamp: Date.now(),
+				level: 'info',
+				event: 'server.blob_store_none',
+				details: {
+					message:
+						'No file store: uploaded files (t.blob() fields) stay on devices only. Set KORA_BLOB_STORE_URL or KORA_BLOB_DIR to keep them on the server.',
+				},
+			})
+		}
+		const { WebSocketServer } = await import('ws')
+		wss = new WebSocketServer({
+			noServer: true,
+			maxPayload: config.syncOptions?.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
+			perMessageDeflate: resolvePerMessageDeflate(config.syncOptions?.perMessageDeflate),
+		})
+	}
 
-			const wss = new WebSocketServer({
-				noServer: true,
-				maxPayload: config.syncOptions?.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
-				perMessageDeflate: resolvePerMessageDeflate(config.syncOptions?.perMessageDeflate),
+	const shellMeta = config.shellMeta
+	const serveStatic = createStaticFileHandler(staticDir, {
+		...(config.spaFallback ? { spaFallback: config.spaFallback } : {}),
+		...(shellMeta
+			? {
+					transformShell: async (req, pathname, html) => {
+						const url = new URL(req.url || '/', 'http://localhost')
+						const meta = await shellMeta({
+							path: pathname,
+							query: getQuery(url),
+							headers: req.headers,
+							ip: getClientIp(req),
+							kora: routeContext,
+						})
+						return meta ? applyShellMeta(html, meta) : null
+					},
+				}
+			: {}),
+	})
+
+	/** Answer one request. Never rejects: a failure is that request's own 500. */
+	async function answer(
+		req: import('node:http').IncomingMessage,
+		res: import('node:http').ServerResponse,
+	): Promise<void> {
+		try {
+			await handleRequest(req, res)
+		} catch (error) {
+			// http.createServer never awaits its request listener, so a
+			// callback that rejects becomes an unhandled promise rejection
+			// process-wide, and Node's default `--unhandled-rejections=throw`
+			// crashes the entire server. One bad request (malformed body,
+			// a buggy custom httpRoute handler, anything unexpected) must
+			// only fail that one response, never take the whole process
+			// down with it.
+			console.error(
+				`[kora] Unhandled error in HTTP request handler${name === undefined ? '' : ` of ${name}`}:`,
+				error,
+			)
+			if (!res.headersSent) {
+				res.writeHead(500, { 'Content-Type': 'application/json' })
+				res.end(JSON.stringify({ error: 'Internal server error' }))
+			} else if (!res.writableEnded) {
+				res.end()
+			}
+		}
+	}
+
+	async function handleRequest(
+		req: import('node:http').IncomingMessage,
+		res: import('node:http').ServerResponse,
+	): Promise<void> {
+		// COOP/COEP headers required for SharedArrayBuffer (OPFS persistence)
+		res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+		res.setHeader('Cross-Origin-Embedder-Policy', crossOriginEmbedderPolicy)
+
+		// ── Operational endpoints switched off ───────────────────────
+		// Before CORS, routes and files, and before the Host header is read (a malformed one
+		// throws below): no spelling of /__kora gets another answer.
+		if (operationalDisabled && targetsOperational(req.url, requestPathname(req.url))) {
+			answerNotFound(req, res)
+			return
+		}
+		const url = new URL(req.url || '/', `http://${req.headers.host}`)
+
+		const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
+		const crossOrigin = originPolicy.allows(origin) ? origin : null
+		const customRoute = config.httpRoutes?.find((route) =>
+			matchesRoutePrefix(url.pathname, route.path),
+		)
+
+		// ── Cross-origin calls from native app shells (cross-origin.ts) ──
+		if (crossOrigin && (customRoute || url.pathname === '/health')) {
+			const requestedMethod = req.headers['access-control-request-method']
+			if (req.method === 'OPTIONS' && requestedMethod) {
+				const requestedHeaders = req.headers['access-control-request-headers']
+				res.writeHead(
+					204,
+					corsPreflightHeaders(
+						crossOrigin,
+						Array.isArray(requestedHeaders) ? requestedHeaders.join(',') : requestedHeaders,
+					),
+				)
+				res.end()
+				return
+			}
+			for (const [name, value] of Object.entries(corsResponseHeaders(crossOrigin))) {
+				res.setHeader(name, value)
+			}
+		}
+
+		// ── Health check ──────────────────────────────────────────────
+		if (url.pathname === '/health') {
+			const status = await syncServer.getStatus()
+			res.writeHead(200, { 'Content-Type': 'application/json' })
+			res.end(
+				JSON.stringify({
+					status: 'ok',
+					version: status.version,
+					// Public, so booleans and numbers only: `kora doctor --production --url`
+					// reads these without credentials.
+					authRequired: status.authRequired,
+					protocolVersion: status.protocolVersion,
+					uptime: status.uptime,
+					connectedClients: status.connectedClients,
+					totalOperations: status.totalOperations,
+					timestamp: Date.now(),
+				}),
+			)
+			return
+		}
+
+		// ── Status endpoint ───────────────────────────────────────────
+		if (url.pathname === '/__kora/status') {
+			if (!isOperationalRequestAllowed(req, res, 'admin')) return
+			const status = await syncServer.getStatus()
+			res.writeHead(200, { 'Content-Type': 'application/json' })
+			res.end(JSON.stringify(status, null, 2))
+			return
+		}
+
+		// ── Operator insights ─────────────────────────────────────────
+		// Counts, timings, and schema names only, so it can be read without data access.
+		if (url.pathname === '/__kora/insights') {
+			const insightsToken = operationalDisabled ? undefined : config.operationalAuth?.insightsToken
+			if (
+				!(insightsToken && tokensMatch(extractRequestToken(req), insightsToken)) &&
+				!isOperationalRequestAllowed(req, res, 'metrics')
+			)
+				return
+			res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+			res.end(JSON.stringify(await readInsights()))
+			return
+		}
+
+		// ── Prometheus metrics endpoint ───────────────────────────────
+		if (url.pathname === '/__kora/metrics') {
+			if (!isOperationalRequestAllowed(req, res, 'metrics')) return
+			res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' })
+			res.end(formatPrometheusMetrics())
+			return
+		}
+
+		// ── Server-Sent Events endpoint ───────────────────────────────
+		if (url.pathname === '/__kora/events') {
+			if (!isOperationalRequestAllowed(req, res, 'admin')) return
+			res.writeHead(200, {
+				'Content-Type': 'text/event-stream',
+				'Cache-Control': 'no-cache',
+				Connection: 'keep-alive',
+				'X-Accel-Buffering': 'no',
 			})
 
-			httpServer.on('upgrade', (req, socket, head) => {
-				// An upgrade listener runs outside the request handler's try/catch, so a
-				// malformed Host header (`new URL` throws) would crash the process.
-				let pathname: string
+			eventStreams.add(res)
+			res.on('close', () => eventStreams.delete(res))
+
+			// Send initial status event
+			const status = await syncServer.getStatus()
+			// A client gone during the await has already closed: starting the poll
+			// below would leave it running for the life of the process.
+			if (res.destroyed || res.writableEnded) return
+			res.write(`event: status\ndata: ${JSON.stringify(status)}\n\n`)
+
+			// Poll metrics periodically and push as SSE events
+			const interval = setInterval(async () => {
 				try {
-					pathname = new URL(req.url || '/', `http://${req.headers.host}`).pathname
+					const s = await syncServer.getStatus()
+					res.write(`event: status\ndata: ${JSON.stringify(s)}\n\n`)
 				} catch {
-					socket.destroy()
+					// Connection may have closed
+				}
+			}, 2000)
+			res.on('close', () => clearInterval(interval))
+
+			return
+		}
+
+		// ── Dashboard HTML ────────────────────────────────────────────
+		if (url.pathname === '/__kora' || url.pathname === '/__kora/') {
+			if (!isOperationalRequestAllowed(req, res, 'admin')) return
+			const status = await syncServer.getStatus()
+			res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+			res.end(renderDashboardHtml(status))
+			return
+		}
+
+		// ── Backup export ─────────────────────────────────────────────
+		if (url.pathname === '/__kora/backup/export' && req.method === 'POST') {
+			if (!isOperationalRequestAllowed(req, res, 'backup')) return
+			try {
+				const backup = await config.store.exportBackup()
+				res.writeHead(200, {
+					'Content-Type': 'application/octet-stream',
+					'Content-Disposition': `attachment; filename="kora-backup-${Date.now()}.kora"`,
+					'Content-Length': String(backup.byteLength),
+				})
+				res.end(Buffer.from(backup))
+			} catch (error) {
+				res.writeHead(500, { 'Content-Type': 'application/json' })
+				res.end(JSON.stringify({ error: 'Backup failed', message: (error as Error).message }))
+			}
+			return
+		}
+
+		// ── Backup import ─────────────────────────────────────────────
+		if (url.pathname === '/__kora/backup/import' && req.method === 'POST') {
+			if (!isOperationalRequestAllowed(req, res, 'backup')) return
+			try {
+				const body = await readBodyBuffer(req, maxBackupBytes)
+				if (body === null) {
+					rejectTooLarge(req, res, maxBackupBytes)
 					return
 				}
-				if (pathname === syncPath) {
-					wss.handleUpgrade(req, socket, head, (ws) => {
-						// The sync server builds the transport, so this path gets the same
-						// liveness probing, send-buffer ceiling and serializer as standalone.
-						try {
-							syncServer.handleWebSocket(ws as unknown as WsWebSocket)
-						} catch {
-							// Refused (for example the connection limit): handleConnection has
-							// already told the client and closed the socket.
-						}
+				const merge = url.searchParams.get('merge') === 'true'
+				const result = await config.store.importBackup(
+					new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+					merge,
+				)
+				// A replace-mode restore rebuilds the membership index: sessions
+				// compiled before it reconnect and are re-scoped (access rules).
+				await syncServer.revalidateAccessSessions().catch((error: unknown) => {
+					// The restore succeeded; the next delivery poll retries this.
+					syncServer.getLogger().log({
+						timestamp: Date.now(),
+						level: 'warn',
+						event: 'access.revalidate_failed',
+						details: { error: error instanceof Error ? error.message : String(error) },
 					})
-				} else {
-					socket.destroy()
+				})
+				res.writeHead(result.success ? 200 : 400, { 'Content-Type': 'application/json' })
+				res.end(JSON.stringify(result))
+			} catch (error) {
+				// A backup that is truncated or fails its checksum, or whose operations
+				// fail ingest validation (far-future timestamps, malformed sequence
+				// numbers), is the caller's input, not a server fault: 400 with the
+				// details (SYNC-7).
+				const invalid =
+					error instanceof BackupValidationError || error instanceof BackupIntegrityError
+				res.writeHead(invalid ? 400 : 500, { 'Content-Type': 'application/json' })
+				res.end(
+					JSON.stringify({
+						error: 'Restore failed',
+						message: (error as Error).message,
+						...(invalid ? { code: error.code, details: error.context } : {}),
+					}),
+				)
+			}
+			return
+		}
+
+		// ── Read-through (first-visit parity): POST <syncPath>/read ───
+		if (url.pathname === readPath) {
+			const readLimit = config.syncOptions?.readThrough?.maxRequestBytes ?? DEFAULT_READ_BYTES
+			const readReply = (
+				status: number,
+				code: string,
+				message: string,
+				extra: Record<string, string> = {},
+			): void => {
+				res.writeHead(status, {
+					'Content-Type': 'application/json',
+					'Cache-Control': 'no-store, private',
+					Connection: 'close',
+					...extra,
+				})
+				res.end(
+					JSON.stringify({
+						error: { code, message, retriable: status !== 413, limit: readLimit },
+					}),
+					() => req.destroy(),
+				)
+			}
+			// Bodies are buffered before the service sees the request, so a cap on bodies
+			// being read and a read deadline come first: a slow or numerous senders cannot
+			// hold memory and sockets while they trickle bytes.
+			const principal = syncServer.cachedReadPrincipal(headerValue(req.headers.authorization))
+			const cached = principal !== null
+			const pool = cached ? 'cached' : 'cold'
+			// A real client address only when the host trusts its proxy headers: otherwise
+			// every client may be the proxy. Bucketed as the failure limiter does (an IPv6
+			// /64, an IPv4-mapped address as its IPv4), so rotating the low bits of an
+			// address does not multiply the slots.
+			const attributed =
+				config.trustProxy !== undefined ? (addressBucket(getClientIp(req)) ?? undefined) : undefined
+			const addressCount = attributed !== undefined ? (readBodiesByAddress.get(attributed) ?? 0) : 0
+			// A cached principal may not hold the whole cached pool either: per user.
+			const principalCount =
+				principal !== null ? (readBodiesByPrincipal.get(principal.userId) ?? 0) : 0
+			if (
+				req.method === 'POST' &&
+				(readBodies[pool] >= MAX_READ_BODIES_IN_FLIGHT ||
+					addressCount >= MAX_READ_BODIES_PER_ADDRESS ||
+					principalCount >= MAX_READ_BODIES_PER_PRINCIPAL ||
+					(attributed === undefined &&
+						!cached &&
+						readBodies.unattributed >= MAX_UNATTRIBUTED_READ_BODIES))
+			) {
+				readReply(429, 'TOO_MANY_READS', 'Too many reads. Retry after the hint.', {
+					'Retry-After': '1',
+				})
+				return
+			}
+			let body: Buffer | null | undefined
+			let timedOut = false
+			if (req.method === 'POST') {
+				readBodies[pool] += 1
+				if (attributed !== undefined) readBodiesByAddress.set(attributed, addressCount + 1)
+				else if (!cached) readBodies.unattributed += 1
+				if (principal !== null) {
+					readBodiesByPrincipal.set(principal.userId, principalCount + 1)
+				}
+				// A body must keep up with a minimum rate, so a sender that declares a size and
+				// stalls holds its slot for seconds, not for the full deadline.
+				const deadline = readBodyDeadlineMs(Number(req.headers['content-length']))
+				let timer: ReturnType<typeof setTimeout> | undefined
+				try {
+					body = await Promise.race([
+						readBodyBuffer(req, readLimit),
+						new Promise<never>((_, reject) => {
+							timer = setTimeout(() => {
+								timedOut = true
+								reject(new Error('read body timeout'))
+							}, deadline)
+						}),
+					])
+				} catch {
+					// Only the deadline rejects.
+				} finally {
+					clearTimeout(timer)
+					readBodies[pool] -= 1
+					if (attributed !== undefined) {
+						const left = (readBodiesByAddress.get(attributed) ?? 1) - 1
+						if (left <= 0) readBodiesByAddress.delete(attributed)
+						else readBodiesByAddress.set(attributed, left)
+					} else if (!cached) readBodies.unattributed -= 1
+					if (principal !== null) {
+						const left = (readBodiesByPrincipal.get(principal.userId) ?? 1) - 1
+						if (left <= 0) readBodiesByPrincipal.delete(principal.userId)
+						else readBodiesByPrincipal.set(principal.userId, left)
+					}
+				}
+			}
+			if (timedOut) {
+				readReply(408, 'REQUEST_TIMEOUT', 'The request body was not received in time.')
+				return
+			}
+			// A body past the limit is never buffered; the service answers the rest.
+			if (body === null) {
+				readReply(413, 'REQUEST_TOO_LARGE', 'The request is too large.')
+				return
+			}
+			const answered = await syncServer.handleReadRequest({
+				method: req.method ?? 'GET',
+				authorization: headerValue(req.headers.authorization),
+				body: body === undefined ? undefined : body.toString('utf8'),
+				contentType: headerValue(req.headers['content-type']),
+				hasCookie: req.headers.cookie !== undefined,
+				koraReadHeader: headerValue(req.headers['x-kora-read']),
+				origin: headerValue(req.headers.origin),
+				host: headerValue(req.headers.host),
+				clientKey: getClientIp(req),
+				clientKeyTrusted: config.trustProxy !== undefined,
+			})
+			const compressed = await compressReadBody(
+				answered.body,
+				headerValue(req.headers['accept-encoding']),
+			)
+			if (compressed === null) {
+				res.writeHead(answered.status, answered.headers)
+				res.end(answered.body ?? '')
+				return
+			}
+			res.writeHead(answered.status, {
+				...answered.headers,
+				'content-encoding': compressed.encoding,
+				'content-length': String(compressed.bytes.length),
+				// Keys are lower case, as the read service's own headers are.
+				vary: `${answered.headers.vary ?? 'Authorization, Cookie'}, Accept-Encoding`,
+			})
+			res.end(compressed.bytes)
+			return
+		}
+
+		// ── Custom HTTP routes (auth, webhooks, app APIs) ─────────────
+		if (customRoute) {
+			const hasBody =
+				req.headers['transfer-encoding'] !== undefined ||
+				Number(req.headers['content-length'] ?? 0) > 0
+			if (hasBody && routeBodiesInFlight >= maxConcurrentRequestBodies) {
+				res.writeHead(503, {
+					'Content-Type': 'application/json',
+					'Retry-After': '1',
+					Connection: 'close',
+				})
+				res.end(JSON.stringify({ error: 'Too many requests in progress. Retry shortly.' }))
+				req.resume()
+				return
+			}
+			let parsed: Awaited<ReturnType<typeof readJsonBody>> | 'timeout'
+			if (hasBody) {
+				routeBodiesInFlight += 1
+				let timer: ReturnType<typeof setTimeout> | undefined
+				try {
+					parsed = await Promise.race([
+						readJsonBody(req),
+						new Promise<'timeout'>((resolve) => {
+							timer = setTimeout(
+								() => resolve('timeout'),
+								routeBodyDeadlineFor(Number(req.headers['content-length'])),
+							)
+						}),
+					])
+				} finally {
+					clearTimeout(timer)
+					routeBodiesInFlight -= 1
+				}
+			} else {
+				parsed = await readJsonBody(req)
+			}
+			if (parsed === 'timeout') {
+				// Too slow: answer, then close the connection (the rest is not waited for).
+				res.writeHead(408, { 'Content-Type': 'application/json', Connection: 'close' })
+				res.end(JSON.stringify({ error: 'The request body was not received in time.' }), () =>
+					req.destroy(),
+				)
+				return
+			}
+			if (parsed.tooLarge) {
+				rejectTooLarge(req, res, maxRequestBodyBytes)
+				return
+			}
+			const result = await customRoute.handle({
+				method: req.method ?? 'GET',
+				path: url.pathname,
+				body: parsed.body,
+				headers: req.headers,
+				query: getQuery(url),
+				ip: getClientIp(req),
+				kora: routeContext,
+				access: syncServer.access,
+			})
+			writeJsonResponse(res, result)
+			return
+		}
+
+		// ── Static file serving (NEW-SRV-8) ───────────────────────────
+		await serveStatic(req, res, url.pathname)
+	}
+
+	/** Accept a sync connection, or end one this server has no use for. */
+	function upgrade(
+		req: import('node:http').IncomingMessage,
+		socket: import('node:stream').Duplex,
+		head: Buffer,
+	): void {
+		if (operationalDisabled && targetsOperational(req.url, requestPathname(req.url))) {
+			refuseUpgrade(socket, NOT_FOUND_ANSWER)
+			return
+		}
+		// An upgrade listener runs outside the request handler's try/catch, so a
+		// malformed Host header (`new URL` throws) would crash the process.
+		let pathname: string
+		try {
+			pathname = new URL(req.url || '/', `http://${req.headers.host}`).pathname
+		} catch {
+			socket.destroy()
+			return
+		}
+		if (pathname === syncPath) {
+			wss?.handleUpgrade(req, socket, head, (ws) => {
+				// The sync server builds the transport, so this path gets the same
+				// liveness probing, send-buffer ceiling and serializer as standalone.
+				try {
+					syncServer.handleWebSocket(ws as unknown as WsWebSocket)
+				} catch {
+					// Refused (for example the connection limit): handleConnection has
+					// already told the client and closed the socket.
 				}
 			})
+		} else {
+			socket.destroy()
+		}
+	}
+
+	async function drain(
+		deadline: Deadline,
+		refusal: { code: string; message: string },
+	): Promise<number> {
+		const { timeoutMs, signal } = deadline
+		const { remaining } = await syncServer.drain({ timeoutMs, signal, ...refusal })
+		const open = [...(wss?.clients ?? [])]
+		if (open.length > 0) {
+			// The close frames are sent; a client that is really there answers at once.
+			let timer: ReturnType<typeof setTimeout> | undefined
+			await Promise.race([
+				Promise.all(open.map((ws) => new Promise<void>((resolve) => ws.once('close', resolve)))),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, Math.min(deadline.timeoutMs, SOCKET_CLOSE_WAIT_MS))
+				}),
+			])
+			clearTimeout(timer)
+		}
+		return remaining
+	}
+
+	async function stop(): Promise<void> {
+		if (blobSweepStart) clearTimeout(blobSweepStart)
+		if (blobSweep) clearInterval(blobSweep)
+		blobSweepStart = null
+		blobSweep = null
+		await syncServer.stop()
+		for (const stream of eventStreams) stream.end()
+		eventStreams.clear()
+	}
+
+	return {
+		syncServer,
+		handle,
+		prepare,
+		answer,
+		upgrade,
+		drain,
+		stop,
+		terminateSockets: () => {
+			for (const ws of wss?.clients ?? []) ws.terminate()
+		},
+		routeBodiesInFlight: () => routeBodiesInFlight,
+		routeBodyDeadlineFor,
+	}
+}
+
+/**
+ * Creates a production server that serves both static files and WebSocket sync
+ * on a single port, plus built-in dashboard and observability endpoints.
+ *
+ * @param config - Production server configuration
+ * @returns A ProductionServer instance
+ *
+ * @example
+ * ```typescript
+ * const server = createProductionServer({
+ *   store: createSqliteServerStore({ filename: './kora-server.db' }),
+ * })
+ * const url = await server.start()
+ * ```
+ */
+export function createProductionServer(appConfig: ProductionServerConfig): ProductionServer {
+	const port = appConfig.port ?? (Number(process.env.PORT) || 3001)
+	const runtime = createProductionRuntime(appConfig)
+	let httpServer: import('node:http').Server | null = null
+
+	const server: ProductionServer = {
+		...runtime.handle,
+
+		async start(): Promise<string> {
+			await runtime.prepare()
+			const { createServer } = await import('node:http')
+			httpServer = createServer((req, res) => void runtime.answer(req, res))
+			httpServer.on('upgrade', (req, socket, head) => runtime.upgrade(req, socket, head))
 
 			return new Promise<string>((resolve, reject) => {
 				const onError = (error: Error) => {
@@ -1399,7 +1563,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 					httpServer?.off('error', onError)
 					// Only once listening (a failed start leaves no timers behind): memberships
 					// granted through routes or jobs expire on time before any device connects.
-					syncServer.startBackgroundWork()
+					runtime.syncServer.startBackgroundWork()
 					// Report the bound port, so `port: 0` (an OS-assigned free port, as tests
 					// running in parallel use) resolves to a reachable URL.
 					const address = httpServer?.address()
@@ -1410,13 +1574,7 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 		},
 
 		async stop(): Promise<void> {
-			if (blobSweepStart) clearTimeout(blobSweepStart)
-			if (blobSweep) clearInterval(blobSweep)
-			blobSweepStart = null
-			blobSweep = null
-			await syncServer.stop()
-			for (const stream of eventStreams) stream.end()
-			eventStreams.clear()
+			await runtime.stop()
 			if (httpServer) {
 				await new Promise<void>((resolve) => {
 					httpServer?.close(() => resolve())
@@ -1426,8 +1584,8 @@ export function createProductionServer(appConfig: ProductionServerConfig): Produ
 		},
 	}
 	// Tests wait on this instead of on time (how many custom route bodies are being read).
-	Object.defineProperty(server, ROUTE_BODIES_IN_FLIGHT, { value: () => routeBodiesInFlight })
-	Object.defineProperty(server, ROUTE_BODY_DEADLINE_MS, { value: routeBodyDeadlineFor })
+	Object.defineProperty(server, ROUTE_BODIES_IN_FLIGHT, { value: runtime.routeBodiesInFlight })
+	Object.defineProperty(server, ROUTE_BODY_DEADLINE_MS, { value: runtime.routeBodyDeadlineFor })
 	return server
 }
 

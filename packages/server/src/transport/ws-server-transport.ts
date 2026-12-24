@@ -29,6 +29,8 @@ export const DEFAULT_WS_MAX_MISSED_PONGS = 2
 export const DEFAULT_WS_MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 /** Close code for a connection that missed its pongs or overflowed its send buffer. */
 const CLOSE_CODE_GOING_AWAY = 1001
+/** Most UTF-8 bytes a WebSocket close frame has room for beside its code. */
+const MAX_CLOSE_REASON_BYTES = 123
 
 /**
  * Minimal interface for a ws.WebSocket instance.
@@ -136,7 +138,7 @@ export class WsServerTransport implements ServerTransport {
 
 	close(code?: number, reason?: string): void {
 		this.stopHeartbeat()
-		this.ws.close(code ?? 1000, reason ?? 'server closing')
+		this.ws.close(code ?? 1000, closeReason(reason ?? 'server closing'))
 	}
 
 	bufferedAmount(): number {
@@ -230,4 +232,20 @@ export class WsServerTransport implements ServerTransport {
 			this.errorHandler?.(err instanceof Error ? err : new Error(String(err)))
 		})
 	}
+}
+
+/**
+ * A close reason cut to what a close frame holds. `ws` throws on a longer one and leaves the
+ * socket open, and a reason can be any error's message (a database error quotes its whole query).
+ */
+function closeReason(reason: string): string {
+	if (Buffer.byteLength(reason) <= MAX_CLOSE_REASON_BYTES) return reason
+	let cut = ''
+	let bytes = 0
+	for (const character of reason) {
+		bytes += Buffer.byteLength(character)
+		if (bytes > MAX_CLOSE_REASON_BYTES) break
+		cut += character
+	}
+	return cut
 }

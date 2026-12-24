@@ -30,17 +30,20 @@ describe.skipIf(!PG_URL)('concurrent startup on one Postgres database', () => {
 		const admin = postgres(url, { max: 1 })
 		await admin.unsafe(`CREATE SCHEMA ${name}`)
 		const open = () => {
-			const client = postgres(url, { max: 4, connection: { search_path: name } })
+			const client = postgres(url, {
+				max: 4,
+				connection: { search_path: name, application_name: name },
+			})
 			return { client, store: new PostgresServerStore(drizzle(client), 's') }
 		}
 		const a = open()
 		const b = open()
+		let releaseA: () => void = () => {}
 		try {
 			// A database restored from the previous schema version.
 			await a.store.setSchema(schemaV1)
 
 			const entered: string[] = []
-			let releaseA: () => void = () => {}
 			const heldA = new Promise<void>((resolve) => {
 				releaseA = resolve
 			})
@@ -56,11 +59,14 @@ describe.skipIf(!PG_URL)('concurrent startup on one Postgres database', () => {
 			await vi.waitFor(() => expect(entered).toEqual(['a']))
 			const setupB = b.store.setSchema(schemaV2)
 
-			// B is queued behind A's lock: a lock request of this key that is not granted.
+			// B is queued behind A's lock: a lock request of this key that is not granted. Only of
+			// this test's connections: pg_locks shows the whole server's, other databases included.
 			await vi.waitFor(async () => {
 				const waiting = await admin.unsafe(
 					`SELECT count(*)::int AS n FROM pg_locks l
+					 JOIN pg_stat_activity activity ON activity.pid = l.pid
 					 WHERE l.locktype = 'advisory' AND NOT l.granted
+					   AND activity.application_name = '${name}'
 					   AND ((l.classid::bigint << 32) | l.objid::bigint) = ${SETUP_LOCK}`,
 				)
 				expect(waiting[0]?.n).toBe(1)
@@ -78,6 +84,8 @@ describe.skipIf(!PG_URL)('concurrent startup on one Postgres database', () => {
 			)
 			expect(columns).toHaveLength(1)
 		} finally {
+			// Also when an expectation failed: closing would otherwise wait for A for good.
+			releaseA()
 			a.store.schemaSetupHooks.afterLock = undefined
 			await a.store.close().catch(() => {})
 			await b.store.close().catch(() => {})

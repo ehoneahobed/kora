@@ -106,6 +106,18 @@ export type {
 	ProductionShellRequest,
 	ProductionServer,
 } from './server/production-server'
+export { SharedServerStateError, createSharedServer } from './server/shared-server'
+export type {
+	DrainResult,
+	HostEntryConfig,
+	HostRuntimeConfig,
+	HostRuntimeHandle,
+	HostUnavailableAnswer,
+	SharedServer,
+	SharedServerConfig,
+} from './server/shared-server'
+export { RuntimeClosedError } from './server/store-lease'
+export type { SyncDrainOptions } from './server/kora-sync-server'
 
 export type {
 	CommittedOperationsSource,

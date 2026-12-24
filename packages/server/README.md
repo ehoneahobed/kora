@@ -60,6 +60,11 @@ const server = createProductionServer({
 })
 ```
 
+`operationalAuth: { mode: 'disabled' }` serves no operational endpoint at all, whatever tokens the
+host sets. `createSharedServer` hosts several independent runtimes, each with its own store, users and
+host name, in one process: see
+[Several apps in one process](https://korajs.dev/guide/production-server#shared-server).
+
 ## Stores
 
 | Store | Use |

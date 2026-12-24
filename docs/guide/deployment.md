@@ -258,7 +258,7 @@ Shows recent output from your deployed app. Useful for debugging issues.
 - `GET /__kora/insights` for device, sync and operation counts without record values or user ids ([operator insights](/guide/production-server#operator-insights-kora-insights)).
 - `POST /__kora/backup/export` and `/__kora/backup/import` for [server backups](/guide/backup-restore#sync-server-backups).
 
-Set `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, and `KORA_BACKUP_TOKEN` in production (`KORA_INSIGHTS_TOKEN` opens `/__kora/insights` and nothing else). `createProductionServer` reads them from the environment when the app passes no `operationalAuth` token; with `NODE_ENV=production`, an endpoint group without a token is disabled (403). Then call protected endpoints with:
+Set `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, and `KORA_BACKUP_TOKEN` in production (`KORA_INSIGHTS_TOKEN` opens `/__kora/insights` and nothing else). `createProductionServer` reads them from the environment when the app passes no `operationalAuth` token; with `NODE_ENV=production`, an endpoint group without a token is disabled (403). To have none of them, whatever the host sets, see [No operational endpoints](/guide/production-server#no-operational-endpoints). Then call protected endpoints with:
 
 ```bash
 curl -H "Authorization: Bearer $KORA_ADMIN_TOKEN" https://your-app.example.com/__kora/status

@@ -166,7 +166,7 @@ import type {
 	StoredOperationKey,
 } from '../store/server-store'
 import { RELEASED_NODE_OWNER, SEQUENCE_CONFLICT_CODE } from '../store/server-store'
-import type { ServerTransport } from '../transport/server-transport'
+import { CLOSE_CODE_SERVICE_RESTART, type ServerTransport } from '../transport/server-transport'
 import type { AuthContext, AuthProvider, SessionRevocation } from '../types'
 import {
 	FORGED_DUPLICATE_CODE,
@@ -1048,6 +1048,8 @@ export class ClientSession {
 	private readonly maxQueuedBytes: number
 	/** Messages received and not yet handled, and the bytes of their frames. */
 	private queuedMessages = 0
+	/** False once the server drains: see {@link finishReceived}. */
+	private receiving = true
 	private queuedBytes = 0
 	/** {@link getScopePartitionKey}, cached for the scope map it was computed from. */
 	private scopePartitionKeyCache: { scopes: ScopeMap; key: string } | null = null
@@ -1758,14 +1760,14 @@ export class ClientSession {
 		this.heldRelays.length = 0
 	}
 
-	close(reason?: string): void {
+	close(reason?: string, code = 1000): void {
 		if (this.state === 'closed') return
 		this.state = 'closed'
 		this.clearSessionTimers()
 		this.flushOrphanedRelays()
 
 		if (this.transport.isConnected()) {
-			this.transport.close(1000, reason ?? 'session closed')
+			this.transport.close(code, reason ?? 'session closed')
 		}
 
 		this.onClose?.(this.sessionId)
@@ -1930,6 +1932,30 @@ export class ClientSession {
 			true,
 		)
 		this.close('full resync required')
+	}
+
+	/**
+	 * Take no further message and resolve once those already received are handled. What the
+	 * client sends from now on is dropped unacknowledged, so it sends it again elsewhere.
+	 */
+	finishReceived(): Promise<void> {
+		this.receiving = false
+		return this.messageChain
+	}
+
+	/** Messages received and not handled yet, the one being handled included. */
+	getQueuedMessageCount(): number {
+		return this.queuedMessages
+	}
+
+	/**
+	 * End this session because its server is draining (`KoraSyncServer.drain`): a retriable
+	 * error, then a close with 1012, so the client keeps its changes and reconnects.
+	 */
+	endForDrain(code: string, message: string): void {
+		if (this.state === 'closed') return
+		this.sendError(code, message, true)
+		this.close(message, CLOSE_CODE_SERVICE_RESTART)
 	}
 
 	private terminate(code: SessionTerminationCode): void {
@@ -2289,7 +2315,7 @@ export class ClientSession {
 	}
 
 	private enqueueMessage(message: SyncMessage, frameBytes: number): void {
-		if (this.state === 'closed') return
+		if (this.state === 'closed' || !this.receiving) return
 		// Messages are handled one at a time, so a peer that sends faster than they are handled
 		// (while its sign-in is pending, or behind a large batch) would hold the server's memory
 		// with parsed frames. Before a handshake is accepted only a handful may wait.
