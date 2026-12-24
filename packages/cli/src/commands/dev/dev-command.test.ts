@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { runCommand } from 'citty'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { createTempDir } from '../../../tests/fixtures/test-helpers'
 import { DevServerError, InvalidProjectError } from '../../errors'
@@ -134,8 +135,8 @@ describe('dev command', () => {
 		expect(devCommand).toBeDefined()
 		expect(devCommand.args).toHaveProperty('port')
 		expect(devCommand.args).toHaveProperty('sync-port')
-		expect(devCommand.args).toHaveProperty('no-sync')
-		expect(devCommand.args).toHaveProperty('no-watch')
+		expect(devCommand.args).toHaveProperty('sync')
+		expect(devCommand.args).toHaveProperty('watch')
 	})
 
 	test('throws InvalidProjectError when not in kora project', async () => {
@@ -179,7 +180,7 @@ describe('dev command', () => {
 		findSchemaFileMock.mockResolvedValue(null)
 		await writeFile(join(tempDir.path, 'server.ts'), 'console.log("sync")')
 
-		await devCommand.run({ args: { ...defaultArgs(), 'no-sync': true } })
+		await runCommand(devCommand, { rawArgs: ['--no-sync'] })
 
 		expect(processManagerSpawnMock).toHaveBeenCalledTimes(1)
 		expect(processManagerSpawnMock).toHaveBeenCalledWith(expect.objectContaining({ label: 'vite' }))
@@ -204,7 +205,7 @@ describe('dev command', () => {
 		findProjectRootMock.mockResolvedValue(tempDir.path)
 		findSchemaFileMock.mockResolvedValue(join(tempDir.path, 'src', 'schema.ts'))
 
-		await devCommand.run({ args: { ...defaultArgs(), 'no-watch': true } })
+		await runCommand(devCommand, { rawArgs: ['--no-watch'] })
 
 		expect(schemaWatcherCtorMock).not.toHaveBeenCalled()
 	})
@@ -270,7 +271,7 @@ describe('dev command', () => {
 		await writeFile(join(tempDir.path, 'server.ts'), 'console.log("sync")')
 
 		await devCommand.run({
-			args: { 'no-sync': false, 'no-watch': false },
+			args: { sync: true, watch: true },
 		})
 
 		expect(processManagerSpawnMock).toHaveBeenCalledWith(
@@ -301,7 +302,7 @@ describe('dev command', () => {
 		await mkdir(join(tempDir.path, 'node_modules', '@korajs', 'server'), { recursive: true })
 		await writeFile(join(tempDir.path, 'node_modules', '@korajs', 'server', 'package.json'), '{}')
 
-		await devCommand.run({ args: { 'no-sync': false, 'no-watch': false } })
+		await devCommand.run({ args: { sync: true, watch: true } })
 
 		expect(processManagerSpawnMock).toHaveBeenCalledWith(
 			expect.objectContaining({ label: 'sync', command: process.execPath }),
@@ -337,7 +338,7 @@ describe('dev command', () => {
 		await mkdir(join(tempDir.path, 'node_modules', '@korajs', 'server'), { recursive: true })
 		await writeFile(join(tempDir.path, 'node_modules', '@korajs', 'server', 'package.json'), '{}')
 
-		await devCommand.run({ args: { 'no-sync': false, 'no-watch': false } })
+		await devCommand.run({ args: { sync: true, watch: true } })
 
 		expect(processManagerSpawnMock).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -372,7 +373,7 @@ describe('dev command', () => {
 		await mkdir(join(tempDir.path, 'node_modules', '@korajs', 'server'), { recursive: true })
 		await writeFile(join(tempDir.path, 'node_modules', '@korajs', 'server', 'package.json'), '{}')
 
-		await devCommand.run({ args: { 'no-sync': false, 'no-watch': false } })
+		await devCommand.run({ args: { sync: true, watch: true } })
 
 		expect(processManagerSpawnMock).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -395,7 +396,7 @@ function defaultArgs(): Record<string, unknown> {
 	return {
 		port: '5173',
 		'sync-port': '3001',
-		'no-sync': false,
-		'no-watch': false,
+		sync: true,
+		watch: true,
 	}
 }

@@ -186,17 +186,14 @@ async function supported(change: Promise<void>): Promise<void> {
 }
 
 /**
- * Whether --confirm was given, and nothing beside it says otherwise. citty takes `--confirm=no` as a
- * yes and `--confirm no` as a yes with a stray word, so both are refused. `words` is how many words
- * the command itself takes.
+ * Whether --confirm was given, and nothing beside it says otherwise: a stray word is refused, since
+ * it may have been meant as a no. `words` is how many words the command itself takes.
  */
 export function confirmed(
 	rawArgs: readonly string[],
 	args: { confirm?: unknown; _: readonly string[] },
 	words: number,
 ): boolean {
-	const odd = rawArgs.find((arg) => /^--confirm=(?!(true|false)$)/.test(arg))
-	if (odd) throw new CliError(`${odd} isn't clear. Pass --confirm to go ahead, or leave it out.`)
 	const extra = args._[words]
 	if (extra !== undefined)
 		throw new CliError(`"${extra}" isn't expected here, so nothing was changed.`)
@@ -244,7 +241,12 @@ const repoCommand = defineCommand({
 				description: 'Turn deploying on every push to the production branch on or off',
 			},
 			args: {
-				state: { type: 'positional', description: 'on or off', required: false },
+				state: {
+					type: 'positional',
+					description: 'on or off',
+					valueHint: 'on|off',
+					required: false,
+				},
 				...confirmArg,
 			},
 			async run({ args, rawArgs }) {

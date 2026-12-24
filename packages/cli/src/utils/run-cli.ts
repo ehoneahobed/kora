@@ -1,5 +1,6 @@
 import { KoraError } from '@korajs/core'
 import { type ArgsDef, type CommandDef, runCommand, runMain } from 'citty'
+import { commandPath, readArgs } from './argv'
 import { createLogger } from './logger'
 
 /**
@@ -12,16 +13,16 @@ export async function runCli<T extends ArgsDef = ArgsDef>(
 	main: CommandDef<T>,
 	rawArgs: string[],
 ): Promise<void> {
-	if (
-		rawArgs.includes('--help') ||
-		rawArgs.includes('-h') ||
-		(rawArgs.length === 1 && rawArgs[0] === '--version')
-	) {
-		await runMain(main, { rawArgs })
-		return
-	}
 	try {
-		await runCommand(main, { rawArgs })
+		if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
+			await runMain(main, { rawArgs: [...(await commandPath(main, rawArgs)), '--help'] })
+			return
+		}
+		if (rawArgs.length === 1 && rawArgs[0] === '--version') {
+			await runMain(main, { rawArgs })
+			return
+		}
+		await runCommand(main, { rawArgs: await readArgs(main, rawArgs) })
 	} catch (error) {
 		const logger = createLogger()
 		if (error instanceof KoraError) {

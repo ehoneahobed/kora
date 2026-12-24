@@ -68,3 +68,76 @@ describe('runCli prints a failure once', () => {
 		expect(text).not.toMatch(/KORA_DEBUG/)
 	})
 })
+
+describe('a yes/no flag is only ever a clear yes or no', () => {
+	const ran: Array<Record<string, unknown>> = []
+	const main = defineCommand({
+		meta: { name: 'kora' },
+		subCommands: {
+			go: defineCommand({
+				args: {
+					prod: { type: 'boolean', alias: 'p', default: false },
+					'dry-run': { type: 'boolean', default: false },
+					platform: { type: 'string' },
+					state: { type: 'positional', valueHint: 'on|off', required: false },
+				},
+				run: ({ args }) => {
+					ran.push({ prod: args.prod, dry: args['dry-run'], platform: args.platform })
+				},
+			}),
+		},
+	})
+	beforeEach(() => {
+		ran.length = 0
+		vi.spyOn(console, 'error').mockImplementation(() => undefined)
+		vi.spyOn(process, 'exit').mockImplementation((() => {
+			throw new Exited()
+		}) as never)
+	})
+	afterEach(() => {
+		vi.restoreAllMocks()
+	})
+
+	test.each([
+		[['go', '--prod=no']],
+		[['go', '--prod=']],
+		[['go', '--prod=False']],
+		[['go', '--prod=0']],
+		[['go', '--prod=yes']],
+		[['go', '--prod', 'no']],
+		[['go', '--prod', 'NO']],
+		[['go', '-p=no']],
+		[['go', '-p', 'no']],
+		[['go', '--dryRun=no']],
+		[['--', 'go', '--prod=no']],
+		[['go', '--dry-run=no']],
+		[['go', '--no-prod=false']],
+		[['--prod=no', 'go']],
+	])('%j stops before anything runs', async (argv) => {
+		await expect(runCli(main, argv)).rejects.toBeInstanceOf(Exited)
+		expect(ran).toEqual([])
+	})
+
+	test('help is shown whatever else is on the line', async () => {
+		vi.spyOn(console, 'log').mockImplementation(() => undefined)
+		vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+		await expect(runCli(main, ['go', '--prod=no', '--help'])).resolves.toBeUndefined()
+		expect(ran).toEqual([])
+	})
+
+	test.each([
+		[['go', '--prod'], true],
+		[['go', '--prod=true'], true],
+		[['go', '--prod', 'off'], true],
+		[['go', '--prod=false'], false],
+		[['go', '--prod', 'false'], false],
+		[['go', '--no-prod'], false],
+		[['go', '--no-prod=true'], false],
+		[['go', '--platform=no'], false],
+		[['go', '--platform', 'no'], false],
+		[['go', '--', '--prod=no'], false],
+	])('%j runs with prod %s', async (argv, prod) => {
+		await runCli(main, argv)
+		expect(ran.map((args) => args.prod)).toEqual([prod])
+	})
+})

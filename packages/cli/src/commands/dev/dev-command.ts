@@ -40,15 +40,16 @@ export const devCommand = defineCommand({
 			type: 'string',
 			description: 'Kora sync server port',
 		},
-		'no-sync': {
+		// citty reads --no-sync as "sync is false", so an option named no-sync never hears of it.
+		sync: {
 			type: 'boolean',
-			description: 'Disable sync server startup',
-			default: false,
+			description: 'Start the sync server (use --no-sync to skip)',
+			default: true,
 		},
-		'no-watch': {
+		watch: {
 			type: 'boolean',
-			description: 'Disable schema file watching',
-			default: false,
+			description: 'Watch the schema file (use --no-watch to skip)',
+			default: true,
 		},
 	},
 	async run({ args }) {
@@ -93,7 +94,7 @@ export const devCommand = defineCommand({
 		const syncServerFile = await findSyncServerFile(projectRoot)
 		let managedSyncStore = normalizeManagedSyncStore(config, projectRoot)
 		const postgresEnvRequested = isPostgresEnvRequested(config)
-		const syncAllowed = args['no-sync'] !== true && configSyncEnabled
+		const syncAllowed = args.sync !== false && configSyncEnabled
 		let shouldStartSync = syncAllowed && (syncServerFile !== null || managedSyncStore !== null)
 
 		let hasTsx = false
@@ -141,7 +142,7 @@ export const devCommand = defineCommand({
 		}
 
 		const schemaPath = configuredSchemaPath ?? (await findSchemaFile(projectRoot))
-		const watchEnabled = args['no-watch'] !== true && configWatchEnabled && schemaPath !== null
+		const watchEnabled = args.watch !== false && configWatchEnabled && schemaPath !== null
 
 		const processManager = new ProcessManager()
 		let schemaWatcher: SchemaWatcher | null = null
@@ -185,7 +186,7 @@ export const devCommand = defineCommand({
 			logger.step(`  Managed sync server on port ${syncPort} (${managedSyncStore.type})`)
 		} else if (syncAllowed && syncServerFile === null) {
 			logger.step('  Sync server configured but no server.ts/server.js or managed store found')
-		} else if (args['no-sync'] === true) {
+		} else if (args.sync === false) {
 			logger.step('  Sync server disabled via --no-sync')
 		} else if (!syncAllowed) {
 			logger.step('  Sync server disabled in kora.config.ts')
@@ -193,7 +194,7 @@ export const devCommand = defineCommand({
 
 		if (watchEnabled && schemaPath) {
 			logger.step(`  Schema watcher enabled (${schemaPath})`)
-		} else if (args['no-watch'] === true) {
+		} else if (args.watch === false) {
 			logger.step('  Schema watcher disabled via --no-watch')
 		} else {
 			logger.step('  Schema watcher disabled (schema.ts not found)')
