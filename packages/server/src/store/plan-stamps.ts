@@ -169,6 +169,30 @@ export function decideReplan(
 	return { replanned: collections, restampLegacy: false, write: true }
 }
 
+/**
+ * Whether the database records another plan for `collection` than this instance's: a newer
+ * instance re-planned it (a rolling deploy), so what is derived from its fold is not this
+ * instance's to keep any more. `recorded` is the value of {@link FOLD_PLAN_FINGERPRINTS_KEY}.
+ */
+export function isPlannedByAnother(
+	stamps: ServerPlanStamps,
+	collection: string,
+	recorded: string | undefined,
+): boolean {
+	const fingerprint = parseFingerprints(recorded)?.[collection]
+	return fingerprint !== undefined && fingerprint !== stamps.fingerprints[collection]
+}
+
+/** Whether `stamp` is that of the plan the database records for `collection`. */
+export function isRecordedPlanStamp(
+	collection: string,
+	stamp: string,
+	recorded: string | undefined,
+): boolean {
+	const fingerprint = parseFingerprints(recorded)?.[collection]
+	return fingerprint !== undefined && planStampOf(fingerprint) === stamp
+}
+
 function parseFingerprints(raw: string | undefined): Record<string, string> | null {
 	if (raw === undefined) return null
 	try {

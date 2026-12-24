@@ -126,6 +126,8 @@ import {
 	allActiveStamps,
 	decideReplan,
 	isActivePlanStamp,
+	isPlannedByAnother,
+	isRecordedPlanStamp,
 	outdatedPlanCondition,
 	serverPlanStamps,
 } from './plan-stamps'
@@ -2176,13 +2178,19 @@ export class SqliteServerStore implements ServerStore {
 					lv_through: string | null
 					covered_op_id: string | null
 					covered_seq: number | null
+					plan: string | null
 				}>(
-					sql`SELECT v.record_id, v.views, f.lv_through, f.covered_op_id, f.covered_seq
+					sql`SELECT v.record_id, v.views, f.lv_through, f.covered_op_id, f.covered_seq, f.plan
 						FROM kora_record_live_views v
 						LEFT JOIN kora_fold_state f ON f.collection = v.collection AND f.record_id = v.record_id
 						WHERE v.collection = ${collection} AND v.record_id IN (${list})`,
 				)
 				if (rows.length === 0) continue
+				const stamps = this.planStamps()
+				// Read only when an instance on another plan folded a record (a rolling deploy).
+				const recorded = rows.every((row) => isActivePlanStamp(stamps, collection, row.plan))
+					? undefined
+					: this.readRecordedPlans()
 				const latest = this.latestRecordOperations(this.db, collection, ids)
 				for (const row of rows) {
 					const views = parseLiveViews(row.views)
@@ -2190,19 +2198,31 @@ export class SqliteServerStore implements ServerStore {
 					const newest = latest.get(row.record_id)
 					result.set(row.record_id, {
 						views,
-						current: liveViewsAccountFor(
-							row.lv_through,
-							row.covered_op_id,
-							newest?.id,
-							row.covered_seq,
-							newest?.seq ?? null,
-						),
+						// A summary built by other rules counts only when those are the recorded ones
+						// (a newer instance's): an older instance's would lose this one's deletes.
+						current:
+							(isActivePlanStamp(stamps, collection, row.plan) ||
+								isRecordedPlanStamp(collection, row.plan ?? '', recorded)) &&
+							liveViewsAccountFor(
+								row.lv_through,
+								row.covered_op_id,
+								newest?.id,
+								row.covered_seq,
+								newest?.seq ?? null,
+							),
 						coveredSeq: newest?.seq ?? 0,
 					})
 				}
 			}
 			return result
 		})
+	}
+
+	/** The fold plans the database records per collection, as stored. */
+	private readRecordedPlans(): string | undefined {
+		return this.db.all<{ value: string }>(
+			sql`SELECT value FROM kora_server_meta WHERE key = ${FOLD_PLAN_FINGERPRINTS_KEY}`,
+		)[0]?.value
 	}
 
 	requestLiveViewRebuild(collection: string, recordId: string): void {
@@ -2445,6 +2465,10 @@ export class SqliteServerStore implements ServerStore {
 					// summaries (restore, snapshot wipe, fold-plan change) bumps it, and the
 					// cursor below is only written if it still matches.
 					const epoch = this.readLiveViewEpoch(this.db)
+					// A newer instance re-planned the collection: its summaries are that one's to
+					// build, and finishing this pass would tell it they are built. (A plan recorded
+					// after this read has bumped the epoch.)
+					if (isPlannedByAnother(this.planStamps(), collection, this.readRecordedPlans())) break
 					const cursor = parseLiveViewCursor(
 						this.db.all<{ value: string }>(
 							sql`SELECT value FROM kora_server_meta WHERE key = ${cursorKey}`,
@@ -2612,10 +2636,12 @@ export class SqliteServerStore implements ServerStore {
 			(tx) => {
 				// A restore or a snapshot wipe since the log was read: this replay is void.
 				if (this.readLiveViewEpoch(tx) !== epoch) return
-				// The guard: the fold state still covers exactly the last operation replayed.
+				// The guard: the fold state still covers exactly the last operation replayed,
+				// folded by this instance's rules (the replay is).
 				const guarded = tx.run(
 					sql`UPDATE kora_fold_state SET lv_through = ${through}, lv_fields = ${fieldsKey}
 						WHERE collection = ${collection} AND record_id = ${recordId} AND covered_op_id = ${through}
+						AND covered_seq = ${lastSeq} AND ${this.activePlanCondition(collection)}
 						AND ${through} = (SELECT id FROM operations WHERE collection = ${collection} AND record_id = ${recordId} ORDER BY delivery_seq DESC LIMIT 1)`,
 				)
 				if (guarded.changes !== 1) return
@@ -4246,6 +4272,15 @@ export class SqliteServerStore implements ServerStore {
 			}
 			return report.records
 		})
+	}
+
+	/** SQL: a fold-state row of `collection` was folded with this instance's plan. */
+	private activePlanCondition(collection: string): SQL {
+		const active = ['', ...activeStampsOf(this.planStamps(), collection)]
+		return sql`COALESCE(plan, '') IN (${sql.join(
+			active.map((stamp) => sql`${stamp}`),
+			sql`, `,
+		)})`
 	}
 
 	/** The stamp this instance folds `collection` with (see plan-stamps.ts). */
