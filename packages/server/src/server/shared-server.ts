@@ -145,8 +145,8 @@ export interface HostRuntimeHandle {
 	 */
 	drain(options: { readonly timeoutMs: number }): Promise<DrainResult>
 	/**
-	 * Stop the runtime. Work still under way is cut off. Once this resolves nothing of it touches
-	 * `store`, which may be closed or opened again. Other entries are not affected.
+	 * Stop the runtime. Work still under way is cut off. Once this resolves nothing of it calls
+	 * `store`, which may be closed, or used to open the entry again. Other entries are not affected.
 	 */
 	close(): Promise<void>
 }
