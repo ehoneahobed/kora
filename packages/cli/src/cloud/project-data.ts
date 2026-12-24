@@ -14,7 +14,8 @@ export interface DatabaseTotals {
 	bytes: number
 	/**
 	 * Rows per table (`schema.table`), the app's own first. `kora` marks those Kora's server keeps for
-	 * itself, such as its operation log. It can hold fewer than `tables`. Null when it wasn't recorded.
+	 * itself, such as its operation log. It can hold fewer than `tables`. Null when it wasn't recorded,
+	 * and for all but the newest backups.
 	 */
 	tableRows: Array<{ name: string; rows: number; kora: boolean }> | null
 }
@@ -141,7 +142,10 @@ function totals(database: CloudDatabaseCopy): DatabaseTotals {
 		tableRows:
 			database.tableRows?.map(({ name, rows, kora }) => ({
 				// An imported database can name its tables anything, and this is printed in a terminal.
-				name: name.replace(/[\p{Cc}\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, '\ufffd'),
+				name: name.replace(
+					/[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/gu,
+					'\ufffd',
+				),
 				rows,
 				kora: kora === true,
 			})) ?? null,

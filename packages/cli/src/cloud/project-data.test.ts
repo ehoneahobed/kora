@@ -377,9 +377,11 @@ test('--tables lists them under each backup, the extra databases apart; without 
 })
 
 test('a table name can not move the cursor or colour the terminal', () => {
-	const value = answer({ backups: [counted([{ name: 'public.a\u001b[2J\nb\u202e', rows: 1 }], 1)] })
-	expect(tablesText(value)).toContain('a�[2J�b�')
+	const value = answer({
+		backups: [counted([{ name: 'public.a\u001b[2J\nb\u202e\u200b', rows: 1 }], 1)],
+	})
+	expect(tablesText(value)).toContain('a�[2J�b��')
 	expect(projectData('prj_1', value).backups[0]?.database?.tableRows?.[0]?.name).toBe(
-		'public.a�[2J�b�',
+		'public.a�[2J�b��',
 	)
 })
