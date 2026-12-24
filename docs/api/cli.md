@@ -615,6 +615,40 @@ linked to.
 
 ---
 
+## cloud data
+
+```bash
+kora cloud data [--json]
+```
+
+Shows where production's data came from and what each backup holds, for the Kora Cloud project this
+folder is linked to. It only reads.
+
+- When production's data was last replaced, and with which backup or import. An import
+  (`kora import --platform kora-cloud`) is listed as soon as it starts, but production runs on it
+  only once it has been loaded, which "Last replaced" then shows. A later attempt that failed, or
+  one under way, is shown too. This is about the app's own database: an extra database replaced on
+  its own isn't shown.
+- The newest count of production's rows, "as of the backup at" its time: a backup's count, not a
+  live one. There is none until a backup has run since the data was last replaced, or since an
+  attempt to replace it failed, and none while it is being switched.
+- Each backup and import, with its tables, rows, size, operations and files. An `expired` one is
+  only a record: its copy has been deleted.
+
+`--json` prints one object and nothing else. Fields are only ever added, and `schemaVersion` changes
+if one ever has to change meaning. It never holds a download or upload link.
+
+| Field | What it is |
+|-------|------------|
+| `schemaVersion` | `1` |
+| `project.id` | The linked project. |
+| `deployed`, `backupsAvailable` | Whether production has a version, and whether this Kora Cloud makes backups. |
+| `lastReplacement` | The newest of `replacements` whose `status` is `done`, or null. |
+| `replacements` | The last five attempts, newest first: `id`, `status`, `failure`, `createdAt`, `finishedAt`, `from` (`backupId`, `kind`, `createdAt`) and `replacedDataKeptUntil`. `from.kind` is `import`, `backup`, or null when that backup is no longer listed. Null when this Kora Cloud is too old to say. |
+| `backups` | The newest 60, newest first: `id`, `status`, `trigger`, `createdAt`, `startedAt`, `finishedAt`, `failure`, `database` (`tables`, `rows`, `bytes`), `operations`, `files` (`included`, `count`, `bytes`) and `additionalDatabases` (`id`, `status`, `database`). `database`, `operations` and `files` are null when there is nothing to report, as for a backup still running or a copy that failed. |
+
+---
+
 ## login, logout, whoami
 
 ```bash

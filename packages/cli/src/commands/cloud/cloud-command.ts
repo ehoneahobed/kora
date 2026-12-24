@@ -1,17 +1,12 @@
 import { defineCommand } from 'citty'
-import { type CloudProjectOverview, KoraCloudClient } from '../../cloud/cloud-client'
-import { DEFAULT_KORA_CLOUD_API_URL, readCredentials } from '../../cloud/credentials'
-import { readProjectLink } from '../../cloud/project-link'
-import {
-	CliError,
-	InvalidProjectError,
-	KoraCloudError,
-	KoraCloudSignInRequiredError,
-} from '../../errors'
+import type { CloudProjectOverview, KoraCloudClient } from '../../cloud/cloud-client'
+import { DEFAULT_KORA_CLOUD_API_URL } from '../../cloud/credentials'
+import { linkedProject } from '../../cloud/linked-project'
+import { CliError, KoraCloudError } from '../../errors'
 import { createPromptClient } from '../../prompts/prompt-client'
-import { findProjectRoot } from '../../utils/fs-helpers'
 import { type Logger, createLogger } from '../../utils/logger'
 import { openBrowser } from '../../utils/open-browser'
+import { dataCommand } from './data-command'
 
 export interface RepoCommandOptions {
 	projectRoot?: string | undefined
@@ -113,28 +108,13 @@ export async function runRepoAutoDeploy(
 }
 
 async function repoContext(options: RepoCommandOptions): Promise<RepoContext> {
-	const projectRoot = options.projectRoot ?? (await findProjectRoot())
-	if (!projectRoot) throw new InvalidProjectError(process.cwd())
-	const link = await readProjectLink(projectRoot)
-	if (!link)
-		throw new KoraCloudError(
-			'This project is not linked to Kora Cloud yet. Run `kora deploy --platform kora-cloud` first.',
-			'not_linked',
-			null,
-		)
-	const client = options.client ?? (await signedInClient())
+	const { client, projectId } = await linkedProject(options)
 	return {
 		client,
 		logger: options.logger ?? createLogger(),
-		projectId: link.projectId,
-		overview: await client.projectOverview(link.projectId),
+		projectId,
+		overview: await client.projectOverview(projectId),
 	}
-}
-
-async function signedInClient(): Promise<KoraCloudClient> {
-	const credentials = await readCredentials()
-	if (!credentials) throw new KoraCloudSignInRequiredError()
-	return new KoraCloudClient(credentials.apiUrl, credentials.token)
 }
 
 /** The console's address: what Kora Cloud says, or the hosted one's own when it is too old to say. */
@@ -260,5 +240,5 @@ const repoCommand = defineCommand({
 
 export const cloudCommand = defineCommand({
 	meta: { name: 'cloud', description: 'Manage this project on Kora Cloud' },
-	subCommands: { repo: repoCommand },
+	subCommands: { data: dataCommand, repo: repoCommand },
 })

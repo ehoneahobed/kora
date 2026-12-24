@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { defineCommand } from 'citty'
 import { tarHeader } from '../../cloud/source-archive'
 import { DataTransferError } from '../../errors'
+import { formatBytes } from '../../utils/format-bytes'
 import { type Logger, createLogger } from '../../utils/logger'
 
 /** Kora's file layout, `<first two hex digits>/<sha256>`, which every Kora file store uses. */
@@ -220,13 +221,6 @@ async function listFiles(blobDir: string): Promise<Array<{ hash: string; path: s
 		}
 	}
 	return files
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes < 1024) return `${bytes} B`
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
-	if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-	return `${(bytes / 1024 ** 3).toFixed(2)} GB`
 }
 
 function defaultOut(projectRoot: string, now: Date): string {

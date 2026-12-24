@@ -5,10 +5,11 @@ import { access, mkdir, mkdtemp, open, readdir, rename, rm, stat } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { defineCommand } from 'citty'
-import { type CloudBackup, KoraCloudClient } from '../../cloud/cloud-client'
-import { readCredentials } from '../../cloud/credentials'
+import type { CloudBackup, KoraCloudClient } from '../../cloud/cloud-client'
+import { signedInClient } from '../../cloud/linked-project'
 import { readProjectLink } from '../../cloud/project-link'
-import { DataTransferError, KoraCloudSignInRequiredError } from '../../errors'
+import { DataTransferError } from '../../errors'
+import { formatBytes } from '../../utils/format-bytes'
 import { type Logger, createLogger } from '../../utils/logger'
 import { readTar } from './tar-reader'
 
@@ -122,12 +123,6 @@ export async function runCloudImport(options: CloudImportOptions): Promise<Cloud
 	}
 }
 
-async function signedInClient(): Promise<KoraCloudClient> {
-	const credentials = await readCredentials()
-	if (!credentials) throw new KoraCloudSignInRequiredError()
-	return new KoraCloudClient(credentials.apiUrl, credentials.token)
-}
-
 /**
  * Sends the file as staged blocks, then commits the list, so the file appears whole only once
  * it is all there. Each block is retried on its own; a block id is the same on a retry, so a
@@ -207,13 +202,6 @@ async function send(
 		}
 		await options.sleep(attempt * 2000)
 	}
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes < 1024) return `${bytes} B`
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
-	if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-	return `${(bytes / 1024 ** 3).toFixed(2)} GB`
 }
 
 export interface LocalImportOptions {
