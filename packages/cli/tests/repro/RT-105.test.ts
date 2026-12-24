@@ -277,12 +277,13 @@ describe('RT-105: kora migrate keeps every internal column, constraint, table an
 		const c = makeDevice(dir, 'c', v2, server)
 		await c.open()
 		await c.sync()
-		const serverRows = (await server.store.queryCollection('notes', {})) as Array<
-			Record<string, unknown>
-		>
-		const stateA = await a.getState('notes')
-		expect(await b.getState('notes')).toEqual(stateA)
-		expect(await c.getState('notes')).toEqual(stateA)
+		// No query here asks for an order, and records made in one millisecond have ids in any order.
+		const byTitle = (rows: Array<Record<string, unknown>>) =>
+			rows.sort((x, y) => String(x.title).localeCompare(String(y.title)))
+		const serverRows = byTitle(await server.store.queryCollection('notes', {}))
+		const stateA = byTitle(await a.getState('notes'))
+		expect(byTitle(await b.getState('notes'))).toEqual(stateA)
+		expect(byTitle(await c.getState('notes'))).toEqual(stateA)
 		const pick = (row: Record<string, unknown>) => ({
 			id: row.id,
 			title: row.title,
