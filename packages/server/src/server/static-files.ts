@@ -197,6 +197,11 @@ export interface StaticFileHandlerOptions {
 	 * serves the unchanged file: metadata never fails a page.
 	 */
 	transformShell?: (req: IncomingMessage, pathname: string, html: string) => Promise<string | null>
+	/**
+	 * Answers a request no file or shell answers, in place of the 404 (or the 405 for a method
+	 * other than GET and HEAD).
+	 */
+	onMissing?: (req: IncomingMessage, res: ServerResponse) => void
 }
 
 /**
@@ -332,6 +337,10 @@ export function createStaticFileHandler(
 	return async function serveStatic(req, res, pathname) {
 		const method = req.method ?? 'GET'
 		if (method !== 'GET' && method !== 'HEAD') {
+			if (options.onMissing) {
+				options.onMissing(req, res)
+				return
+			}
 			res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' })
 			res.end('Method Not Allowed')
 			return
@@ -342,6 +351,10 @@ export function createStaticFileHandler(
 			found = await locate('/index.html')
 		}
 		if (!found) {
+			if (options.onMissing) {
+				options.onMissing(req, res)
+				return
+			}
 			res.writeHead(404, {
 				'Content-Type': 'text/plain; charset=utf-8',
 				'Cache-Control': 'no-store',

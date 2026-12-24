@@ -138,11 +138,15 @@ const EXPECTED: Record<string, number> = {
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function awarenessStatesToWire': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function keyServiceReply': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function wireToAwarenessStates': 2,
+	'dynamic-member-access @ packages/sync/src/engine/history-recovery.ts @ function findLostOperations': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchInOneTransaction': 4,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchPerOperation': 3,
+	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.askMissingHistory': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.chooseSessionNode': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.emitRewritten': 1,
+	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.followHistoryEpoch': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.handleOperationBatch': 1,
+	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.ownThroughOfLocalNodes': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.parkAdoption': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.prepareOperationProbe': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.recordOutOfUplinkScope': 3,
@@ -151,10 +155,12 @@ const EXPECTED: Record<string, number> = {
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.settleQueuedNode': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.transitionTo': 1,
 	// ---- Callers of the full resync: all inside the message chain, or after awaiting it
+	// Awaited by the handshake response, before anything of the session is applied.
+	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.followHistoryEpoch': 1,
 	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.handleHandshakeResponse': 1,
 	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.recoverFromClone': 1,
 	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.recoverSequenceConflict': 1,
-	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.startInternal': 1,
+	'serialized:resetDeliveryForFullResync @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.startInternal': 2,
 	// ---- Code built at run time (can name any member): the one optional-peer loader of the kora package, which imports a module by name and touches no delivery state
 	'dynamic-code:Function @ kora/src/adapter-resolver.ts @ function importOptionalPeer': 1,
 	// ---- Namespace imports (reach every export of a module): the Yjs CRDT library only
@@ -264,6 +270,7 @@ const EXPECTED: Record<string, number> = {
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadAuthoritativeNodeIds': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadDeliveryWatermark': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadDeltaCursor': 1,
+	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadHistoryEpoch': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadLastAckedServerVector': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadNodeToken': 4,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadRevokedAuthoritativeNodeIds': 1,

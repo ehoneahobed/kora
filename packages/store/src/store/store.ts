@@ -210,10 +210,12 @@ import {
 	NODE_TOKEN_META_KEY,
 	collectOperationsAheadOfServer,
 	deleteDeliveryWatermark,
+	isHistoryRecoveryPending,
 	loadAllDeliveryWatermarks,
 	loadAuthoritativeNodeIds,
 	loadDeliveryWatermark,
 	loadDeltaCursor,
+	loadHistoryEpoch,
 	loadLastAckedServerVector,
 	loadNodeToken,
 	loadRevokedAuthoritativeNodeIds,
@@ -223,6 +225,7 @@ import {
 	saveDeliveryWatermark,
 	saveDeliveryWatermarkInTx,
 	saveDeltaCursor,
+	saveHistoryEpoch,
 	saveLastAckedServerVector,
 	saveNodeToken,
 	saveRevokedAuthoritativeNodeIds,
@@ -3297,6 +3300,31 @@ export class Store implements OperationLog {
 	}
 
 	/**
+	 * A node's next operations with `afterSeq < sequence <= toSeq`, in sequence order: the first
+	 * `limit`, and any other that shares the last one's sequence (legacy pairs), so the next
+	 * page can start above it. Costs what it returns, whatever gaps the sequence numbers have.
+	 */
+	async getOperationsAfter(
+		nodeId: string,
+		afterSeq: number,
+		toSeq: number,
+		limit: number,
+	): Promise<Operation[]> {
+		this.ensureOpen()
+		const found: Operation[] = []
+		for (const collectionName of Object.keys(this.schema.collections)) {
+			const rows = await this.adapter.query<OperationRow>(
+				`SELECT * FROM ${quoteIdent(`_kora_ops_${collectionName}`)} WHERE node_id = ? AND sequence_number > ? AND sequence_number <= ? ORDER BY sequence_number ASC LIMIT ?`,
+				[nodeId, afterSeq, toSeq, limit],
+			)
+			for (const row of rows) found.push(deserializeOperationWithCollection(row, collectionName))
+		}
+		found.sort((a, b) => a.sequenceNumber - b.sequenceNumber)
+		const last = found[limit - 1]
+		return last ? found.filter((op) => op.sequenceNumber <= last.sequenceNumber) : found
+	}
+
+	/**
 	 * Load every operation from the local append-only log across all collections.
 	 * Used by sync delta computation, backup export, and time-travel replay.
 	 */
@@ -3876,6 +3904,29 @@ export class Store implements OperationLog {
 	whenPersisted(): Promise<void> | null {
 		this.ensureOpen()
 		return this.adapter.whenPersisted ? this.adapter.whenPersisted() : null
+	}
+
+	/** The server history this database is in step with, as the sync layer saved it (JSON). */
+	async loadHistoryEpoch(): Promise<string | null> {
+		this.ensureOpen()
+		return loadHistoryEpoch(this.adapter)
+	}
+
+	async saveHistoryEpoch(record: string): Promise<void> {
+		this.ensureOpen()
+		await saveHistoryEpoch(this.adapter, record)
+	}
+
+	/** By node id, the sequence up to which {@link compact} dropped operations from the log. */
+	async getCompactedThrough(): Promise<VersionVector> {
+		this.ensureOpen()
+		const through = createVersionVector()
+		if (!this.activeFold()) return through
+		const rows = await this.adapter.query<{ node_id: string; sequence_number: number }>(
+			`SELECT node_id, sequence_number FROM ${COMPACTED_THROUGH_TABLE}`,
+		)
+		for (const row of rows) through.set(row.node_id, row.sequence_number)
+		return through
 	}
 
 	/**
@@ -4804,8 +4855,15 @@ export class Store implements OperationLog {
 	private async compactNow(strategy: CompactionStrategy): Promise<CompactionResult> {
 		this.ensureOpen()
 		const fold = this.activeFold()
-		if (strategy.mode === 'never') {
-			return compactOperationLog(this.adapter, this.schema, strategy, createVersionVector())
+		// While lost history is being sent back to a replaced server, this log may hold the only
+		// copy: nothing is dropped until that is done.
+		if (strategy.mode === 'never' || (await isHistoryRecoveryPending(this.adapter))) {
+			return compactOperationLog(
+				this.adapter,
+				this.schema,
+				{ mode: 'never' },
+				createVersionVector(),
+			)
 		}
 
 		const serverVector = strategy.serverVector ?? (await loadLastAckedServerVector(this.adapter))

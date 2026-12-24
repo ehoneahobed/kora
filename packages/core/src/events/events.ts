@@ -241,6 +241,46 @@ export type KoraEvent =
 			/** How far ahead of server time the most future queued operation was, in ms. */
 			maxSkewMs: number
 	  }
+	| {
+			/**
+			 * The server's history was replaced (its `historyEpoch` changed), and this device
+			 * receives it whole and sends back what it lost. `previousEpoch` is null when the
+			 * device never followed an epoch.
+			 */
+			type: 'sync:history-rebase'
+			phase: 'started'
+			epoch: string
+			previousEpoch: string | null
+	  }
+	| {
+			/** The server put some lost operations off; the next session sends them again. */
+			type: 'sync:history-rebase'
+			phase: 'postponed'
+			epoch: string
+			resupplied: number
+			postponed: number
+	  }
+	| {
+			/** Everything the replacement lost was offered back. */
+			type: 'sync:history-rebase'
+			phase: 'completed'
+			epoch: string
+			/** Lost operations the server took back from this device. */
+			resupplied: number
+			/** Lost operations it refused; each also has its `sync:operation-rejected`. */
+			refused: number
+			/** Lost operations this device holds but can't send back (the first 500). */
+			unrecovered: ReadonlyArray<{
+				operationId: string
+				nodeId: string
+				collection: string
+				recordId: string
+				reason: 'server-authored' | 'author-only' | 'out-of-scope' | 'encrypted'
+			}>
+			unrecoveredCount: number
+			/** Nodes with lost operations this device had already compacted away. */
+			compactedNodeIds: readonly string[]
+	  }
 	| { type: 'sync:sent'; operations: Operation[]; batchSize: number }
 	| {
 			type: 'sync:received'

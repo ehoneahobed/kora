@@ -203,6 +203,8 @@ export class MemoryServerStore implements ServerStore {
 
 	/** Node id -> the authenticated principal that claimed it (see claimNode). */
 	private readonly nodeOwners = new Map<string, string>()
+	/** Node id -> through where its author itself had sent its operations (reserveNodeForAuthor). */
+	private readonly authorThrough = new Map<string, number>()
 	/** Full-resync requests and completions (forceFullResync), by meta key. */
 	private readonly fullResyncMeta = new Map<string, string>()
 	/** Withheld deliveries (RT-115), keyed by withheldDeliveryKey. */
@@ -1677,6 +1679,30 @@ export class MemoryServerStore implements ServerStore {
 		return owner === userId
 	}
 
+	async reserveNodeForAuthor(nodeId: string): Promise<number> {
+		this.assertOpen()
+		const stored = this.versionVector.get(nodeId) ?? 0
+		if (!this.nodeOwners.has(nodeId) && stored === 0) {
+			this.nodeOwners.set(nodeId, RELEASED_NODE_OWNER)
+		}
+		const through = this.authorThrough.get(nodeId) ?? stored
+		this.authorThrough.set(nodeId, through)
+		return through
+	}
+
+	async getAuthorThrough(nodeId: string): Promise<number | null> {
+		this.assertOpen()
+		return this.authorThrough.get(nodeId) ?? null
+	}
+
+	async advanceAuthorThrough(nodeId: string, sequence: number): Promise<void> {
+		this.assertOpen()
+		const through = this.authorThrough.get(nodeId)
+		if (through === undefined) return
+		if (sequence >= (this.versionVector.get(nodeId) ?? 0)) this.authorThrough.delete(nodeId)
+		else this.authorThrough.set(nodeId, Math.max(through, sequence))
+	}
+
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {
 		this.assertOpen()
 		if (userId === RELEASED_NODE_OWNER) return false
@@ -1820,6 +1846,7 @@ export class MemoryServerStore implements ServerStore {
 		this.foldStates.clear()
 		this.recordOps.clear()
 		this.nodeOwners.clear()
+		this.authorThrough.clear()
 		this.scopeSnapshots.clear()
 		this.liveViews.clear()
 		this.liveViewThrough.clear()

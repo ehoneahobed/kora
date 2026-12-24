@@ -51,3 +51,6 @@ export interface ServerTransport {
 	 */
 	bufferedAmount?(): number
 }
+
+/** WebSocket close code for a server that is going away and will be back ("service restart"). */
+export const CLOSE_CODE_SERVICE_RESTART = 1012

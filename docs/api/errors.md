@@ -214,11 +214,16 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 | `NODE_RELEASED` | An administrator released the node claim while the device was connected (retriable). | None; the device reconnects. |
 | `RESYNC_REQUIRED` | An administrator called `forceFullResync` for this user or device (retriable). | None; the device reconnects and downloads its data again from the start. |
 | `HANDSHAKE_REQUIRED`, `HANDSHAKE_TIMEOUT`, `DUPLICATE_HANDSHAKE` | Protocol misuse or a slow client. | Retried automatically. |
+| `SERVER_DRAINING` | The server is stopping (`KoraSyncServer.drain`). A shared server sends its entry's own `unavailable.code` instead. Retriable: the client keeps its unsent changes. | Retried with backoff. |
 | `MAX_CONNECTIONS` | The server is at `maxConnections`. | Retried with backoff. |
 | `CLIENT_TOO_OLD` | The schema declares access rules and the client predates them (Kora before 1.0.0-beta.15, or no delivery watermark), or the session's grant contains `$or` and the client cannot evaluate it (Kora 1.0.0-beta.14 and earlier). | Upgrade the app. |
 | `ACCESS_RULES_CHANGED` | Access rules are not in force for this session: they were installed after it started, the server is rebuilding its membership index (a schema change or a backup restore in progress, on any instance), or rebuilt it since the session started. Retriable. | None; the client reconnects and syncs under the rules. |
 | `ACCESS_RULES_UNSUPPORTED_STORE` | The schema declares access rules, but the server store keeps no membership index (a custom store without `getMembershipIntervals` and `getAccessIndexState`). The server also refuses to start. | Use a built-in store, or implement the index methods. |
 | `BATCH_TOO_LARGE` | A batch exceeded `maxOpsPerBatch` (1000 by default). | The client splits batches; upgrade old clients. |
+| `REBASE_REQUIRED` | The server's history was replaced (`historyEpoch`) and the device uploaded before confirming the new one (retriable). | None; the device reconnects and rebases. |
+| `HISTORY_NOT_VERIFIABLE` | A device sent back another device's end-to-end encrypted operation after a history epoch change; the server can't check it. | None; its author sends it back. |
+| `HISTORY_NOT_ACCEPTED` | A device sent back another device's operation after `acceptResuppliedHistory` ended, or without offering it first (retriable). | None; its author sends it back. To take more back, set a later time with a new `historyEpoch`. |
+| `IMPLAUSIBLE_SEQUENCE` | A device sent back another device's operation numbered more than 1,000,000 above the last one that device had sent itself. Stored, it could use up that device's sequence numbers. | None if the operation is genuine; its author sends it back. |
 | `PROTOCOL_VERSION_UNSUPPORTED` | The client speaks sync protocol 1 (Kora 1.0.0-beta.12 or earlier), which servers refuse from 1.0.0-beta.15. | Update the app. |
 | schema mismatch (`reason` starts with `SCHEMA_MISMATCH_PREFIX`) | The client's schema version is outside `supportedSchemaVersions`. | See `SCHEMA_MISMATCH_BLOCKED`. |
 
@@ -234,6 +239,9 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 | `INVALID_DIAGNOSTIC_OPTIONS` | `InvalidDiagnosticOptionsError` | `findJsonStringValues` got a `pageSize` that is not a positive integer or a `sampleSize` that is not a non-negative one. | Pass whole numbers (`pageSize` at least 1). |
 | `IN_MEMORY_AUTH_STORE` | `InMemoryAuthStoreError` (`@korajs/auth/server`) | `createKoraAuthServer` with in-memory user or revocation stores under `NODE_ENV=production`. | Use `createSqliteUserStore` / `createPostgresUserStore`, or `allowInMemory: true` deliberately. |
 | `INVALID_SERVER_CONFIG` | `InvalidServerConfigError` | `createProductionServer` got a size, count or time option (`maxRequestBodyBytes`, `maxConcurrentRequestBodies`, `maxBackupBytes`, `routeBodyTimeoutMs`) that is not a positive whole number, or a `routeBodyTimeoutMs` above 2³¹−1 ms. | Pass a positive whole number, or leave it out for the default. |
+| `INVALID_SERVER_CONFIG` | `InvalidServerConfigError` | `operationalAuth: { mode: 'disabled' }` beside a token or `allowPublic`, or with a `syncPath` under `/__kora`; or a `createSharedServer` option it cannot serve: a host name with a port, wildcard, address or punycode label, or one used twice, a repeated entry id, any other `operationalAuth`. | `context.fix` names the option and what it accepts. |
+| `SHARED_SERVER_STATE` | `SharedServerStateError` | A `createSharedServer` handle was asked for something its state does not allow: opening an entry that is serving, closing or on a stopping server, a store or auth provider in use by another entry, an unknown entry id, `start()` twice. | See `context.fix`: usually await `close()` first. |
+| `RUNTIME_CLOSED` | `RuntimeClosedError` | Code still running after its shared-server runtime was closed (a slow route handler) used `kora` or `access`. The call was not run. | Nothing for a request already cut off. A background job should take `runtime(id).kora` afresh each time. |
 | `OPERATIONAL_ENDPOINT_DISABLED` | HTTP `403` from `/__kora/*` | An operational endpoint under `NODE_ENV=production` with no token configured for it. | Set `operationalAuth` tokens (or `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN`, `KORA_INSIGHTS_TOKEN`), or `operationalAuth.allowPublic: true`. |
 | `INVALID_BLOB_STORE_URL`, `UNSUPPORTED_BLOB_STORE`, `BLOB_STORE_CREDENTIALS_MISSING` | `KoraError` (`openBlobStoreFromEnv`) | `KORA_BLOB_STORE_URL` is not a URL; points at something other than `s3://<bucket>` or an Azure Blob container URL (`https://<account>.blob.core.windows.net/<container>`); or is an `s3://` URL without `KORA_BLOB_STORE_ACCESS_KEY_ID` and `KORA_BLOB_STORE_SECRET_ACCESS_KEY`. The server does not start. | Fix the variable, or unset it (with `KORA_BLOB_DIR`, files are kept on disk). |
 | `INVALID_READ_REQUEST` | HTTP `400` from the read endpoint (`/read`) | A read-through request with no body, or one that is malformed. Not retried. | A Kora client sends valid requests; check a custom client. |
@@ -251,6 +259,8 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 | `DEVICE_STATUS_WRITE_FAILED` | `store:persistence-error` (server) | Recording a device's sync status failed. | Check the server store's health. |
 | `NOT_EXPIRED`, `DELIVERY_STREAM_INTERRUPTED` | | Internal: an expiry sweep found a membership extended meanwhile (it stays); a delivery pass stopped for a retransmission. | None. |
 | `SPACES_CONFIG_INVALID` | `SpacesConfigError` (`@korajs/spaces`) | `spacesCollections` got a configuration it cannot share safely. | See the message. |
+
+A shared server entry without a running runtime answers 503 with the `code` your app gave it in `unavailable`. Kora defines none of these; `MAINTENANCE` in the examples is only a sample.
 
 ### Spaces routes {#spaces}
 

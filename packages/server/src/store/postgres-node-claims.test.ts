@@ -80,4 +80,34 @@ describe.skipIf(!PG_URL)('Postgres node claims (RT-5)', () => {
 		)
 		expect(results.filter(Boolean)).toHaveLength(1)
 	})
+
+	test('reserving a node keeps it claimable once another device sent its history back', async () => {
+		await store.reserveNodeForAuthor('late')
+		await store.applyRemoteOperation(op('late'))
+		expect(await store.claimNode('late', 'alice')).toBe(true)
+		await store.reserveNodeForAuthor('late')
+		expect(await store.claimNode('late', 'mallory')).toBe(false)
+		await store.applyRemoteOperation(op('legacy'))
+		await store.reserveNodeForAuthor('legacy')
+		expect(await store.claimNode('legacy', 'mallory')).toBe(false)
+	})
+
+	test('remembers how far the author had sent its operations until it sent the rest', async () => {
+		const numbered = (sequenceNumber: number) => ({
+			...op('author'),
+			id: `author-${sequenceNumber}`,
+			recordId: `author-${sequenceNumber}`,
+			sequenceNumber,
+		})
+		await store.applyRemoteOperation(numbered(2))
+		expect(await store.getAuthorThrough('author')).toBeNull()
+		expect(await store.reserveNodeForAuthor('author')).toBe(2)
+		await store.applyRemoteOperation(numbered(7))
+		expect(await store.reserveNodeForAuthor('author')).toBe(2)
+		await store.advanceAuthorThrough('author', 5)
+		await store.advanceAuthorThrough('author', 4)
+		expect(await store.getAuthorThrough('author')).toBe(5)
+		await store.advanceAuthorThrough('author', 7)
+		expect(await store.getAuthorThrough('author')).toBeNull()
+	})
 })

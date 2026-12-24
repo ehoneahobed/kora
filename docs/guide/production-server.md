@@ -55,7 +55,7 @@ relays operations. Add `auth` to `syncOptions` for any multi-user deployment (se
 | `httpRoutes` | | Your HTTP routes; each handler gets `request.kora` (the trusted data plane) and answers JSON (`body`), HTML (`html`) or bytes (`raw` with your `Content-Type`). |
 | `shellMeta` | | Per-URL title, description and Open Graph tags for the app shell, so shared links preview the page they point at. See [Link previews](#link-previews-and-per-page-metadata). |
 | `spaFallback` | `'navigation'` | Which missing paths get the app shell: `'navigation'` (browser navigations and crawlers), `'strict'` (browser navigations only) or `'extensionless'` (any extensionless path). |
-| `operationalAuth` | `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN`, `KORA_INSIGHTS_TOKEN` | `adminToken`, `metricsToken`, `backupToken` for `/__kora/*` (status, events, metrics, backups); `metricsToken` and `backupToken` fall back to `adminToken`. `insightsToken` opens [`/__kora/insights`](#operator-insights-kora-insights) and nothing else. Tokens are compared in constant time. With `NODE_ENV=production`, endpoints whose token is unset are **disabled** (`403 OPERATIONAL_ENDPOINT_DISABLED`; `allowPublic: true` serves them anyway); outside production they are public, with a startup warning (`server.operational_endpoints_unprotected`). |
+| `operationalAuth` | `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN`, `KORA_INSIGHTS_TOKEN` | `adminToken`, `metricsToken`, `backupToken` for `/__kora/*` (status, events, metrics, backups); `metricsToken` and `backupToken` fall back to `adminToken`. `insightsToken` opens [`/__kora/insights`](#operator-insights-kora-insights) and nothing else. Tokens are compared in constant time. With `NODE_ENV=production`, endpoints whose token is unset are **disabled** (`403 OPERATIONAL_ENDPOINT_DISABLED`; `allowPublic: true` serves them anyway); outside production they are public, with a startup warning (`server.operational_endpoints_unprotected`). `{ mode: 'disabled' }` removes them all: see [No operational endpoints](#no-operational-endpoints). |
 | `allowedOrigins` | | Other origins whose pages may call `httpRoutes` and `/health` from a browser engine. Always allowed: native app shells (Tauri's `tauri://localhost`, `http(s)://tauri.localhost`), the comma-separated `KORA_ALLOWED_ORIGINS`, and, outside production, `http://localhost` on any port. Never with credentials. |
 | `trustProxy` | `KORA_TRUST_PROXY` | Trust `X-Forwarded-For` only from these proxies (a hop count or a CIDR list; the variable takes the same, comma-separated); `request.ip` uses it. `0`, a negative count or `[]` trusts no proxy, the same as leaving it unset (the server warns at start that per-address protection is off), and `KORA_TRUST_PROXY` does not replace that choice. |
 | `blobStore` | `KORA_BLOB_STORE_URL`, else `KORA_BLOB_DIR`, else none | Where the bytes behind `t.blob()` fields are kept. Pass a `ContentAddressedBlobStore` to choose one in code, or `false` to keep none. Ignored when `syncOptions` sets `resolveBlobChunk` or `persistBlobChunk`. See [Central blob storage](#central-blob-storage-and-scheduled-garbage-collection). |
@@ -83,6 +83,8 @@ A body over `maxRequestBodyBytes` (or `maxBackupBytes`) is answered `413` before
 | `maxConnections` | 10,000 | Concurrent sessions; one more gets a retriable `MAX_CONNECTIONS`. |
 | `maxMessageBytes` | 32 MiB | Largest WebSocket message. |
 | `maxOpsPerBatch` | 1000 | Largest upload batch (`BATCH_TOO_LARGE`). |
+| `historyEpoch` | none | Names the history in the database; change it when the database is replaced by an older copy ([Name the history](/guide/backup-restore#name-the-history-historyepoch)). |
+| `acceptResuppliedHistory` | none | With a `historyEpoch`: `{ until: Date }`, the time until which devices may also send back operations other devices wrote ([Take back other devices' writes](/guide/backup-restore#take-back-other-devices-writes)). |
 | `maxScopePredicateValues` | 100 | Most values in one `$in` grant predicate (`SCOPE_PREDICATE_LIMIT` above it). See [Large grants](#large-grants-the-in-value-limit). |
 | `maxSyncQueries` | 1000 | Most query views one handshake may carry (`SYNC_QUERIES_LIMIT` above it; a malformed list is `INVALID_SYNC_QUERIES`). The client collapses its views to whole collections past 500, so a legitimate app never reaches it. |
 | `maxQueuedMessages` | 10000 | Most messages a session holds received but not yet handled (it handles them one at a time). Until a handshake is accepted only 16 may wait. Above it the session closes with the retriable `INBOUND_QUEUE_FULL`. |
@@ -219,6 +221,129 @@ await store.close()
 Each report names a field, how many live rows hold an encoded string, and sample ids. Kora does
 not rewrite them, since a string is also a valid json value; write the decoded value with
 `server.kora.apply` where your app expects an object or array.
+
+## No operational endpoints {#no-operational-endpoints}
+
+A hosting platform usually sets the `KORA_*_TOKEN` variables itself, and whoever holds them can export
+the whole database. When nobody outside the app may read its data in bulk, the platform included,
+switch the endpoints off:
+
+```typescript
+import { createProductionServer, createSqliteServerStore } from '@korajs/server'
+
+const server = createProductionServer({
+  store: createSqliteServerStore({ filename: './kora-server.db' }),
+  operationalAuth: { mode: 'disabled' },
+})
+```
+
+Every path under `/__kora` then answers `404` before any token is looked at, for every method, every
+way of writing the path and WebSocket upgrades, and the host's token variables are not read. `/health`
+stays. A token or `allowPublic` beside `mode: 'disabled'` throws `InvalidServerConfigError` at
+creation, so a `server.ts` that passes `adminToken: process.env.KORA_ADMIN_TOKEN` must drop it. The
+dashboard, `kora status`, `kora logs`, metrics scraping, backups through the endpoint and Kora Cloud's
+insights no longer work with that server: back the database up directly.
+
+## Several apps in one process {#shared-server}
+
+`createSharedServer` hosts several independent runtimes behind one port: the same app for several
+customers, each with its own database, users and address. Use it when a process per customer costs too
+much. They share the process (its memory, CPU and event loop) and nothing else.
+
+<!-- docs-check: skip imports the app's own schema module -->
+```typescript
+import { createPostgresServerStore, createSharedServer } from '@korajs/server'
+import { createKoraAuthServer, createPostgresUserStore } from '@korajs/auth/server'
+import schema from './src/schema'
+
+const connectionString = process.env.NORTH_DATABASE_URL ?? ''
+const store = await createPostgresServerStore({ connectionString })
+await store.setSchema(schema)
+const auth = createKoraAuthServer({
+  userStore: await createPostgresUserStore({ connectionString }),
+  jwtSecret: process.env.NORTH_AUTH_SECRET,
+})
+
+const shared = createSharedServer({
+  operationalAuth: { mode: 'disabled' },
+  platform: { hosts: ['ops.example.com'], readinessPath: '/ready', ready: () => true },
+  hosts: [
+    {
+      id: 'north',
+      hosts: ['north.example.com'],
+      staticDir: './dist',
+      unavailable: { status: 503, code: 'MAINTENANCE', retryAfterSeconds: 30 },
+      runtime: {
+        store,
+        syncOptions: { schemaVersion: schema.version, auth: auth.auth },
+        httpRoutes: [auth.httpRoute],
+      },
+    },
+  ],
+})
+await shared.start()
+```
+
+**Give each runtime its own auth server**, with its own user store and its own `jwtSecret` passed in
+code. An auth server without `jwtSecret` reads `KORA_AUTH_SECRET`, which every runtime of the process
+would share. A store, auth provider, route object or blob store already in use by another runtime is
+refused.
+
+### Which host a request is for
+
+The table is fixed when the server is created. A request reaches an entry only when it has exactly one
+`Host` header and that is one of the entry's names, whatever its letter case. There is no wildcard.
+
+- Anything else gets the same `421`, byte for byte: an unknown name, none or two `Host` headers, an IP
+  address, a trailing dot, a punycode (`xn--`) name, or an absolute request target naming another host.
+  A port is accepted only when it is the one the server listens on.
+- `X-Forwarded-Host`, `Forwarded` and similar headers are never read. The proxy in front must pass the
+  original `Host` on. `trustProxy` is about client addresses only.
+- WebSocket upgrades follow the same rule.
+- `/__kora/*` does not exist on any host.
+- `/health` and the readiness path answer on the platform hosts, and on hosts nobody claimed, because a
+  platform's probe calls by address. They say `ok` and `ready` and nothing about the entries. On an
+  entry's own host both are `404`.
+
+### Taking one down while the others serve
+
+```typescript
+import type { ServerStore, SharedServer } from '@korajs/server'
+
+declare const shared: SharedServer
+declare const store: ServerStore // north's
+
+const north = shared.runtime('north')
+const { drained, remaining } = await north.drain({ timeoutMs: 15_000 })
+await north.close()
+await store.close()
+```
+
+`drain` refuses new work with the entry's `unavailable` answer (`503`, your `code` in the JSON body and
+`Retry-After`; the same on a refused upgrade). Requests and sync messages already received finish and
+are answered. Then each device gets a retriable error with your `code` and its socket closes with 1012:
+it keeps its unsent changes and reconnects with backoff. `remaining` counts what was still under way
+when the time was up. A device never lost it: a write that was not acknowledged is sent again.
+
+`close` cuts off what is left, a drain still running included, and stops the runtime. In the same way
+`shared.stop({ timeoutMs })` ends a longer drain within its own limit, so a process told to exit does not
+wait for one entry's maintenance. Afterwards nothing of it calls the store: a route
+handler still running gets `RUNTIME_CLOSED`. The server never closes the store, because it did not open
+it, and a store does its own background maintenance until you close it. Both calls are bounded even when
+the database does not answer (`close` waits at most 5 s for calls already made).
+
+While an entry has no runtime, its built app is still served, so the app opens and works offline.
+`open(runtime)` brings it back, on the same store or a new one.
+
+### What a failure reaches
+
+A runtime whose database is down, ends its connections or fails every query answers its own requests
+with errors and keeps retrying; the others do not notice, and it recovers by itself. One that cannot
+open at `start()` is logged (`shared_server.open_failed`) and stays unavailable.
+
+This covers what Kora runs. Your own code shares the process: a promise a route handler starts and does
+not await, or a timer that throws, still ends it, and a handler that computes for a second stops every
+runtime for a second.
 
 ## Operator insights (`/__kora/insights`)
 

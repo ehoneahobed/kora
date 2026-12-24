@@ -12,6 +12,7 @@ import type {
 	AdoptionScheduleInfo,
 	DeliveryAnchorRecord,
 	DeltaCursor,
+	HistoryEpochRecord,
 	LocalNodeInfo,
 	QuarantinedOperation,
 	SyncScopeMap,
@@ -56,6 +57,15 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 	async getUnsyncedOperations(serverVector: VersionVector): Promise<Operation[]> {
 		const ops = await this.store.getUnsyncedOperations(serverVector)
 		return ops.filter((op) => operationMatchesScope(op, this.scope))
+	}
+
+	async loadHistoryEpoch(): Promise<HistoryEpochRecord | null> {
+		const saved = await this.store.loadHistoryEpoch()
+		return saved === null ? null : decodeHistoryEpoch(saved)
+	}
+
+	saveHistoryEpoch(record: HistoryEpochRecord): Promise<void> {
+		return this.store.saveHistoryEpoch(JSON.stringify(record))
 	}
 
 	loadDeltaCursor(): Promise<DeltaCursor | null> {
@@ -261,5 +271,15 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 
 	async forgetLocalNode(nodeId: string): Promise<void> {
 		await this.store.forgetLocalNode(nodeId)
+	}
+}
+
+/** Unreadable is as good as none: the device then rebases once more. */
+function decodeHistoryEpoch(saved: string): HistoryEpochRecord | null {
+	try {
+		const record = JSON.parse(saved) as HistoryEpochRecord | null
+		return typeof record?.epoch === 'string' ? record : null
+	} catch {
+		return null
 	}
 }

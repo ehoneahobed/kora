@@ -10,6 +10,8 @@ export interface LogEntry {
 	timestamp: number
 	level: LogLevel
 	event: string
+	/** Which runtime of a shared server logged it (`createSharedServer`): its entry's `id`. */
+	runtime?: string
 	sessionId?: string
 	nodeId?: string
 	duration?: number
@@ -35,12 +37,13 @@ function defaultJsonSerializer(entry: LogEntry): string {
 function defaultPrettySerializer(entry: LogEntry): string {
 	const time = new Date(entry.timestamp).toISOString().slice(11, 23)
 	const levelTag = { info: ' INFO', warn: ' WARN', error: 'ERROR' }[entry.level]
+	const runtime = entry.runtime ? ` [${entry.runtime}]` : ''
 	const node = entry.nodeId ? ` [${entry.nodeId.slice(0, 8)}]` : ''
 	const session = entry.sessionId ? ` [session:${entry.sessionId.slice(0, 8)}]` : ''
 	const dur = entry.duration !== undefined ? ` +${entry.duration}ms` : ''
 	const count = entry.count !== undefined ? ` (${entry.count})` : ''
 	const err = entry.error ? ` — ${entry.error}` : ''
-	return `${time} ${levelTag}${node}${session} ${entry.event}${count}${dur}${err}`
+	return `${time} ${levelTag}${runtime}${node}${session} ${entry.event}${count}${dur}${err}`
 }
 
 /**
