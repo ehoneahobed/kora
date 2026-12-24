@@ -24,6 +24,7 @@ const schema = defineSchema({
 				title: t.string(),
 				tags: t.array(t.string()).default([]),
 				score: t.number().merge('counter').default(0),
+				note: t.string().optional(),
 			},
 		},
 	},
@@ -148,6 +149,29 @@ describe('RecordFolder through the Store', () => {
 		expect({ title: row?.title, tags: row?.tags, score: row?.score }).toEqual(
 			reference([insert, other]),
 		)
+	})
+
+	test('a refused write that alone set an optional field leaves it empty again', async () => {
+		const store = await open(':memory:')
+		const insert = await remote('a', T0, 'insert', { title: 'x', tags: [], score: 0 })
+		await store.applyRemoteOperation(insert)
+		await store.collection('todos').update('rec-1', { note: 'mine' })
+		const refused = (await store.getAllOperations()).find(
+			(op) => op.nodeId === 'local',
+		) as Operation
+		await store.recordTerminalRejections([
+			{
+				operationId: refused.id,
+				nodeId: 'local',
+				sequenceNumber: refused.sequenceNumber,
+				code: 'PERMISSION_DENIED',
+				rejectedAt: T0,
+			},
+		])
+		const row = await store.collection('todos').findById('rec-1')
+		// The server never held a note: neither does the device once the write is undone.
+		expect(row?.note ?? null).toBeNull()
+		expect(row?.title).toBe('x')
 	})
 
 	test('a refused insert hides the record', async () => {
