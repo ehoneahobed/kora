@@ -26,7 +26,7 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 	main: CommandDef<T>,
 	argv: readonly string[],
 ): Promise<string[]> {
-	const { path, command, options, rest } = await findCommand(main as CommandDef, argv)
+	const { path, command, options, rest, apart } = await findCommand(main as CommandDef, argv)
 	const places = Object.values(await argsOf(command)).filter((arg) => arg.type === 'positional')
 	// Words the command itself asks for, which look like an answer: `auto-deploy on|off`.
 	const ownWords = places.flatMap((place) => place.valueHint?.split('|') ?? [])
@@ -40,7 +40,7 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 
 	for (let index = 0; index < typed.length; index += 1) {
 		const arg = typed[index] ?? ''
-		const next = typed[index + 1]
+		const next = index + 1 === apart ? undefined : typed[index + 1]
 		if (!arg.startsWith('-')) {
 			words.push(arg)
 			continue
@@ -49,9 +49,7 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 		if (!flag) {
 			flags.push(arg)
 			if (next !== undefined && !next.startsWith('-') && !arg.includes('='))
-				doubtful ??= new CliError(
-					`Unknown option ${arg}. Leave it out, or see what there is with --help.`,
-				)
+				throw new CliError(`Unknown option ${arg}. Leave it out, or see what there is with --help.`)
 			continue
 		}
 		const { option, value, saysNo, others } = flag
@@ -161,6 +159,8 @@ interface FoundCommand {
 	options: Options
 	/** Everything that isn't the path, in the order it was typed. */
 	rest: string[]
+	/** Where in `rest` a word of the path stood between two arguments, so they weren't neighbours. */
+	apart: number | undefined
 }
 
 /** Follows the words of the command line to the command that runs. */
@@ -170,6 +170,7 @@ async function findCommand(main: CommandDef, argv: readonly string[]): Promise<F
 	const options: Options = new Map()
 	let command = main
 	await addOptions(options, command)
+	let apart: number | undefined
 	let index = 0
 	while (index < argv.length) {
 		const subCommands = await subCommandsOf(command)
@@ -184,6 +185,7 @@ async function findCommand(main: CommandDef, argv: readonly string[]): Promise<F
 				continue
 			}
 			index += 1
+			apart = undefined
 			const next = argv[index]
 			if (next !== undefined && (await takesValue(arg, next, command, options))) {
 				// Joined, so that citty can't take the value for a command either.
@@ -202,8 +204,9 @@ async function findCommand(main: CommandDef, argv: readonly string[]): Promise<F
 		await addOptions(options, command)
 		path.push(arg)
 		index += 1
+		apart = flags.length
 	}
-	return { path, command, options, rest: [...flags, ...argv.slice(index)] }
+	return { path, command, options, rest: [...flags, ...argv.slice(index)], apart }
 }
 
 /** Whether a flag before the subcommand's name owns the word after it. */

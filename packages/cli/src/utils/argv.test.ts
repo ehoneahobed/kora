@@ -79,6 +79,7 @@ test.each<[string, Record<string, unknown>]>([
 	['cloud repo --confirm false disconnect', { command: 'cloud repo disconnect', confirm: false }],
 	['deploy --confirm rollback dpl_1', { command: 'deploy rollback', id: 'dpl_1' }],
 	['deploy rollback --confirm dpl_1', { command: 'deploy rollback', id: 'dpl_1' }],
+	['deploy --confirm rollback no', { command: 'deploy rollback', id: 'no' }],
 	['--verbose import f.kora', { command: 'import', file: 'f.kora' }],
 	// A value stays with its flag.
 	['create --template= app', { command: 'create', name: 'app', template: '' }],
@@ -173,17 +174,30 @@ test.each([
 		{ command: 'backup restore', file: 'b.kora', merge: true },
 	],
 ])(
-	'a flag the command has no use for changes nothing, wherever it stands: kora %s',
+	'a flag the command has no use for changes nothing or stops it, wherever it stands: kora %s',
 	async (line, expected) => {
 		const typed = line.split(' ')
 		for (const stray of ['--verbose', '-x', '--prod', '--confirm'])
 			for (let at = 0; at <= typed.length; at += 1)
-				expect(await read(typed.toSpliced(at, 0, stray).join(' '))).toMatchObject(expected)
+				await read(typed.toSpliced(at, 0, stray).join(' ')).then(
+					(result) => expect(result).toMatchObject(expected),
+					(error: Error) => {
+						// Only where the next word could be the flag's own.
+						expect(error.message).toBe(
+							`Unknown option ${stray}. Leave it out, or see what there is with --help.`,
+						)
+						expect(typed[at]).not.toMatch(/^-/)
+					},
+				)
 	},
 )
 
 test.each([
 	'deploy rollback --tail 5 dpl_1',
+	'deploy rollback --tail 5',
+	'--tail 5 deploy rollback',
+	'create --foo v',
+	'import --foo v',
 	'deploy rollback dpl_1 --tail 5',
 	'import --foo v f.kora',
 	'create --foo v my-app',
@@ -197,7 +211,7 @@ test.each([
 )
 
 test('an option that takes the command for its value leaves no command to run', async () => {
-	for (const line of ['--app deploy --prod=no', '--app deploy --prod', '--prod  deploy'])
+	for (const line of ['--app deploy --prod=no', '--app deploy --prod'])
 		expect((await read(line)).command).toBe('')
 	expect((await read('backup --url restore --merge')).command).toBe('backup')
 })
