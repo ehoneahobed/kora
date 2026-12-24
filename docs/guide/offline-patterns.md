@@ -62,8 +62,12 @@ export default defineConfig({
   worker serves its own copy of that page (or its shell, for client-side routes) instead.
   Other documents (server-rendered pages, file downloads) pass through. Offline, after
   the timeout, or when the server answers `431` or `5xx`, the worker's own copy or shell is
-  served; every other answer (a redirect, `401`, `404`) is passed on. So a server-rendered
-  page that fails with a `5xx` also opens the app: list its path in `bypass` to show its own error.
+  served, and the worker's console says which path answered what. Every other answer (a redirect,
+  `401`, `404`) is passed on, and so is a failed one that says it is not a page: a download
+  (`Content-Disposition: attachment`) or JSON. So a page your server renders itself that fails
+  with a `5xx` also opens the app. List in `bypass` the paths whose own error people must see: a
+  sign-in callback outside `/auth`, a payment return, server-rendered pages, downloads that
+  answer a failure with an HTML page.
 - **The build's own files** (everything precached, including the unhashed `sqlite3.wasm`
   and `public/` files) are cache first, so the active build never mixes in a newer
   deploy's bytes. Other hashed assets are cache first; everything else (API calls, for

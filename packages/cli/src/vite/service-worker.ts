@@ -657,9 +657,25 @@ async function sameBuildOrOwn(url, response) {
 
 // A server that cannot serve pages right now (5xx), or finds this browser's headers too
 // large (431: every reload would send them again), is no better than no network. Any other
-// answer is about the page itself: a redirect, a sign-in, a missing page.
+// answer is about the page itself: a redirect, a sign-in, a missing page. So is one that
+// says it is not a page: a file to download, or data.
 function cannotServe(response) {
-	return response.status === 431 || response.status >= 500
+	if (response.status !== 431 && !(response.status >= 500)) return false
+	const header = (name) => (response.headers && response.headers.get(name)) || ''
+	return !/^\\s*attachment/i.test(header('content-disposition')) && !/[/+]json\\b/i.test(header('content-type'))
+}
+
+// The page then opens as if nothing had failed: leave a trace of what the server said (no
+// query string, it can carry a token).
+function shellInstead(url, response) {
+	return ownPage(url).then(
+		(page) => {
+			if (!page) return response
+			console.warn('[kora] ' + url.pathname + ' answered ' + response.status + ': opened the saved app instead.')
+			return page
+		},
+		() => response,
+	)
 }
 
 function networkWithTimeout(request, ms) {
@@ -712,12 +728,7 @@ self.addEventListener('fetch', (event) => {
 		event.respondWith(
 			networkWithTimeout(request, NAVIGATION_TIMEOUT_MS).then(
 				(response) =>
-					cannotServe(response)
-						? ownPage(url).then(
-								(page) => page || response,
-								() => response,
-							)
-						: sameBuildOrOwn(url, response),
+					cannotServe(response) ? shellInstead(url, response) : sameBuildOrOwn(url, response),
 				() => ownPage(url).then((page) => page || unserved()),
 			),
 		)
