@@ -126,7 +126,7 @@ test('a replacement under way says how far it is', () => {
 		backups: [imported],
 		replacements: [replacement({ status: 'restoring', finishedAt: null, retireAfter: null })],
 	})
-	expect(text(value)).toContain('Last replaced: never')
+	expect(text(value)).toContain('Last replaced: no replacement has finished')
 	expect(text(value)).toContain('Being replaced now (restoring), with the import of')
 	expect(projectData('prj_1', value)).toMatchObject({
 		lastReplacement: null,
@@ -150,7 +150,7 @@ test('five attempts without a finished one do not mean never: Kora Cloud lists o
 		replacement({ id: `rep_${index}`, status: 'failed', failure: 'No.' }),
 	)
 	expect(text(answer({ replacements: failed }))).toContain(
-		'Last replaced: not in the last 5 attempts',
+		'Last replaced: no replacement has finished in the last 5 attempts',
 	)
 })
 
@@ -198,6 +198,7 @@ test('extra databases are listed with their own totals', () => {
 					checks: [],
 					additionalDatabases: [
 						{ id: 'db_1', status: 'verified', database: { bytes: 10, tables: 2, rows: 7 } },
+						{ id: 'db_2', status: 'failed', database: null },
 					],
 				},
 			}),
@@ -206,10 +207,16 @@ test('extra databases are listed with their own totals', () => {
 	expect(projectData('prj_1', value).backups[0]).toMatchObject({
 		operations: null,
 		files: null,
-		additionalDatabases: [{ id: 'db_1', status: 'verified', tables: 2, rows: 7, bytes: 10 }],
+		additionalDatabases: [
+			{ id: 'db_1', status: 'verified', database: { tables: 2, rows: 7, bytes: 10 } },
+			{ id: 'db_2', status: 'failed', database: null },
+		],
 	})
 	expect(text(value)).toContain('1 table, 1 row')
-	expect(text(value)).toContain('1 extra database')
+	expect(text(value)).toContain('2 extra databases')
+	// They can be replaced on their own, which this answer doesn't say.
+	expect(text(value)).toContain("An extra database replaced on its own isn't shown here")
+	expect(text(answer())).not.toContain('extra database')
 })
 
 test('a long list is cut in the text, never in the JSON', () => {
@@ -219,11 +226,78 @@ test('a long list is cut in the text, never in the JSON', () => {
 		),
 	})
 	expect(projectData('prj_1', many).backups).toHaveLength(13)
-	expect(text(many)).toContain('3 older ones: --json lists them all')
+	expect(text(many)).toContain('3 older ones are in --json')
 	expect(text(many)).not.toContain('bkp_10')
 })
 
 test('not deployed, or without backups on this host, says so', () => {
 	expect(text(answer({ deployed: false }))).toContain('Nothing is deployed to production yet')
 	expect(text(answer({ available: false }))).toContain("Backups aren't set up on this Kora Cloud")
+})
+
+test('a full list is not said to be every backup there is: Kora Cloud lists only the newest 60', () => {
+	const full = answer({
+		backups: Array.from({ length: 60 }, (_, index) =>
+			backup(`bkp_${index}`, '2026-12-23T01:00:00.000Z'),
+		),
+	})
+	expect(text(full)).toContain('50 or more older ones: --json has the newest 60')
+})
+
+test('an attempt that may have changed production leaves no "never", and no count from before it', () => {
+	const safety = backup('bkp_safety', '2026-12-23T10:01:00.000Z', { trigger: 'manual' })
+	const failed = replacement({
+		id: 'rep_2',
+		status: 'failed',
+		failure: 'It may already be running on it.',
+		createdAt: '2026-12-23T10:00:00.000Z',
+		finishedAt: '2026-12-23T10:05:00.000Z',
+		retireAfter: null,
+	})
+	for (const replacements of [[failed], [failed, replacement()]]) {
+		const value = answer({ backups: [safety, imported], replacements })
+		expect(text(value)).not.toContain('never')
+		expect(text(value)).not.toContain('Newest count')
+		const after = backup('bkp_after', '2026-12-23T11:00:00.000Z')
+		expect(text(answer({ backups: [after, safety], replacements }))).toContain(
+			'as of the backup at 2026-12-23 11:00 UTC',
+		)
+	}
+})
+
+test('while production is being switched there is no count; before that there still is', () => {
+	const own = backup('bkp_1', '2026-12-23T08:00:00.000Z')
+	const during = (status: CloudReplacement['status']) =>
+		text(
+			answer({
+				backups: [own],
+				replacements: [replacement({ status, finishedAt: null, retireAfter: null })],
+			}),
+		)
+	expect(during('switching')).not.toContain('Newest count')
+	expect(during('restoring')).toContain('Newest count')
+})
+
+test('replaced data past its time is not said to be kept', () => {
+	const value = answer({ replacements: [replacement({ retireAfter: '2026-12-23T10:00:00.000Z' })] })
+	expect(text(value)).not.toContain('is kept until')
+	expect(text(value)).toContain('was due to be deleted at 2026-12-23 10:00 UTC')
+})
+
+test('secrets in an error are taken out whatever form they come in', () => {
+	for (const failure of [
+		'https://user:s3cret@store.example/x failed',
+		'postgres://kora:s3cret@db.example/app failed',
+		'Authorization: Bearer s3cret failed',
+		'PUT /c/f?sv=1&sig=s3cret failed',
+	]) {
+		const value = answer({
+			backups: [backup('bkp_1', '2026-12-23T10:00:00.000Z', { status: 'failed', failure })],
+			replacements: [replacement({ status: 'failed', failure })],
+		})
+		for (const out of [JSON.stringify(projectData('prj_1', value)), text(value)]) {
+			expect(out).not.toContain('s3cret')
+			expect(out).toContain('failed')
+		}
+	}
 })

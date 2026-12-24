@@ -25,7 +25,8 @@ export interface BackupDetails {
 	operations: number | null
 	/** `included` is false for an app whose files are on a volume, which a backup can't copy. */
 	files: { included: boolean; count: number; bytes: number } | null
-	additionalDatabases: Array<{ id: string; status: string } & Partial<DatabaseTotals>>
+	/** `database` is null for one whose copy failed. */
+	additionalDatabases: Array<{ id: string; status: string; database: DatabaseTotals | null }>
 }
 
 export interface ReplacementDetails {
@@ -52,7 +53,7 @@ export interface ProjectData {
 	deployed: boolean
 	/** Whether this Kora Cloud makes backups at all. */
 	backupsAvailable: boolean
-	/** The newest finished replacement among `replacements`. */
+	/** The newest of `replacements` that is `done`. */
 	lastReplacement: ReplacementDetails | null
 	/** Kora Cloud's newest attempts (five), newest first. Null when it is too old to say. */
 	replacements: ReplacementDetails[] | null
@@ -87,7 +88,7 @@ function replacementDetails(
 	return {
 		id: entry.id,
 		status: entry.status,
-		failure: withoutLinkSecrets(entry.failure),
+		failure: withoutSecrets(entry.failure),
 		createdAt: entry.createdAt,
 		finishedAt: entry.finishedAt,
 		from: { backupId: entry.backupId, kind: kind ?? null, createdAt: entry.backupCreatedAt },
@@ -104,7 +105,7 @@ function backupDetails(backup: CloudBackup): BackupDetails {
 		createdAt: backup.createdAt,
 		startedAt: backup.startedAt,
 		finishedAt: backup.finishedAt,
-		failure: withoutLinkSecrets(backup.failure),
+		failure: withoutSecrets(backup.failure),
 		database: report?.database ? totals(report.database) : null,
 		operations: report?.kora?.operations ?? null,
 		files: report?.files
@@ -117,7 +118,7 @@ function backupDetails(backup: CloudBackup): BackupDetails {
 		additionalDatabases: (report?.additionalDatabases ?? []).map((entry) => ({
 			id: entry.id,
 			status: entry.status,
-			...(entry.database ? totals(entry.database) : {}),
+			database: entry.database ? totals(entry.database) : null,
 		})),
 	}
 }
@@ -126,13 +127,20 @@ function totals(database: DatabaseTotals): DatabaseTotals {
 	return { tables: database.tables, rows: database.rows, bytes: database.bytes }
 }
 
-/** An error can quote the address it failed on. A storage link's signature is in its query. */
-function withoutLinkSecrets(text: string | null): string | null {
-	return text?.replace(/(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, '$1') ?? null
+/** An error can quote the address it failed on, with a signature, a password or a token in it. */
+function withoutSecrets(text: string | null): string | null {
+	if (text === null) return null
+	return text
+		.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"'<>]*@/gi, '$1')
+		.replace(/(https?:\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi, '$1')
+		.replace(/\b(sig=)[^\s&"'<>]+/gi, '$1…')
+		.replace(/\b(Bearer\s+)[^\s"'<>]+/gi, '$1…')
 }
 
-/** How many backups the text lists. `--json` has them all. */
+/** How many backups the text lists. */
 const SHOWN = 10
+/** Kora Cloud lists this many backups, so there may be older ones. */
+const LISTED_BACKUPS = 60
 /** Kora Cloud lists this many replacement attempts, so an older one may be missing. */
 const LISTED_REPLACEMENTS = 5
 
@@ -140,7 +148,9 @@ const LISTED_REPLACEMENTS = 5
 export function describeData(data: ProjectData, now: number = Date.now()): string[] {
 	const lines: string[] = []
 	if (!data.deployed) lines.push('Nothing is deployed to production yet')
-	lines.push(...describeReplacements(data))
+	lines.push(...describeReplacements(data, now))
+	if (data.backups.some((backup) => backup.additionalDatabases.length > 0))
+		lines.push("  An extra database replaced on its own isn't shown here")
 	const counted = newestCount(data)
 	if (counted?.database)
 		lines.push(
@@ -151,25 +161,32 @@ export function describeData(data: ProjectData, now: number = Date.now()): strin
 		lines.push('Backups:')
 		for (const backup of data.backups.slice(0, SHOWN)) lines.push(...describeBackup(backup))
 		const older = data.backups.length - SHOWN
-		if (older > 0)
-			lines.push(`  ${older} older one${older === 1 ? '' : 's'}: --json lists them all`)
+		if (data.backups.length >= LISTED_BACKUPS)
+			lines.push(`  ${older} or more older ones: --json has the newest ${data.backups.length}`)
+		else if (older > 0)
+			lines.push(`  ${older === 1 ? '1 older one is' : `${older} older ones are`} in --json`)
 	} else if (data.backupsAvailable) lines.push('Backups: none yet')
 	return lines
 }
 
-function describeReplacements(data: ProjectData): string[] {
+function describeReplacements(data: ProjectData, now: number): string[] {
 	const { replacements, lastReplacement: last } = data
 	if (!replacements) return ["Last replaced: this Kora Cloud doesn't say"]
 	const lines: string[] = []
 	if (last) {
 		lines.push(`Last replaced: ${time(last.finishedAt ?? last.createdAt)}, with ${source(last)}`)
 		if (last.replacedDataKeptUntil)
-			lines.push(`  The data it replaced is kept until ${time(last.replacedDataKeptUntil)}`)
-	} else if (replacements.length >= LISTED_REPLACEMENTS)
-		lines.push(`Last replaced: not in the last ${replacements.length} attempts`)
-	else lines.push('Last replaced: never')
-	// Every one since, because a failed attempt can have gone as far as changing production.
-	for (const entry of last ? replacements.slice(0, replacements.indexOf(last)) : replacements) {
+			lines.push(
+				Date.parse(last.replacedDataKeptUntil) > now
+					? `  The data it replaced is kept until ${time(last.replacedDataKeptUntil)}`
+					: `  The data it replaced was due to be deleted at ${time(last.replacedDataKeptUntil)}`,
+			)
+	} else if (replacements.length === 0) lines.push('Last replaced: never')
+	else
+		lines.push(
+			`Last replaced: no replacement has finished${replacements.length >= LISTED_REPLACEMENTS ? ` in the last ${replacements.length} attempts` : ''}`,
+		)
+	for (const entry of attemptsSince(data)) {
 		if (entry.status === 'failed') {
 			lines.push(
 				`${last ? 'A later' : 'An'} attempt failed at ${time(entry.finishedAt ?? entry.createdAt)}, with ${source(entry)}`,
@@ -181,19 +198,36 @@ function describeReplacements(data: ProjectData): string[] {
 	return lines
 }
 
+/**
+ * The attempts newer than the last finished one. Each matters: one that failed can have gone as far
+ * as changing production, and only its failure's words say so.
+ */
+function attemptsSince({ replacements, lastReplacement }: ProjectData): ReplacementDetails[] {
+	if (!replacements) return []
+	return lastReplacement
+		? replacements.slice(0, replacements.indexOf(lastReplacement))
+		: replacements
+}
+
 function source(entry: ReplacementDetails): string {
 	return `the ${entry.from.kind ?? 'backup or import'} of ${time(entry.from.createdAt)} (${entry.from.backupId})`
 }
 
-/** The newest verified copy of the data production has had since it was last replaced. */
+/** The newest verified copy made since production's data was last replaced, or may have been. */
 function newestCount(data: ProjectData): BackupDetails | undefined {
-	const replacedAt = data.lastReplacement?.finishedAt
+	const since = attemptsSince(data)
+	if (since.some((entry) => entry.status === 'switching')) return undefined
+	const changedAt = Math.max(
+		...[data.lastReplacement, ...since].map((entry) =>
+			entry?.finishedAt ? Date.parse(entry.finishedAt) : 0,
+		),
+	)
 	return data.backups.find(
 		(backup) =>
 			backup.status === 'verified' &&
 			backup.database !== null &&
 			backupKind(backup.trigger) === 'backup' &&
-			(!replacedAt || Date.parse(backup.startedAt ?? backup.createdAt) > Date.parse(replacedAt)),
+			Date.parse(backup.startedAt ?? backup.createdAt) > changedAt,
 	)
 }
 
