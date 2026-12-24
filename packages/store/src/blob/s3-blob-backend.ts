@@ -117,6 +117,15 @@ export function createS3BlobBackend(options: S3BlobBackendOptions): ObjectStorag
 			`Could not ${action} an object in ${location}: ${response.status}. A 403 means these credentials have no access to this bucket.`,
 			response.status,
 		)
+	// Without the permission to list, S3 answers 403 for an object that is not there, so a
+	// missing one and one these credentials may not read look the same.
+	const failedRead = (response: Response, action: string, key: string): ObjectStoreError =>
+		response.status === 403
+			? new ObjectStoreError(
+					`Could not ${action} ${key} in ${location}: 403. Either these credentials may not read it (s3:GetObject), or it does not exist and they may not list the bucket: grant s3:ListBucket on the bucket, so that S3 answers 404 for a missing object.`,
+					403,
+				)
+			: failed(response, action)
 
 	return {
 		location,
@@ -149,7 +158,7 @@ export function createS3BlobBackend(options: S3BlobBackendOptions): ObjectStorag
 		async head(key): Promise<ObjectProperties | null> {
 			const response = await request('HEAD', `/${key}`)
 			if (response.status === 404) return null
-			if (response.status !== 200) throw failed(response, 'inspect')
+			if (response.status !== 200) throw failedRead(response, 'inspect', key)
 			return {
 				etag: response.headers.get('etag') ?? '',
 				bytes: Number(response.headers.get('content-length') ?? 0),
@@ -159,7 +168,7 @@ export function createS3BlobBackend(options: S3BlobBackendOptions): ObjectStorag
 		async get(key) {
 			const response = await request('GET', `/${key}`)
 			if (response.status === 404) return null
-			if (response.status !== 200) throw failed(response, 'read')
+			if (response.status !== 200) throw failedRead(response, 'read', key)
 			return new Uint8Array(await response.arrayBuffer())
 		},
 		async delete(key, ifEtag) {

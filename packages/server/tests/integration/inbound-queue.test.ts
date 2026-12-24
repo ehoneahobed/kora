@@ -37,7 +37,8 @@ describe('the inbound queue of a session is bounded', () => {
 			ws.on('message', (data) => received.push(JSON.parse(String(data))))
 			const closed = new Promise<void>((resolve) => ws.once('close', () => resolve()))
 			ws.send(JSON.stringify(handshake('hs')))
-			const padding = 'x'.repeat(1024 * 1024)
+			// Under the frame limit before a handshake (maxHandshakeBytes): it is the count that ends it.
+			const padding = 'x'.repeat(64 * 1024)
 			let sent = 0
 			for (; sent < 1000 && ws.readyState === WebSocket.OPEN; sent++) {
 				await new Promise<void>((resolve) =>

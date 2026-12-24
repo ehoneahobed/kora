@@ -15,13 +15,13 @@ import {
 	matchesQuery,
 	scopeBranches,
 } from '@korajs/core/internal'
+import { addressBucket } from '@korajs/core/internal'
 import { NoAuthProvider } from '../auth/no-auth'
 import type { Logger } from '../logging/structured-logger'
 import { recordMatchesScopes } from '../scopes/server-scope-filter'
 import { toWireValue } from '../session/scope-entry'
 import type { MaterializedRecord, ServerStore } from '../store/server-store'
 import type { AuthContext, AuthProvider } from '../types'
-import { addressBucket } from './address-bucket'
 import { ReadAuthGuard } from './read-auth-guard'
 import { type ReadGrant, computeReadGrant } from './read-grant'
 import {

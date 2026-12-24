@@ -273,7 +273,7 @@ describe('signS3Request', () => {
 describe('ObjectBlobStore on the S3 backend', () => {
 	function fakeS3() {
 		const objects = new Map<string, { bytes: Uint8Array; etag: number; modified: number }>()
-		const state = { clock: 1_700_000_000_000, etag: 1, copyError: false }
+		const state = { clock: 1_700_000_000_000, etag: 1, copyError: false, missing: 404 }
 		const fetchImpl = (async (input: string, init: RequestInit = {}) => {
 			const url = new URL(input)
 			const headers = new Headers(init.headers)
@@ -309,7 +309,7 @@ describe('ObjectBlobStore on the S3 backend', () => {
 				objects.delete(key)
 				return new Response(null, { status: 204 })
 			}
-			if (!object) return new Response(null, { status: 404 })
+			if (!object) return new Response(null, { status: state.missing })
 			const responseHeaders = {
 				etag: `"${object.etag}"`,
 				'last-modified': new Date(object.modified).toUTCString(),
@@ -350,6 +350,15 @@ describe('ObjectBlobStore on the S3 backend', () => {
 		expect(await store.deleteIfWrittenBefore(ref.hash, state.clock - 1000)).toBe(false)
 		expect(await store.deleteIfWrittenBefore(ref.hash, state.clock + 1000)).toBe(true)
 		expect(objects.size).toBe(0)
+	})
+
+	test('a refused read names the permission S3 needs to say an object is missing', async () => {
+		const { state, store } = fakeS3()
+		const { hash } = await store.put(bytes('hello'))
+		await store.delete(hash)
+		expect(await store.get(hash)).toBeNull()
+		state.missing = 403
+		await expect(store.get(hash)).rejects.toThrow('s3:ListBucket')
 	})
 
 	test('an error hidden inside a successful copy response is not treated as success', async () => {

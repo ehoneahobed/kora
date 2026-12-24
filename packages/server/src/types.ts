@@ -277,6 +277,14 @@ export interface KoraSyncServerConfig {
 	 */
 	maxMessageBytes?: number
 	/**
+	 * Largest WebSocket message, in bytes, taken before a client's handshake is accepted. A
+	 * larger one closes the connection (1009) before it is held whole or parsed, and logs
+	 * `session.handshake_too_large`. Defaults to 1 MiB, never above `maxMessageBytes`. A
+	 * handshake grows with the devices that ever wrote to the data (about 46 bytes each), the
+	 * scope and the live query views; raise this for an app with more than about 15,000 devices.
+	 */
+	maxHandshakeBytes?: number
+	/**
 	 * Maximum serialized byte size of a single client operation accepted at sync
 	 * ingest. Operations larger than this are rejected before materialization.
 	 * Defaults to 256 KiB. Set once here to enforce one payload cap across every

@@ -27,6 +27,15 @@ export const DEFAULT_WS_MAX_MISSED_PONGS = 2
  * far below this (backpressure); the ceiling only catches what bypasses it.
  */
 export const DEFAULT_WS_MAX_BUFFERED_BYTES = 32 * 1024 * 1024
+/**
+ * Default largest frame before a handshake is accepted (1 MiB, the same as the largest
+ * HTTP request body). A handshake names every device whose writes the client has seen
+ * (about 46 bytes each), its scope and its query views: 500 views take 40 to 100 KiB, and
+ * ten thousand devices about 550 KiB.
+ */
+export const DEFAULT_MAX_HANDSHAKE_BYTES = 1024 * 1024
+/** Close code for a frame larger than this endpoint takes. */
+const CLOSE_CODE_MESSAGE_TOO_BIG = 1009
 /** Close code for a connection that missed its pongs or overflowed its send buffer. */
 const CLOSE_CODE_GOING_AWAY = 1001
 /** Most UTF-8 bytes a WebSocket close frame has room for beside its code. */
@@ -70,6 +79,14 @@ export interface WsServerTransportOptions {
 	 * consumer. Defaults to 32 MiB; 0 disables the ceiling.
 	 */
 	maxBufferedBytes?: number
+	/**
+	 * Largest frame, in bytes, taken until the session accepts the client's handshake; a
+	 * larger one closes the connection (1009) without being decoded. Defaults to no limit
+	 * of its own (the WebSocket server's `maxPayload` applies throughout).
+	 */
+	maxHandshakeBytes?: number
+	/** Called when a connection is closed for a frame above `maxHandshakeBytes`. */
+	onHandshakeTooLarge?: () => void
 }
 
 /**
@@ -92,12 +109,22 @@ export class WsServerTransport implements ServerTransport {
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null
 	private missedPongs = 0
 	private terminated = false
+	/** The frame limit in force until the handshake is accepted; null: none (any more). */
+	private handshakeLimit: number | null
+	/** Gives the socket back the `maxPayload` it was created with. */
+	private restoreSocketLimit: () => void = () => {}
+	private readonly onHandshakeTooLarge: (() => void) | undefined
 
 	constructor(ws: WsWebSocket, options?: WsServerTransportOptions) {
 		this.ws = ws
 		this.serializer = options?.serializer ?? new JsonMessageSerializer()
 		this.maxMissedPongs = Math.max(1, options?.maxMissedPongs ?? DEFAULT_WS_MAX_MISSED_PONGS)
 		this.maxBufferedBytes = options?.maxBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES
+		this.handshakeLimit = options?.maxHandshakeBytes ?? null
+		this.onHandshakeTooLarge = options?.onHandshakeTooLarge
+		if (this.handshakeLimit !== null) {
+			this.restoreSocketLimit = lowerMaxPayload(ws, this.handshakeLimit)
+		}
 		this.setupListeners()
 		this.startHeartbeat(options?.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS)
 	}
@@ -144,6 +171,11 @@ export class WsServerTransport implements ServerTransport {
 	bufferedAmount(): number {
 		const amount = this.ws.bufferedAmount
 		return typeof amount === 'number' && Number.isFinite(amount) ? amount : 0
+	}
+
+	handshakeAccepted(): void {
+		this.handshakeLimit = null
+		this.restoreSocketLimit()
 	}
 
 	/**
@@ -208,11 +240,18 @@ export class WsServerTransport implements ServerTransport {
 					})
 				}
 
+				const frameBytes = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength
+				// The socket refuses such a frame itself where its limit could be lowered; this
+				// holds for any other socket, before the cost of parsing.
+				if (this.handshakeLimit !== null && frameBytes > this.handshakeLimit) {
+					this.onHandshakeTooLarge?.()
+					this.close(CLOSE_CODE_MESSAGE_TOO_BIG, 'handshake too large')
+					throw new SyncError('A frame before the handshake was too large', {
+						frameBytes,
+						maxHandshakeBytes: this.handshakeLimit,
+					})
+				}
 				const decoded = this.serializer.decode(data)
-				const frameBytes =
-					typeof data === 'string'
-						? Buffer.byteLength(data)
-						: (data as ArrayBuffer | Uint8Array).byteLength
 				this.messageHandler?.(decoded, frameBytes)
 			} catch (err) {
 				this.errorHandler?.(err instanceof Error ? err : new Error(String(err)))
@@ -229,9 +268,44 @@ export class WsServerTransport implements ServerTransport {
 		})
 
 		this.ws.on('error', (err: unknown) => {
+			if (
+				this.handshakeLimit !== null &&
+				err instanceof Error &&
+				Reflect.get(err, 'code') === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH'
+			) {
+				this.onHandshakeTooLarge?.()
+			}
 			this.errorHandler?.(err instanceof Error ? err : new Error(String(err)))
 		})
 	}
+}
+
+/**
+ * Lower what a `ws` socket buffers for one message, inflated size included, and return how
+ * to undo it. `ws` has no public setting per connection (`maxPayload` belongs to the whole
+ * server), so this sets the receiver's own fields when they are there, and does nothing for
+ * a socket that has none: the transport's own check still refuses the frame, only later.
+ */
+function lowerMaxPayload(ws: WsWebSocket, limit: number): () => void {
+	const receiver = objectAt(ws, '_receiver')
+	const inflater = objectAt(objectAt(receiver, '_extensions'), 'permessage-deflate')
+	const undo: Array<() => void> = []
+	for (const target of [receiver, inflater]) {
+		const configured: unknown = target ? Reflect.get(target, '_maxPayload') : undefined
+		// 0 is no limit to ws.
+		if (!target || typeof configured !== 'number') continue
+		if (configured > 0 && configured <= limit) continue
+		Reflect.set(target, '_maxPayload', limit)
+		undo.push(() => Reflect.set(target, '_maxPayload', configured))
+	}
+	return () => {
+		for (const restore of undo.splice(0)) restore()
+	}
+}
+
+function objectAt(holder: object | null, key: string): object | null {
+	const value: unknown = holder ? Reflect.get(holder, key) : null
+	return typeof value === 'object' && value !== null ? value : null
 }
 
 /**

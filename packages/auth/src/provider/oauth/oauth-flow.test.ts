@@ -535,19 +535,20 @@ describe('InMemoryOAuthStateStore', () => {
 	})
 
 	test('cleanExpired removes expired states', async () => {
-		await store.store({
-			state: 'expired',
-			provider: 'test',
-			redirectUri: 'r',
-			createdAt: Date.now() - 120000,
-			expiresAt: Date.now() - 1000,
-		})
+		// The expired one last: a later store() would already have dropped it.
 		await store.store({
 			state: 'valid',
 			provider: 'test',
 			redirectUri: 'r',
 			createdAt: Date.now(),
 			expiresAt: Date.now() + 60000,
+		})
+		await store.store({
+			state: 'expired',
+			provider: 'test',
+			redirectUri: 'r',
+			createdAt: Date.now() - 120000,
+			expiresAt: Date.now() - 1000,
 		})
 
 		const count = await store.cleanExpired()

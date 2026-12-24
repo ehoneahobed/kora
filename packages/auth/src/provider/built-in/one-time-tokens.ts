@@ -71,6 +71,12 @@ export class InMemoryOneTimeTokenStore implements OneTimeTokenStore {
 	async countSend(userId: string, now: number, windowMs: number): Promise<number> {
 		const current = this.sends.get(userId)
 		if (!current || current.windowStart <= now - windowMs) {
+			// Kept in order of their first send, so finished windows are at the front.
+			for (const [user, { windowStart }] of this.sends) {
+				if (windowStart > now - windowMs) break
+				this.sends.delete(user)
+			}
+			this.sends.delete(userId)
 			this.sends.set(userId, { windowStart: now, count: 1 })
 			return 1
 		}

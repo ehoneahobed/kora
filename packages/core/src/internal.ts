@@ -2,6 +2,7 @@
 // Other @kora packages can import from '@korajs/core/internal' if needed.
 
 export { canonicalize, computeOperationId } from './operations/content-hash'
+export { addressBucket } from './identifiers/address-bucket'
 export { SimpleEventEmitter } from './events/event-emitter'
 export {
 	type WriteObserver,

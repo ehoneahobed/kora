@@ -1776,7 +1776,11 @@ To rotate: add the new secret at index 0, then remove the old secret after all t
 
 ### Rate Limiting
 
-The `InMemoryRateLimiter` implements a sliding-window rate limiter (default: 10 attempts per 60 seconds). Sign-in has two independent budgets: one per account (rotating source IPs cannot buy unlimited guesses against one user) and one per client IP (one client cannot spray many accounts). A successful sign-in clears that account's budget. Sign-in always runs the password KDF, also for unknown emails, so response time does not reveal whether an account exists. The client IP comes from the socket or from proxies listed in `trustProxy`, never from a raw header.
+The `InMemoryRateLimiter` implements a sliding-window rate limiter (default: 10 attempts per 60 seconds). Sign-in has two independent budgets: one per account (rotating source IPs cannot buy unlimited guesses against one user) and one per client IP (one client cannot spray many accounts). A successful sign-in clears that account's budget. Sign-in always runs the password KDF, also for unknown emails, so response time does not reveal whether an account exists. The client IP comes from the socket or from proxies listed in `trustProxy`, never from a raw header. An email over 254 characters is refused with `400` before anything is counted.
+
+An IPv6 address counts as its /64, the range one subscriber holds.
+
+The limiter's memory is bounded: a key is forgotten once its window has passed, and at most 50,000 accounts and, separately, 50,000 client addresses are tracked one by one (the third constructor argument). When the addresses are full, the one seen longest ago makes room, so a client with very many addresses cannot use up anyone else's limit. An account never makes room for another: beyond 50,000 in a window, an account not seen before shares one of 1,024 budgets with others. Nobody gets more guesses at an account that way, but while such a flood lasts, people whose shared budget it has used up are told to try again (`429`) until the window has passed.
 
 For production multi-server deployments, implement the `RateLimiter` interface with a Redis-backed store, including its optional `consume(key)` (check and count in one step, for example `INCR` then `EXPIRE`): without it, parallel guesses can all pass the check before any is counted.
 

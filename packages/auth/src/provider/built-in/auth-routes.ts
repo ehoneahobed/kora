@@ -1,4 +1,5 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { addressBucket } from '@korajs/core/internal'
 import { computePublicKeyThumbprint, verifyChallenge } from '../../device/device-identity'
 import type { TokenManager } from '../../tokens/token-manager'
 import type { AuthTokens, TokenPayload } from '../../types'
@@ -53,6 +54,12 @@ export class InMemoryChallengeStore implements ChallengeStore {
 	private readonly challenges = new Map<string, { deviceId: string; expiresAt: number }>()
 
 	async store(challenge: string, deviceId: string, expiresAt: number): Promise<void> {
+		// Stored in order of expiry, so abandoned ones are at the front.
+		const now = Date.now()
+		for (const [earlier, entry] of this.challenges) {
+			if (now <= entry.expiresAt) break
+			this.challenges.delete(earlier)
+		}
 		this.challenges.set(challenge, { deviceId, expiresAt })
 	}
 
@@ -123,56 +130,153 @@ export interface RateLimiter {
 	consume?(key: string): Promise<boolean>
 }
 
+/** Most accounts, and most addresses, the in-memory limiter tracks one by one. */
+const MAX_LIMITED_KEYS = 50_000
+/** Shared budgets for the accounts that arrive while it is full. */
+const OVERFLOW_BUDGETS = 1024
+
+/**
+ * The limiter key of a client address for one action. An IPv6 address counts as its /64: one
+ * subscriber holds the whole range.
+ */
+export function addressKey(action: string, ip: string): string {
+	return `${action}:ip:${addressBucket(ip)}`
+}
+
+/** Written by {@link addressKey}. An account's key never matches: its second part is `account`. */
+const ADDRESS_KEY = /^[a-z-]+:ip:/
+
+/** Attempts per key, ordered by last attempt, oldest first: what has expired is at the front. */
+class AttemptTable<K> {
+	private readonly attempts = new Map<K, number[]>()
+
+	constructor(
+		private readonly maxAttempts: number,
+		private readonly windowMs: number,
+	) {}
+
+	get size(): number {
+		return this.attempts.size
+	}
+
+	/** The attempts of `key` in the window, or undefined when none is known. */
+	recent(key: K, now: number): number[] | undefined {
+		for (const [oldest, attempts] of this.attempts) {
+			if (now - (attempts.at(-1) ?? 0) < this.windowMs) break
+			this.attempts.delete(oldest)
+		}
+		return this.attempts.get(key)?.filter((at) => now - at < this.windowMs)
+	}
+
+	has(key: K): boolean {
+		return this.attempts.has(key)
+	}
+
+	set(key: K, attempts: number[]): void {
+		this.attempts.delete(key)
+		// The latest `maxAttempts` decide the limit; older ones change nothing.
+		this.attempts.set(key, attempts.slice(-Math.max(1, this.maxAttempts)))
+	}
+
+	delete(key: K): void {
+		this.attempts.delete(key)
+	}
+
+	dropOldest(): void {
+		for (const oldest of this.attempts.keys()) {
+			this.attempts.delete(oldest)
+			return
+		}
+	}
+}
+
 /**
  * In-memory sliding window rate limiter.
  * Suitable for development and single-server deployments.
  * Use Redis-based rate limiting for multi-server production deployments.
+ *
+ * Its memory is bounded: a key is forgotten once its window has passed, and at most `maxKeys`
+ * accounts and as many client addresses are tracked one by one, apart from each other. Past
+ * that, the address seen longest ago makes room (whoever holds that many addresses is not held
+ * back by a limit per address), while an account never does: one not seen before counts against
+ * one of 1,024 budgets it shares with others, so no flood buys more guesses at an account.
  */
 export class InMemoryRateLimiter implements RateLimiter {
-	private readonly attempts = new Map<string, number[]>()
+	private readonly addresses: AttemptTable<string>
+	/** Every key that is not an address: accounts, and what an app limits itself. */
+	private readonly accounts: AttemptTable<string>
+	private readonly overflow: AttemptTable<number>
+	/** Which accounts share a budget differs per process, so it cannot be aimed at someone. */
+	private readonly overflowSalt = randomBytes(16)
 	private readonly maxAttempts: number
-	private readonly windowMs: number
+	private readonly maxKeys: number
 
 	/**
 	 * @param maxAttempts - Maximum number of attempts within the time window (default: 10)
 	 * @param windowMs - Time window in milliseconds (default: 60,000 = 1 minute)
+	 * @param maxKeys - Accounts, and addresses, tracked one by one in a window (default: 50,000)
 	 */
-	constructor(maxAttempts = 10, windowMs = 60_000) {
+	constructor(maxAttempts = 10, windowMs = 60_000, maxKeys = MAX_LIMITED_KEYS) {
 		this.maxAttempts = maxAttempts
-		this.windowMs = windowMs
+		this.maxKeys = maxKeys
+		this.addresses = new AttemptTable(maxAttempts, windowMs)
+		this.accounts = new AttemptTable(maxAttempts, windowMs)
+		this.overflow = new AttemptTable(maxAttempts, windowMs)
 	}
 
 	async isAllowed(key: string): Promise<boolean> {
-		const now = Date.now()
-		const attempts = this.attempts.get(key) ?? []
-		const recentAttempts = attempts.filter((t) => now - t < this.windowMs)
-		return recentAttempts.length < this.maxAttempts
+		return this.recent(key, Date.now()).length < this.maxAttempts
 	}
 
 	async record(key: string): Promise<void> {
 		const now = Date.now()
-		const attempts = this.attempts.get(key) ?? []
-		// Keep only recent attempts to bound memory
-		const recentAttempts = attempts.filter((t) => now - t < this.windowMs)
-		recentAttempts.push(now)
-		this.attempts.set(key, recentAttempts)
+		this.add(key, [...this.recent(key, now), now])
 	}
 
 	async reset(key: string): Promise<void> {
-		this.attempts.delete(key)
+		// A shared budget stays as it is: it holds other accounts' attempts too.
+		this.tableOf(key).delete(key)
 	}
 
 	async consume(key: string): Promise<boolean> {
 		// No await between the check and the record: concurrent calls cannot both pass.
 		const now = Date.now()
-		const recent = (this.attempts.get(key) ?? []).filter((t) => now - t < this.windowMs)
-		if (recent.length >= this.maxAttempts) {
-			this.attempts.set(key, recent)
-			return false
-		}
-		recent.push(now)
-		this.attempts.set(key, recent)
+		const recent = this.recent(key, now)
+		if (recent.length >= this.maxAttempts) return false
+		this.add(key, [...recent, now])
 		return true
+	}
+
+	private tableOf(key: string): AttemptTable<string> {
+		return ADDRESS_KEY.test(key) ? this.addresses : this.accounts
+	}
+
+	/**
+	 * The attempts that count for `key` now. An account without its own entry has those of the
+	 * budget it would share: it may have been counted there while there was no room.
+	 */
+	private recent(key: string, now: number): number[] {
+		const table = this.tableOf(key)
+		const own = table.recent(key, now)
+		if (own || table === this.addresses || this.overflow.size === 0) return own ?? []
+		return this.overflow.recent(this.overflowBudget(key), now) ?? []
+	}
+
+	private add(key: string, attempts: number[]): void {
+		const table = this.tableOf(key)
+		if (!table.has(key) && table.size >= this.maxKeys) {
+			if (table === this.accounts) {
+				this.overflow.set(this.overflowBudget(key), attempts)
+				return
+			}
+			table.dropOldest()
+		}
+		table.set(key, attempts)
+	}
+
+	private overflowBudget(key: string): number {
+		const digest = createHash('sha256').update(this.overflowSalt).update(key).digest()
+		return digest.readUInt32BE(0) % OVERFLOW_BUDGETS
 	}
 }
 
@@ -331,6 +435,9 @@ const MAX_PASSWORD_LENGTH = 128
 /** Maximum length for user/device name fields. */
 const MAX_NAME_LENGTH = 200
 
+/** The longest address email allows (RFC 5321); sign-up accepts no longer one. */
+const MAX_EMAIL_LENGTH = 254
+
 /** Challenge validity window in milliseconds (60 seconds). */
 const CHALLENGE_TTL_MS = 60_000
 
@@ -346,7 +453,7 @@ function isValidEmail(email: string): boolean {
 	// `undefined` at runtime despite the `string` type, and `.length` would
 	// throw, crashing the request (and, since httpRoutes handlers aren't
 	// wrapped in a try/catch further up, potentially the whole process).
-	if (typeof email !== 'string' || email.length === 0 || email.length > 254) {
+	if (typeof email !== 'string' || email.length === 0 || email.length > MAX_EMAIL_LENGTH) {
 		return false
 	}
 	const atIndex = email.indexOf('@')
@@ -847,7 +954,7 @@ export class BuiltInAuthRoutes {
 		clientIp?: string,
 	): Promise<AuthRouteResponse<{ user: AuthUser; tokens: AuthTokens }>> {
 		// Rate limiting
-		const rateLimitKey = clientIp ?? 'global'
+		const rateLimitKey = clientIp ? addressKey('signup', clientIp) : 'global'
 		if (!(await this.rateLimiter.isAllowed(rateLimitKey))) {
 			return {
 				status: 429,
@@ -988,12 +1095,21 @@ export class BuiltInAuthRoutes {
 			}
 		}
 
+		// No account has a longer address, and the limiter would keep it as a key.
+		const email = body.email.trim().toLowerCase()
+		if (email.length > MAX_EMAIL_LENGTH) {
+			return {
+				status: 400,
+				body: { error: `An email address has at most ${MAX_EMAIL_LENGTH} characters.` },
+			}
+		}
+
 		// Two independent limits (AUTH-9): one per account, so rotating source IPs
 		// cannot buy unlimited guesses against one user, and one per client IP, so
 		// one client cannot spray many accounts. The IP must come from a trusted
 		// source (the socket, or a configured proxy hop), never a raw header.
-		const accountKey = `signin:account:${body.email.trim().toLowerCase()}`
-		const ipKey = clientIp ? `signin:ip:${clientIp}` : null
+		const accountKey = `signin:account:${email}`
+		const ipKey = clientIp ? addressKey('signin', clientIp) : null
 		// Checked and counted in one step per key, so parallel guesses cannot all pass. The
 		// caller's own IP first: a client over its limit cannot use up an account's budget.
 		if (

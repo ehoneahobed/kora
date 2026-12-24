@@ -27,6 +27,7 @@ import {
 	type MfaVerifier,
 	type RateLimiter,
 	type SignInResult,
+	addressKey,
 } from './auth-routes'
 import { type EmailVerificationConfig, EmailVerificationManager } from './email-verification'
 import { hashPassword } from './password-hash'
@@ -964,7 +965,7 @@ async function handlePasswordRequest(
 		if (!manager) return notFound()
 		// Per client IP when it is known (as sign-in): one shared bucket would let anyone
 		// block everyone.
-		if (ip && !(await routes.takeAttempt(`password-forgot:ip:${ip}`))) return limited
+		if (ip && !(await routes.takeAttempt(addressKey('password-forgot', ip)))) return limited
 		// In the background, and the same answer whatever happens: neither the response nor
 		// its timing tells whether the address has an account.
 		inBackground(request, manager.request(body.email), 'the password reset request failed:')
@@ -974,7 +975,7 @@ async function handlePasswordRequest(
 		if (!manager) return notFound()
 		// Per client IP when it is known (as sign-in): one shared bucket would let anyone
 		// block everyone.
-		if (ip && !(await routes.takeAttempt(`password-reset:ip:${ip}`))) return limited
+		if (ip && !(await routes.takeAttempt(addressKey('password-reset', ip)))) return limited
 		const reset = await manager.reset(body.token, body.password)
 		if (!reset.ok) return failure(reset.code)
 		return {

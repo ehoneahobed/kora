@@ -1,4 +1,4 @@
-import { hashBlob, isBlobRef } from '@korajs/core'
+import { KoraError, hashBlob, isBlobRef } from '@korajs/core'
 import {
 	type ScopeMap,
 	recordMatchesScopes,
@@ -13,13 +13,33 @@ export const DEFAULT_BLOB_ACCESS_CACHE_TTL_MS = 5_000
 const DEFAULT_MAX_SCOPE_SETS = 10_000
 /** Most chunk lists remembered from manifests. */
 const MAX_KNOWN_MANIFESTS = 10_000
+/** Most manifests remembered as unreadable. */
+const MAX_FAILED_MANIFESTS = 10_000
 /** Most blob owners remembered when the store cannot persist them. */
 const MAX_MEMORY_BLOB_OWNERS = 100_000
 const HEX_HASH = /^[0-9a-f]{64}$/
 
+/**
+ * A manifest a decision depends on could not be read, so nothing is decided. The message says
+ * only that: it can reach a device, and what the blob store reported (`cause`) names servers,
+ * buckets and paths.
+ */
+export class BlobManifestUnreadableError extends KoraError {
+	constructor(cause: unknown) {
+		super(
+			"A file's manifest could not be read from the blob store. Try again; the server's log names the manifest.",
+			'BLOB_MANIFEST_UNREADABLE',
+		)
+		this.name = 'BlobManifestUnreadableError'
+		;(this as { cause?: unknown }).cause = cause
+	}
+}
+
 interface ScopeEntry {
 	/** Blob and manifest hashes referenced by live records in the scope. */
 	direct: Set<string>
+	/** Referenced manifests whose chunk lists could not be read: see {@link BlobAccessIndex.isReferenced}. */
+	unread: string[]
 	builtAtMs: number
 	/** The invalidation generations this set was built against. */
 	stamp: GenerationStamp
@@ -86,10 +106,15 @@ export class BlobAccessIndex {
 	/** Rebuilds in progress per scope key, shared by concurrent lookups (RT-17). */
 	private readonly inflight = new Map<
 		string,
-		{ promise: Promise<Set<string>>; stamp: GenerationStamp }
+		{ promise: Promise<ScopeEntry>; stamp: GenerationStamp }
 	>()
 	/** manifestHash -> chunk hashes it lists (only from bytes verified against the hash). */
 	private readonly manifestChunks = new Map<string, string[]>()
+	/**
+	 * Manifests whose last read failed, longest ago first. They are read after the others, in
+	 * this order, whichever scope asks: a few that stay unreadable never hide a readable one.
+	 */
+	private readonly failedManifests = new Set<string>()
 	/** chunkHash -> manifests listing it. */
 	private readonly chunkManifests = new Map<string, Set<string>>()
 	/** Ownership fallback for stores without blob-owner persistence. */
@@ -102,6 +127,7 @@ export class BlobAccessIndex {
 		private readonly resolveBlobChunk: ResolveBlobChunk | null,
 		private readonly ttlMs: number = DEFAULT_BLOB_ACCESS_CACHE_TTL_MS,
 		private readonly maxScopeSets: number = DEFAULT_MAX_SCOPE_SETS,
+		private readonly onUnreadableManifest?: (manifestHash: string, error: unknown) => void,
 	) {}
 
 	/**
@@ -134,12 +160,26 @@ export class BlobAccessIndex {
 	/**
 	 * True when a live record inside `scopes` references `hash`.
 	 *
+	 * Throws when that cannot be told: a manifest a record references could not be read, and
+	 * `hash` may be a chunk it lists. The read is tried again on the next question.
+	 *
 	 * @param scopes - The session's download scope, or undefined for unscoped
 	 * @param hash - The requested content hash
 	 */
 	async isReferenced(scopes: ScopeMap | undefined, hash: string): Promise<boolean> {
 		if (!HEX_HASH.test(hash)) return false
-		const direct = await this.directHashes(scopes)
+		const entry = await this.scopeEntry(scopes)
+		if (await this.reachable(entry.direct, hash)) return true
+		if (entry.unread.length === 0) return false
+		const { unread, failure } = await this.loadManifests(entry.unread)
+		entry.unread = unread
+		if (await this.reachable(entry.direct, hash)) return true
+		if (!failure) return false
+		this.onUnreadableManifest?.(failure.hash, failure.error)
+		throw new BlobManifestUnreadableError(failure.error)
+	}
+
+	private async reachable(direct: ReadonlySet<string>, hash: string): Promise<boolean> {
 		if (direct.has(hash)) return true
 		const manifests = this.chunkManifests.get(hash)
 		if (!manifests) return false
@@ -191,16 +231,18 @@ export class BlobAccessIndex {
 		const { hash, scopes, owner } = request
 		if (!HEX_HASH.test(hash)) return false
 		if (request.alreadyReferenced?.has(hash)) return true
-		if (await this.isReferenced(scopes, hash)) return true
+		// Owners first: a writer that pushed the bytes needs no manifest read.
 		const owners = (await this.ownersOf([hash])).get(hash) ?? []
 		if (owners.includes(owner)) return true
+		if (await this.isReferenced(scopes, hash)) return true
 		if (owners.length > 0) return false
-		if (scopes !== undefined && (await this.isReferenced(undefined, hash))) return false
 		// With a central store a bare reference never claims a hash (RT-25): the writer
 		// must push the bytes first (the client's outbound preparer does), so a guessed
 		// hash cannot be pre-claimed to read content another tenant uploads later, and
-		// the answer is the same whether or not someone else holds the content.
+		// the answer is the same whether or not someone else holds the content. Nobody else's
+		// records are looked at: a file of theirs that cannot be read is not this writer's.
 		if (this.resolveBlobChunk) return false
+		if (scopes !== undefined && (await this.isReferenced(undefined, hash))) return false
 		return this.claim(hash, owner)
 	}
 
@@ -295,7 +337,7 @@ export class BlobAccessIndex {
 		return result
 	}
 
-	private async directHashes(scopes: ScopeMap | undefined): Promise<Set<string>> {
+	private async scopeEntry(scopes: ScopeMap | undefined): Promise<ScopeEntry> {
 		const partitionKey = scopes ? stableKey(scopes) : '*'
 		const collections = this.blobCollections(scopes)
 		const cached = this.byScope.get(partitionKey)
@@ -304,7 +346,7 @@ export class BlobAccessIndex {
 				// Most recently used last: the cap evicts from the front.
 				this.byScope.delete(partitionKey)
 				this.byScope.set(partitionKey, cached)
-				return cached.direct
+				return cached
 			}
 			this.byScope.delete(partitionKey)
 		}
@@ -312,17 +354,21 @@ export class BlobAccessIndex {
 		if (running && this.isCurrent(running.stamp)) return running.promise
 
 		const stamp = this.currentStamp(collections.map((c) => c.collection))
-		const promise = this.build(scopes, collections)
-		const entry = { promise, stamp }
-		this.inflight.set(partitionKey, entry)
+		const promise = this.build(scopes, collections).then(({ direct, unread }) => ({
+			direct,
+			unread,
+			builtAtMs: Date.now(),
+			stamp,
+		}))
+		const building = { promise, stamp }
+		this.inflight.set(partitionKey, building)
 		try {
-			const direct = await promise
+			const entry = await promise
 			// Only cache a set nothing invalidated while it was being built.
-			if (this.isCurrent(stamp))
-				this.remember(partitionKey, { direct, builtAtMs: Date.now(), stamp })
-			return direct
+			if (this.isCurrent(stamp)) this.remember(partitionKey, entry)
+			return entry
 		} finally {
-			if (this.inflight.get(partitionKey) === entry) this.inflight.delete(partitionKey)
+			if (this.inflight.get(partitionKey) === building) this.inflight.delete(partitionKey)
 		}
 	}
 
@@ -367,7 +413,7 @@ export class BlobAccessIndex {
 	private async build(
 		scopes: ScopeMap | undefined,
 		collections: Array<{ collection: string; fields: string[] }>,
-	): Promise<Set<string>> {
+	): Promise<{ direct: Set<string>; unread: string[] }> {
 		const direct = new Set<string>()
 		const manifests: string[] = []
 		for (const { collection, fields } of collections) {
@@ -385,25 +431,48 @@ export class BlobAccessIndex {
 				}
 			}
 		}
-		await this.loadManifests(manifests)
-		return direct
+		const { unread } = await this.loadManifests(manifests)
+		return { direct, unread }
 	}
 
-	/** Read unknown manifests from the central store, verifying them against their hash. */
-	private async loadManifests(manifestHashes: string[]): Promise<void> {
-		if (!this.resolveBlobChunk) return
-		for (const manifestHash of manifestHashes) {
-			if (this.manifestChunks.has(manifestHash)) continue
+	/**
+	 * Read unknown manifests from the central store, verifying them against their hash.
+	 * Stops at the first read that fails: when the store is down, the others would fail as well,
+	 * one timeout each. Those that failed before are read last (see `failedManifests`). Returns
+	 * what is left to read (not what the store does not hold).
+	 */
+	private async loadManifests(
+		manifestHashes: string[],
+	): Promise<{ unread: string[]; failure?: { hash: string; error: unknown } }> {
+		if (!this.resolveBlobChunk) return { unread: [] }
+		const wanted = new Set(manifestHashes.filter((hash) => !this.manifestChunks.has(hash)))
+		const order = [
+			...[...wanted].filter((hash) => !this.failedManifests.has(hash)),
+			...[...this.failedManifests].filter((hash) => wanted.has(hash)),
+		]
+		for (const [index, manifestHash] of order.entries()) {
 			let bytes: Uint8Array | null = null
 			try {
 				bytes = await this.resolveBlobChunk(manifestHash)
-			} catch {
-				bytes = null
+			} catch (error) {
+				this.rememberFailed(manifestHash)
+				return { unread: order.slice(index), failure: { hash: manifestHash, error } }
 			}
+			this.failedManifests.delete(manifestHash)
 			if (bytes === null) continue
 			if ((await hashBlob(bytes)) !== manifestHash) continue
 			this.observeVerifiedBytes(manifestHash, bytes)
 		}
+		return { unread: [] }
+	}
+
+	/** Behind the others that failed; past the cap, the one that failed longest ago is forgotten. */
+	private rememberFailed(manifestHash: string): void {
+		this.failedManifests.delete(manifestHash)
+		this.failedManifests.add(manifestHash)
+		if (this.failedManifests.size <= MAX_FAILED_MANIFESTS) return
+		const oldest = this.failedManifests.values().next().value
+		if (oldest !== undefined) this.failedManifests.delete(oldest)
 	}
 
 	private async ownersOf(hashes: string[]): Promise<Map<string, string[]>> {

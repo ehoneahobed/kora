@@ -46,6 +46,7 @@ import type { StoreInsights } from '../store/store-insights'
 import { HttpServerTransport } from '../transport/http-server-transport'
 import { CLOSE_CODE_SERVICE_RESTART, type ServerTransport } from '../transport/server-transport'
 import {
+	DEFAULT_MAX_HANDSHAKE_BYTES,
 	DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
 	DEFAULT_WS_MAX_BUFFERED_BYTES,
 	WsServerTransport,
@@ -274,6 +275,7 @@ export class KoraSyncServer {
 	private readonly maxYjsUpdatesPerMinute: number | undefined
 	private readonly maxYjsUpdateBytes: number | undefined
 	private readonly maxMessageBytes: number
+	private readonly maxHandshakeBytes: number
 	private readonly heartbeatIntervalMs: number
 	private readonly appHeartbeatIntervalMs: number
 	private readonly encryptionPolicy:
@@ -444,7 +446,20 @@ export class KoraSyncServer {
 		}
 		this.metrics.setSchemaVersion(this.schemaVersion)
 		this.blobLimits = config.blobLimits ?? {}
-		this.blobAccess = new BlobAccessIndex(this.store, config.resolveBlobChunk ?? null)
+		this.blobAccess = new BlobAccessIndex(
+			this.store,
+			config.resolveBlobChunk ?? null,
+			undefined,
+			undefined,
+			(manifestHash, error) =>
+				this.logger.log({
+					timestamp: Date.now(),
+					level: 'error',
+					event: 'blob.manifest_unreadable',
+					error: error instanceof Error ? error.message : String(error),
+					details: { manifestHash },
+				}),
+		)
 		this.encryptionKeys = new EncryptionKeyService(this.store)
 		this.blobChunkRelay = new BlobChunkRelay(
 			config.resolveBlobChunk,
@@ -475,6 +490,19 @@ export class KoraSyncServer {
 			config.httpSessionIdleTimeoutMs ?? DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS,
 		)
 		this.maxMessageBytes = config.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES
+		if (
+			config.maxHandshakeBytes !== undefined &&
+			(!Number.isSafeInteger(config.maxHandshakeBytes) || config.maxHandshakeBytes < 1)
+		) {
+			throw new SyncError('maxHandshakeBytes must be a positive integer', {
+				maxHandshakeBytes: config.maxHandshakeBytes,
+			})
+		}
+		this.maxHandshakeBytes = Math.min(
+			config.maxHandshakeBytes ?? DEFAULT_MAX_HANDSHAKE_BYTES,
+			// 0 is no limit to ws.
+			this.maxMessageBytes > 0 ? this.maxMessageBytes : Number.POSITIVE_INFINITY,
+		)
 		this.heartbeatIntervalMs = validateIntervalOption(
 			'heartbeatIntervalMs',
 			config.heartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
@@ -1778,8 +1806,25 @@ export class KoraSyncServer {
 				serializer: this.serializer,
 				heartbeatIntervalMs: this.heartbeatIntervalMs,
 				maxBufferedBytes: this.maxBufferedBytes,
+				maxHandshakeBytes: this.maxHandshakeBytes,
+				onHandshakeTooLarge: () => this.reportHandshakeTooLarge(),
 			}),
 		)
+	}
+
+	/** The client only sees its connection close: say why where an operator can read it. */
+	private reportHandshakeTooLarge(): void {
+		this.metrics.recordError()
+		this.logger.log({
+			timestamp: Date.now(),
+			level: 'warn',
+			event: 'session.handshake_too_large',
+			details: {
+				maxHandshakeBytes: this.maxHandshakeBytes,
+				message:
+					'A connection sent a message larger than maxHandshakeBytes before its handshake was accepted, and was closed. If it was one of your devices, raise maxHandshakeBytes.',
+			},
+		})
 	}
 
 	/**

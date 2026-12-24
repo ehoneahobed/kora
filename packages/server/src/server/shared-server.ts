@@ -22,6 +22,11 @@ import {
 	type ProductionServerConfig,
 	createProductionRuntime,
 } from './production-server'
+import {
+	type ResponseHeaders,
+	type ResponseHeadersConfig,
+	resolveResponseHeaders,
+} from './response-headers'
 import type { ProductionHttpRouteContext } from './route-context'
 import { InvalidServerConfigError } from './server-config-error'
 import { createStaticFileHandler } from './static-files'
@@ -80,6 +85,12 @@ export interface HostEntryConfig {
 	readonly staticDir: string
 	/** The answer to everything else while the runtime is unavailable. */
 	readonly unavailable: HostUnavailableAnswer
+	/**
+	 * Headers added to every HTTP answer on these hosts, as `ProductionServerConfig.responseHeaders`
+	 * (the same defaults: only pages of the same origin may frame the app). They belong to the
+	 * entry, not the runtime, since its files are served without one too.
+	 */
+	readonly responseHeaders?: ResponseHeadersConfig
 	/** What `start()` opens, or null to open it later with {@link HostRuntimeHandle.open}. */
 	readonly runtime: HostRuntimeConfig | null
 }
@@ -320,6 +331,7 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 			sendPlainAnswer(req, res, probeAnswer(req) ?? NOT_FOUND_ANSWER)
 			return
 		}
+		target.responseHeaders.apply(res)
 		const path = requestPathname(req.url)
 		if (
 			path === null ||
@@ -465,6 +477,7 @@ type Phase =
 
 class HostEntry implements HostRuntimeHandle {
 	private phase: Phase = { name: 'unavailable' }
+	readonly responseHeaders: ResponseHeaders
 	private readonly logger: Logger
 	private readonly unavailableAnswer: PlainAnswer
 	/** Of the runtime last opened: decides what an unavailable entry answers a browser with. */
@@ -476,6 +489,11 @@ class HostEntry implements HostRuntimeHandle {
 		private readonly environment: EntryEnvironment,
 	) {
 		this.last = config.runtime
+		this.responseHeaders = resolveResponseHeaders(
+			config.responseHeaders,
+			`responseHeaders of "${config.id}"`,
+			'createSharedServer',
+		)
 		const base = environment.logger
 		this.logger = { log: (entry) => base.log({ ...entry, runtime: config.id }) }
 		const { code, retryAfterSeconds } = config.unavailable
@@ -543,11 +561,13 @@ class HostEntry implements HostRuntimeHandle {
 		const { store, blobStore, syncOptions, ...options } = config
 		const lease = leaseStore(store)
 		const { trustProxy } = this.environment
+		const { staticDir, responseHeaders } = this.config
 		const runtime = createProductionRuntime(
 			{
 				...options,
 				store: lease.store,
-				staticDir: this.config.staticDir,
+				staticDir,
+				...(responseHeaders ? { responseHeaders } : {}),
 				blobStore: blobStore ?? false,
 				operationalAuth: { mode: 'disabled' },
 				syncOptions: { ...syncOptions, logger: syncOptions?.logger ?? this.logger },

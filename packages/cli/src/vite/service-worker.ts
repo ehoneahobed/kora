@@ -65,6 +65,7 @@ export interface KoraServiceWorkerOptions {
 	/**
 	 * A navigation waits this long for the network before the cached shell is served
 	 * (a captive portal or a stalled 2G link otherwise leaves a blank page). Defaults to 4000.
+	 * An answer of 431 or 5xx opens the cached shell at once; any other is passed on.
 	 */
 	navigationTimeoutMs?: number
 	/** File name of the generated worker, relative to the output directory. Defaults to `sw.js`. */
@@ -385,7 +386,8 @@ interface WorkerSourceInput {
  *     `<meta name="kora-shell">`) that is not byte-identical to one of this build's
  *     precached pages belongs to another build (a deploy happened): this build's copy of
  *     that page (or its shell) is served instead. Other documents (server-rendered pages,
- *     downloads) pass through. Offline or timed out: this build's copy or shell;
+ *     downloads) pass through. Offline, timed out, or answered 431 or 5xx (the server
+ *     cannot serve pages now): this build's copy or shell;
  *   - files this build precached: cache first (this build's bytes, the unhashed
  *     `sqlite3.wasm` and public files included, never a newer deploy's);
  *   - other content-hashed files, and the build's `lazy` files: cache first, stored the
@@ -653,6 +655,29 @@ async function sameBuildOrOwn(url, response) {
 	return (await ownPage(url)) || response
 }
 
+// A server that cannot serve pages right now (5xx), or finds this browser's headers too
+// large (431: every reload would send them again), is no better than no network. Any other
+// answer is about the page itself: a redirect, a sign-in, a missing page. So is one that
+// says it is a file to download. JSON says nothing: gateways, and Kora's own server, answer a
+// page they cannot serve with it.
+function cannotServe(response) {
+	if (response.status !== 431 && !(response.status >= 500)) return false
+	return !/^\\s*attachment/i.test((response.headers && response.headers.get('content-disposition')) || '')
+}
+
+// The page then opens as if nothing had failed: leave a trace of what the server said (no
+// query string, it can carry a token).
+function shellInstead(url, response) {
+	return ownPage(url).then(
+		(page) => {
+			if (!page) return response
+			console.warn('[kora] ' + url.pathname + ' answered ' + response.status + ': opened the saved app instead.')
+			return page
+		},
+		() => response,
+	)
+}
+
 function networkWithTimeout(request, ms) {
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => reject(new Error('timeout')), ms)
@@ -702,7 +727,8 @@ self.addEventListener('fetch', (event) => {
 	if (request.mode === 'navigate') {
 		event.respondWith(
 			networkWithTimeout(request, NAVIGATION_TIMEOUT_MS).then(
-				(response) => sameBuildOrOwn(url, response),
+				(response) =>
+					cannotServe(response) ? shellInstead(url, response) : sameBuildOrOwn(url, response),
 				() => ownPage(url).then((page) => page || unserved()),
 			),
 		)

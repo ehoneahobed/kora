@@ -45,7 +45,8 @@ Client                                      Server
 
 - **The handshake comes first.** The server refuses every other message until an authenticated
   handshake has completed (`HANDSHAKE_REQUIRED`), on WebSocket and HTTP long-poll. A connection
-  has `handshakeTimeoutMs` (default 10 s) to send it.
+  has `handshakeTimeoutMs` (default 10 s) to send it, in a message of at most
+  `maxHandshakeBytes` (default 1 MiB).
 - **Uploads (client to server)** are decided by version vectors: the client sends the operations
   of its own nodes that the server's vector does not cover, in causal order, in batches of
   `batchSize` (default 100; the server refuses batches over `maxOpsPerBatch`, default 1000, with

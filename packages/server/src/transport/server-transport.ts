@@ -50,6 +50,13 @@ export interface ServerTransport {
 	 * that cannot tell are treated as always drained.
 	 */
 	bufferedAmount?(): number
+
+	/**
+	 * The session is about to accept this client's handshake. A transport that holds
+	 * strangers to a smaller frame takes full-size ones from here on. Optional: called
+	 * once, before the response is sent, so the client's first upload is never refused.
+	 */
+	handshakeAccepted?(): void
 }
 
 /** WebSocket close code for a server that is going away and will be back ("service restart"). */
