@@ -260,6 +260,8 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 | `NOT_EXPIRED`, `DELIVERY_STREAM_INTERRUPTED` | | Internal: an expiry sweep found a membership extended meanwhile (it stays); a delivery pass stopped for a retransmission. | None. |
 | `SPACES_CONFIG_INVALID` | `SpacesConfigError` (`@korajs/spaces`) | `spacesCollections` got a configuration it cannot share safely. | See the message. |
 
+A shared server entry without a running runtime answers 503 with the `code` your app gave it in `unavailable`. Kora defines none of these; `MAINTENANCE` in the examples is only a sample.
+
 ### Spaces routes {#spaces}
 
 `@korajs/spaces` routes answer `{ error: { code, message } }` with one of: `INVALID_REQUEST`,
