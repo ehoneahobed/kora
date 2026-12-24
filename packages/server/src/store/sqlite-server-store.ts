@@ -234,6 +234,7 @@ import {
 	type FullResyncState,
 	type FullResyncTarget,
 	type WithheldRecord,
+	authorThroughKey,
 	fullResyncDoneKey,
 	fullResyncNodeKey,
 	fullResyncUserKey,
@@ -3197,6 +3198,47 @@ export class SqliteServerStore implements ServerStore {
 			)
 			return rows[0]?.user_id === userId
 		})
+	}
+
+	async reserveNodeForAuthor(nodeId: string): Promise<number> {
+		return this.track(async () => {
+			this.db.run(
+				sql`INSERT OR IGNORE INTO node_claims (node_id, user_id, claimed_at)
+					SELECT ${nodeId}, ${RELEASED_NODE_OWNER}, ${Date.now()}
+					WHERE NOT EXISTS (SELECT 1 FROM operations WHERE node_id = ${nodeId})`,
+			)
+			this.db.run(
+				sql`INSERT OR IGNORE INTO kora_server_meta (key, value)
+					SELECT ${authorThroughKey(nodeId)}, CAST(COALESCE(
+						(SELECT max_sequence_number FROM sync_state WHERE node_id = ${nodeId}), 0) AS TEXT)`,
+			)
+			return this.readAuthorThrough(nodeId) ?? 0
+		})
+	}
+
+	async getAuthorThrough(nodeId: string): Promise<number | null> {
+		return this.track(async () => this.readAuthorThrough(nodeId))
+	}
+
+	async advanceAuthorThrough(nodeId: string, sequence: number): Promise<void> {
+		return this.track(async () => {
+			const key = authorThroughKey(nodeId)
+			this.db.run(
+				sql`UPDATE kora_server_meta SET value = CAST(MAX(CAST(value AS INTEGER), ${sequence}) AS TEXT)
+					WHERE key = ${key}`,
+			)
+			this.db.run(
+				sql`DELETE FROM kora_server_meta WHERE key = ${key} AND CAST(value AS INTEGER) >= COALESCE(
+					(SELECT max_sequence_number FROM sync_state WHERE node_id = ${nodeId}), 0)`,
+			)
+		})
+	}
+
+	private readAuthorThrough(nodeId: string): number | null {
+		const rows = this.db.all<{ value: string }>(
+			sql`SELECT value FROM kora_server_meta WHERE key = ${authorThroughKey(nodeId)}`,
+		)
+		return rows[0] === undefined ? null : Number(rows[0].value)
 	}
 
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {

@@ -17,6 +17,7 @@ const SYNC_EVENT_TYPES = [
 	'sync:durability-degraded',
 	'sync:durability-restored',
 	'sync:local-node',
+	'sync:history-rebase',
 ] as const
 
 /**

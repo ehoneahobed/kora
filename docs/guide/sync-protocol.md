@@ -202,6 +202,9 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 | `handshake-response` | `acceptsDeviceStatus` | The server records device health; the client may send `device-status`. |
 | `handshake-response` | `authoritativeNodeIds` | The explicit authoritative node ids: legacy server ids (from before beta.13) and configured extras. Every `kora:server:` id is authoritative by its prefix whether listed or not. Clients keep the union of every id they learn and re-fold affected records when it grows. |
 | `handshake-response` | `revokedAuthoritativeNodeIds` | Explicit ids the deployment revoked (permanent): clients drop them for good and re-fold. |
+| `handshake` | `supportsHistoryEpoch`, `historyEpoch` | The client follows [history epochs](#history-epoch), and the one it last rebased onto. |
+| `handshake-response` | `historyEpoch` | Names the history the server holds. Sent only to a client that follows epochs, when the server declares one. |
+| `handshake-response` | `acceptsResuppliedHistory` | With `historyEpoch`: the server also takes back lost operations of other nodes. Absent, the client sends back only its own node's. |
 | `handshake` | `probeOperationIds` | At most 500 operation ids of a node the client's database retired (below): which does the server store? |
 | `handshake-response` | `operationProbe` | `{ stored }`: the asked ids the server stores. Absent when nothing was asked, the question was malformed or oversized, or the server predates it. |
 
@@ -243,6 +246,31 @@ No device may hand-shake with a `kora:` node id, the server's node id or any aut
 current, legacy or revoked (`INVALID_NODE_ID`, not retriable). A protocol-1 client is refused
 before authentication (`PROTOCOL_VERSION_UNSUPPORTED`, not retriable), and the server logs
 `session.protocol_refused` with its node id. Update that app to Kora 1.0.0-beta.13 or later.
+
+### History epoch
+
+A server may name the history its database holds (`historyEpoch`); the value changes when the
+database is replaced by another copy of itself (see
+[Name the history](/guide/backup-restore#name-the-history-historyepoch)). When a client that follows
+epochs reports another value, or none:
+
+1. The server ignores every position in the handshake and streams from delivery sequence 0. It
+   answers a non-empty `operation-batch` with the retriable error `REBASE_REQUIRED`.
+2. The client resets every view's watermark, stores the new epoch durably, and confirms it with an
+   `acknowledgment` of the handshake response that carries `historyEpoch`.
+3. The client sends `history-offer` messages: `offered` maps node ids to operation ids, at most 500
+   in all. Of its own nodes it offers what the earlier history had acknowledged, of others all it
+   holds. The server answers each with a `history-answer` (`offerId`, `missing`): the ids it neither
+   stores nor has decided on. With `retryAfterMs` the offer was over the rate limit and is repeated.
+4. The client sends the missing operations (other nodes' only if the handshake response set
+   `acceptsResuppliedHistory`) in `operation-batch` messages with `resupply: true`, in
+   timestamp order, waits for each acknowledgment, and offers them again until none is missing. Only
+   in such a batch does the server accept operations of another node. A refusal of one of those is
+   not remembered, so its author can still upload it.
+5. The client's own unacknowledged operations follow as usual.
+
+Steps 3 and 4 are repeated in the next session if they were interrupted. The new messages and fields
+are sent only between a client and a server that both know them.
 
 ## Operation fields
 

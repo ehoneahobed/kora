@@ -105,6 +105,10 @@ client's own operations the server still needs) and for local dedup.
   frontier but whose delivery anchor no longer matches the server's log was passed by writes
   made after a restore; it is resynced from 0 the same way. This needs no record of the restore,
   so database-level restores Kora never saw are covered too.
+- **History epochs.** The anchor is a heuristic: after a restore, the operation at the client's
+  position can be the same one by coincidence (its author re-uploaded it there). A server that
+  declares a `historyEpoch` settles it: a client that reports another epoch is streamed from 0
+  whatever its watermark and anchor say.
 - On session teardown, unacknowledged relays move to a server-level buffer keyed by client node
   id (deduplicated, bounded, expiring) and are re-relayed, re-filtered by scope, when that node's
   next session reaches streaming. With the watermark this is a latency optimization, not the
@@ -141,6 +145,8 @@ is the empty signature and is stored under the bare `_kora_meta` key.
   bad operation blocks later ones in that view.
 - A never-seen or evicted view back-fills from 0; for large datasets this costs a full scan of
   the server's log for that scope (deduplicated on the client).
+- Without a `historyEpoch`, a restore is recognized only by position and anchor, and only an
+  operation's author sends it again.
 - The client-to-server direction still relies on the version vector plus server
   acknowledgements, not on a delivery watermark.
 

@@ -89,6 +89,7 @@ export const ALL_EVENT_TYPES: readonly KoraEventType[] = [
 	'sync:delivery-gap',
 	'sync:delivery-stalled',
 	'sync:forged-duplicate',
+	'sync:history-rebase',
 	'sync:local-node',
 	'sync:node-id-rotated',
 	'sync:operation-rejected',

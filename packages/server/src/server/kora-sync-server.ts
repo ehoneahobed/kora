@@ -3,6 +3,7 @@ import type { BlobRef, KoraEventEmitter, Operation, OperationTransform } from '@
 import { KoraError, SyncError, generateUUIDv7, isBlobRef } from '@korajs/core'
 import { SimpleEventEmitter } from '@korajs/core/internal'
 import type { AwarenessUpdateMessage, MessageSerializer, YjsDocUpdateMessage } from '@korajs/sync'
+import { MAX_HISTORY_EPOCH_LENGTH } from '@korajs/sync'
 import {
 	HTTP_SYNC_SESSION_HEADER,
 	JsonMessageSerializer,
@@ -264,6 +265,8 @@ export class KoraSyncServer {
 	private readonly committedHooks: OperationsCommittedHooks
 	private readonly anonymousClaimTtlMs: number | undefined
 	private readonly maxOpsPerBatch: number | undefined
+	private readonly historyEpoch: string | undefined
+	private readonly acceptResuppliedUntil: number | undefined
 	private readonly maxScopePredicateValues: number | undefined
 	private readonly maxSyncQueries: number | undefined
 	private readonly maxQueuedMessages: number | undefined
@@ -532,6 +535,19 @@ export class KoraSyncServer {
 			})
 		}
 		this.maxOpsPerBatch = config.maxOpsPerBatch
+		if (
+			config.historyEpoch !== undefined &&
+			(typeof config.historyEpoch !== 'string' ||
+				config.historyEpoch.length === 0 ||
+				config.historyEpoch.length > MAX_HISTORY_EPOCH_LENGTH)
+		) {
+			throw new SyncError(
+				`historyEpoch must be a string of 1 to ${String(MAX_HISTORY_EPOCH_LENGTH)} characters`,
+				{ historyEpoch: config.historyEpoch },
+			)
+		}
+		this.historyEpoch = config.historyEpoch
+		this.acceptResuppliedUntil = resupplyDeadline(config)
 		if (
 			config.maxScopePredicateValues !== undefined &&
 			(!Number.isInteger(config.maxScopePredicateValues) || config.maxScopePredicateValues < 1)
@@ -1977,6 +1993,10 @@ export class KoraSyncServer {
 				? { maxBlobRequestsPerMinute: this.blobLimits.maxRequestsPerMinute }
 				: {}),
 			...(this.maxOpsPerBatch !== undefined ? { maxOpsPerBatch: this.maxOpsPerBatch } : {}),
+			...(this.historyEpoch !== undefined ? { historyEpoch: this.historyEpoch } : {}),
+			...(this.acceptResuppliedUntil !== undefined
+				? { acceptResuppliedUntil: this.acceptResuppliedUntil }
+				: {}),
 			...(this.maxScopePredicateValues !== undefined
 				? { maxScopePredicateValues: this.maxScopePredicateValues }
 				: {}),
@@ -2647,4 +2667,25 @@ function normalizeHttpBody(body: string | Uint8Array, contentType?: string): str
 	}
 
 	return body
+}
+
+/** When `acceptResuppliedHistory` ends, in ms. An endless or unsupported one is refused. */
+function resupplyDeadline(config: KoraSyncServerConfig): number | undefined {
+	const accept: unknown = config.acceptResuppliedHistory
+	if (accept === undefined) return undefined
+	const until =
+		typeof accept === 'object' && accept !== null && 'until' in accept ? accept.until : undefined
+	if (!(until instanceof Date) || Number.isNaN(until.getTime())) {
+		throw new SyncError(
+			'acceptResuppliedHistory must be { until: Date }: a time by which your devices have reconnected after the restore. Leave it out to take back only what each device wrote itself.',
+			{ acceptResuppliedHistory: accept },
+		)
+	}
+	const { store } = config
+	if (!store.reserveNodeForAuthor || !store.getAuthorThrough || !store.advanceAuthorThrough) {
+		throw new SyncError(
+			'acceptResuppliedHistory needs a store with reserveNodeForAuthor, getAuthorThrough and advanceAuthorThrough.',
+		)
+	}
+	return until.getTime()
 }

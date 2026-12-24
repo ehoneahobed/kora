@@ -8,6 +8,7 @@ export const LAST_ACKED_SERVER_VECTOR_META_KEY = 'last_acked_server_vector'
 export const DELTA_CURSOR_META_KEY = 'delta_cursor'
 export const DELIVERY_WATERMARK_META_KEY = 'delivery_watermark'
 export const NODE_TOKEN_META_KEY = 'sync_node_token'
+export const HISTORY_EPOCH_META_KEY = 'sync_history_epoch'
 export const AUTHORITATIVE_NODE_IDS_META_KEY = 'sync_authoritative_node_ids'
 
 /**
@@ -95,6 +96,38 @@ export async function saveLastAckedServerVector(
 		LAST_ACKED_SERVER_VECTOR_META_KEY,
 		serializeVersionVectorToMeta(vector),
 	])
+}
+
+/**
+ * Load the server history this database is in step with, as the sync layer saved it (JSON).
+ */
+export async function loadHistoryEpoch(adapter: StorageAdapter): Promise<string | null> {
+	const rows = await adapter.query<MetaRow>('SELECT value FROM _kora_meta WHERE key = ?', [
+		HISTORY_EPOCH_META_KEY,
+	])
+	return rows[0]?.value ?? null
+}
+
+export async function saveHistoryEpoch(adapter: StorageAdapter, record: string): Promise<void> {
+	await adapter.execute('INSERT OR REPLACE INTO _kora_meta (key, value) VALUES (?, ?)', [
+		HISTORY_EPOCH_META_KEY,
+		record,
+	])
+}
+
+/**
+ * Whether operations a replaced server lost are still being sent back from this database's log
+ * (`HistoryEpochRecord.recovering`). Until then the log may be their only copy.
+ */
+export async function isHistoryRecoveryPending(adapter: StorageAdapter): Promise<boolean> {
+	const saved = await loadHistoryEpoch(adapter)
+	if (saved === null) return false
+	try {
+		const record = JSON.parse(saved) as { recovering?: unknown } | null
+		return typeof record?.recovering === 'object' && record.recovering !== null
+	} catch {
+		return false
+	}
 }
 
 /**

@@ -83,6 +83,8 @@ A body over `maxRequestBodyBytes` (or `maxBackupBytes`) is answered `413` before
 | `maxConnections` | 10,000 | Concurrent sessions; one more gets a retriable `MAX_CONNECTIONS`. |
 | `maxMessageBytes` | 32 MiB | Largest WebSocket message. |
 | `maxOpsPerBatch` | 1000 | Largest upload batch (`BATCH_TOO_LARGE`). |
+| `historyEpoch` | none | Names the history in the database; change it when the database is replaced by an older copy ([Name the history](/guide/backup-restore#name-the-history-historyepoch)). |
+| `acceptResuppliedHistory` | none | With a `historyEpoch`: `{ until: Date }`, the time until which devices may also send back operations other devices wrote ([Take back other devices' writes](/guide/backup-restore#take-back-other-devices-writes)). |
 | `maxScopePredicateValues` | 100 | Most values in one `$in` grant predicate (`SCOPE_PREDICATE_LIMIT` above it). See [Large grants](#large-grants-the-in-value-limit). |
 | `maxSyncQueries` | 1000 | Most query views one handshake may carry (`SYNC_QUERIES_LIMIT` above it; a malformed list is `INVALID_SYNC_QUERIES`). The client collapses its views to whole collections past 500, so a legitimate app never reaches it. |
 | `maxQueuedMessages` | 10000 | Most messages a session holds received but not yet handled (it handles them one at a time). Until a handshake is accepted only 16 may wait. Above it the session closes with the retriable `INBOUND_QUEUE_FULL`. |

@@ -366,6 +366,12 @@ function sampleEvents(): Record<KoraEventType, KoraEvent> {
 			rebasedCount: 3,
 			maxSkewMs: 600_000,
 		},
+		'sync:history-rebase': {
+			type: 'sync:history-rebase',
+			phase: 'started',
+			epoch: 'epoch-2',
+			previousEpoch: 'epoch-1',
+		},
 		'sync:apply-failed': {
 			type: 'sync:apply-failed',
 			operationId: 'op-failed',

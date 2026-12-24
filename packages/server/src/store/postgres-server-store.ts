@@ -236,6 +236,7 @@ import {
 	type FullResyncState,
 	type FullResyncTarget,
 	type WithheldRecord,
+	authorThroughKey,
 	fullResyncDoneKey,
 	fullResyncNodeKey,
 	fullResyncUserKey,
@@ -3887,6 +3888,47 @@ export class PostgresServerStore implements ServerStore {
 			sql`SELECT user_id FROM node_claims WHERE node_id = ${nodeId} LIMIT 1`,
 		)) as unknown as { user_id: string }[]
 		return rows[0]?.user_id === userId
+	}
+
+	async reserveNodeForAuthor(nodeId: string): Promise<number> {
+		this.assertOpen()
+		await this.ready
+		await this.db.execute(
+			sql`INSERT INTO node_claims (node_id, user_id, claimed_at)
+				SELECT ${nodeId}, ${RELEASED_NODE_OWNER}, ${Date.now()}
+				WHERE NOT EXISTS (SELECT 1 FROM operations WHERE node_id = ${nodeId})
+				ON CONFLICT (node_id) DO NOTHING`,
+		)
+		await this.db.execute(
+			sql`INSERT INTO kora_server_meta (key, value)
+				SELECT ${authorThroughKey(nodeId)}, COALESCE(
+					(SELECT max_sequence_number FROM sync_state WHERE node_id = ${nodeId}), 0)::text
+				ON CONFLICT (key) DO NOTHING`,
+		)
+		return (await this.getAuthorThrough(nodeId)) ?? 0
+	}
+
+	async getAuthorThrough(nodeId: string): Promise<number | null> {
+		this.assertOpen()
+		await this.ready
+		const rows = (await this.db.execute(
+			sql`SELECT value FROM kora_server_meta WHERE key = ${authorThroughKey(nodeId)}`,
+		)) as unknown as { value: string }[]
+		return rows[0] === undefined ? null : Number(rows[0].value)
+	}
+
+	async advanceAuthorThrough(nodeId: string, sequence: number): Promise<void> {
+		this.assertOpen()
+		await this.ready
+		const key = authorThroughKey(nodeId)
+		await this.db.execute(
+			sql`UPDATE kora_server_meta SET value = GREATEST(value::bigint, ${sequence}::bigint)::text
+				WHERE key = ${key}`,
+		)
+		await this.db.execute(
+			sql`DELETE FROM kora_server_meta WHERE key = ${key} AND value::bigint >= COALESCE(
+				(SELECT max_sequence_number FROM sync_state WHERE node_id = ${nodeId}), 0)`,
+		)
 	}
 
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {

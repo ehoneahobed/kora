@@ -307,6 +307,31 @@ export interface KoraSyncServerConfig {
 	 */
 	maxOpsPerBatch?: number
 	/**
+	 * Names the history this server's database holds, as an opaque string of at most 256
+	 * characters. Give it a new value whenever the database is replaced by another copy of
+	 * itself, such as an older backup, and keep it otherwise: it must be the same on every
+	 * instance and across restarts. Store it outside the database it names.
+	 *
+	 * A device that last synced under another value receives everything again from the start and
+	 * sends back the operations the replacement lost, its own and those it had received from
+	 * other devices, before it uploads anything else. Until it confirmed the new value its
+	 * uploads are refused (`REBASE_REQUIRED`). Clients older than this option sync as they do
+	 * without it. Unset, nothing changes.
+	 */
+	historyEpoch?: string
+	/**
+	 * With a `historyEpoch`: until when a device may send back operations another device wrote.
+	 * Set it together with the new epoch after a restore, to a time by which your devices have
+	 * reconnected. Unset, the default, each device sends back only its own.
+	 *
+	 * Each operation is judged by the sending session's scopes, access rules and
+	 * `validateOperation`, and its content must match its id, but nothing proves who wrote it:
+	 * until then a signed-in user could store a write of their own under another device's node
+	 * id. That is why it always ends. Needs a store with `reserveNodeForAuthor`,
+	 * `getAuthorThrough` and `advanceAuthorThrough`, as the built-in ones have.
+	 */
+	acceptResuppliedHistory?: { until: Date }
+	/**
 	 * Most values one `$in` scope predicate may hold, in either direction. A grant
 	 * with more is refused at handshake with `SCOPE_PREDICATE_LIMIT`, so an auth
 	 * provider bug cannot hand one session an unbounded predicate that every delivery

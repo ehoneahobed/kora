@@ -28,6 +28,7 @@ describe('getEventCategory', () => {
 			'sync:node-id-rotated': 'sync',
 			'sync:local-node': 'sync',
 			'sync:clock-rebase': 'sync',
+			'sync:history-rebase': 'sync',
 			'sync:schema-mismatch': 'sync',
 			'sync:forged-duplicate': 'sync',
 			'server:commit-hook-failed': 'sync',
