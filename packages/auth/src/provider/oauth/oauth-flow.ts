@@ -57,6 +57,12 @@ export class InMemoryOAuthStateStore implements OAuthStateStore {
 	private readonly states = new Map<string, OAuthState>()
 
 	async store(state: OAuthState): Promise<void> {
+		// Stored in order of expiry, so sign-ins nobody finished are at the front.
+		const now = Date.now()
+		for (const [earlier, { expiresAt }] of this.states) {
+			if (now <= expiresAt) break
+			this.states.delete(earlier)
+		}
 		this.states.set(state.state, state)
 	}
 

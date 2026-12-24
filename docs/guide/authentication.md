@@ -1776,7 +1776,9 @@ To rotate: add the new secret at index 0, then remove the old secret after all t
 
 ### Rate Limiting
 
-The `InMemoryRateLimiter` implements a sliding-window rate limiter (default: 10 attempts per 60 seconds). Sign-in has two independent budgets: one per account (rotating source IPs cannot buy unlimited guesses against one user) and one per client IP (one client cannot spray many accounts). A successful sign-in clears that account's budget. Sign-in always runs the password KDF, also for unknown emails, so response time does not reveal whether an account exists. The client IP comes from the socket or from proxies listed in `trustProxy`, never from a raw header.
+The `InMemoryRateLimiter` implements a sliding-window rate limiter (default: 10 attempts per 60 seconds). Sign-in has two independent budgets: one per account (rotating source IPs cannot buy unlimited guesses against one user) and one per client IP (one client cannot spray many accounts). A successful sign-in clears that account's budget. Sign-in always runs the password KDF, also for unknown emails, so response time does not reveal whether an account exists. The client IP comes from the socket or from proxies listed in `trustProxy`, never from a raw header. An email over 254 characters is refused with `400` before anything is counted.
+
+The limiter's memory is bounded: a key is forgotten once its window has passed, and at most 50,000 keys (the third constructor argument) are tracked one by one. Beyond that, a key not seen before shares one of 1,024 budgets with others, so during such a flood a few people may be asked to try again within the minute, and nobody gets more attempts.
 
 For production multi-server deployments, implement the `RateLimiter` interface with a Redis-backed store, including its optional `consume(key)` (check and count in one step, for example `INCR` then `EXPIRE`): without it, parallel guesses can all pass the check before any is counted.
 
