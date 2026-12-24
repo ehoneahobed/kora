@@ -59,6 +59,7 @@ import type {
 	ServerStatus,
 	TerminateSessionsFilter,
 } from '../types'
+import { Deadline } from './deadline'
 import {
 	type CommitHookFailure,
 	type OperationsCommittedContext,
@@ -1554,7 +1555,10 @@ export class KoraSyncServer {
 		}
 		const { code, message } = this.refusal
 		this.clearBackgroundTimers()
-		const deadline = wait(options.timeoutMs)
+		const deadline = new Deadline(options.timeoutMs)
+		const cutShort = (): void => deadline.bringForward(0)
+		if (options.signal?.aborted) cutShort()
+		options.signal?.addEventListener('abort', cutShort, { once: true })
 		const unhandled = await Promise.all(
 			[...this.sessions.values()].map(async (session) => {
 				await Promise.race([session.finishReceived(), deadline.elapsed])
@@ -1563,6 +1567,7 @@ export class KoraSyncServer {
 				return left
 			}),
 		)
+		options.signal?.removeEventListener('abort', cutShort)
 		deadline.cancel()
 		const remaining = unhandled.reduce((sum, count) => sum + count, 0)
 		this.logger.log({
@@ -2553,19 +2558,12 @@ export class KoraSyncServer {
 export interface SyncDrainOptions {
 	/** The longest to wait for messages already received, in milliseconds. */
 	readonly timeoutMs: number
+	/** Ends the wait early when it aborts, for example because the process is told to stop. */
+	readonly signal?: AbortSignal
 	/** The error code refused clients are given. Defaults to `SERVER_DRAINING`. */
 	readonly code?: string
 	/** The message beside the code. */
 	readonly message?: string
-}
-
-/** A timer to race against: `elapsed` resolves after `ms`; `cancel` drops it. */
-function wait(ms: number): { readonly elapsed: Promise<void>; cancel(): void } {
-	let timer: ReturnType<typeof setTimeout> | undefined
-	const elapsed = new Promise<void>((resolve) => {
-		timer = setTimeout(resolve, ms)
-	})
-	return { elapsed, cancel: () => clearTimeout(timer) }
 }
 
 /** The identity an HTTP session is bound to (RT-2). */

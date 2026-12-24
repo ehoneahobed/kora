@@ -13,7 +13,7 @@
 import { defineSchema, t } from '@korajs/core'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { PostgresServerStore } from '../../src/store/postgres-server-store'
 
 const PG_URL = process.env.KORA_PG_TEST_URL
@@ -110,6 +110,58 @@ describe.skipIf(!PG_URL)('first open of a Postgres store with a pool of two', ()
 		expect(await indexes(client)).toHaveLength(2)
 		await store.close()
 	})
+
+	test('setting the schema again does not wait for the index build of the first time', async () => {
+		const url = await newDatabase()
+		const first = new PostgresServerStore(drizzle(connect(url)))
+		await first.setSchema(schema)
+		await first.close()
+		const other = connect(url, 1)
+		await other`DROP INDEX idx_collection_delivery`
+		await other`BEGIN ISOLATION LEVEL REPEATABLE READ`
+		await other`SELECT count(*) FROM operations`
+
+		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {})
+		const client = connect(url)
+		const store = new PostgresServerStore(drizzle(client))
+		await store.setSchema(schema)
+		const observer = connect(url, 1)
+		const building = () =>
+			vi.waitFor(async () => {
+				const rows = await observer`SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'
+					AND wait_event_type = 'Lock' AND query ILIKE '%index concurrently%delivery%'`
+				expect(rows).toHaveLength(1)
+			}, 10_000)
+		// Twice: the second time what is interrupted is the removal of the unfinished index.
+		const outcomes: unknown[] = []
+		for (let round = 0; round < 2; round++) {
+			await building()
+			outcomes.push(await withDeadline(store.setSchema(schema), 5_000))
+		}
+		// A setup that is refused leaves the build going as well.
+		await building()
+		const seam = store.schemaSetupHooks
+		seam.afterLock = async () => {
+			throw new Error('refused')
+		}
+		outcomes.push(
+			await withDeadline(
+				store.setSchema(schema).catch((error: unknown) => (error as Error).message),
+				5_000,
+			),
+		)
+		seam.afterLock = undefined
+		await other`ROLLBACK`
+		expect(outcomes).toEqual([undefined, undefined, 'refused'])
+
+		// The interrupted build starts over, and finishes once nothing holds it back.
+		await store.whenDeliveryIndexIdle()
+		expect(await indexes(client)).toHaveLength(2)
+		expect(warned).not.toHaveBeenCalled()
+		warned.mockRestore()
+		await store.close()
+	}, 40_000)
 
 	test('two instances opening the same new database both come up, every time', async () => {
 		for (let round = 0; round < 15; round++) {

@@ -323,7 +323,9 @@ are answered. Then each device gets a retriable error with your `code` and its s
 it keeps its unsent changes and reconnects with backoff. `remaining` counts what was still under way
 when the time was up. A device never lost it: a write that was not acknowledged is sent again.
 
-`close` cuts off what is left and stops the runtime. Afterwards nothing of it calls the store: a route
+`close` cuts off what is left, a drain still running included, and stops the runtime. In the same way
+`shared.stop({ timeoutMs })` ends a longer drain within its own limit, so a process told to exit does not
+wait for one entry's maintenance. Afterwards nothing of it calls the store: a route
 handler still running gets `RUNTIME_CLOSED`. The server never closes the store, because it did not open
 it, and a store does its own background maintenance until you close it. Both calls are bounded even when
 the database does not answer (`close` waits at most 5 s for calls already made).

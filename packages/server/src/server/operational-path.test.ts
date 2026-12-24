@@ -19,6 +19,11 @@ describe('isOperationalPath', () => {
 		'\\__kora\\status',
 		'/%5C__kora',
 		'/__KORA/Status',
+		'/%5f_kora/%zz',
+		'/%5F_kora/status%ff',
+		'/%5f_kora/%',
+		'/%255f_kora/%zz',
+		'/%zz/../%5f_kora',
 	])('%s is operational', (path) => {
 		expect(isOperationalPath(path)).toBe(true)
 	})
@@ -32,6 +37,9 @@ describe('isOperationalPath', () => {
 		'/kora-sync',
 		'/%',
 		'/%E0%A4%A',
+		'/%5f_kora%ff/status',
+		'/%zz/%5f_kora',
+		'/caf%C3%A9',
 	])('%s is not', (path) => {
 		expect(isOperationalPath(path)).toBe(false)
 	})
@@ -40,5 +48,11 @@ describe('isOperationalPath', () => {
 		expect(targetsOperational('//__kora/status', '/status')).toBe(true)
 		expect(targetsOperational('/app?next=/__kora', '/app')).toBe(false)
 		expect(targetsOperational(undefined, '/app')).toBe(false)
+	})
+
+	test('a target that does not parse as a URL is still read', () => {
+		expect(targetsOperational('http://[/__kora/status', null)).toBe(true)
+		expect(targetsOperational('//[/../__kora', null)).toBe(true)
+		expect(targetsOperational('http://[/app', null)).toBe(false)
 	})
 })

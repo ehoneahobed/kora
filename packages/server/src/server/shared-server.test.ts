@@ -289,6 +289,26 @@ describe('health, readiness and operational paths', () => {
 		expect((await request(port, OPS, '/app.js')).status).toBe(404)
 	})
 
+	test('an invalid escape later in the path does not hide /__kora', async () => {
+		const { port } = await redAndBlue()
+		for (const target of [
+			'/%5f_kora/%zz',
+			'/%5F_kora/status%ff',
+			`http://${RED}/%5f_kora/%`,
+			'/%255f_kora/%zz',
+		]) {
+			const reply = await rawRequest(port, [
+				`GET ${target} HTTP/1.1`,
+				`Host: ${RED}`,
+				'Accept: text/html',
+			])
+			expect({ target, line: reply.split('\r\n')[0] }).toEqual({
+				target,
+				line: 'HTTP/1.1 404 Not Found',
+			})
+		}
+	})
+
 	test('neither health, readiness nor /__kora exists on an entry, served or not', async () => {
 		for (const [name, value] of Object.entries(HOST_TOKENS)) vi.stubEnv(name, value)
 		const { port, server } = await redAndBlue()
@@ -567,6 +587,69 @@ describe('draining and closing one runtime', () => {
 		await vi.waitFor(() => expect(late).not.toBeNull())
 		expect(await late).toMatchObject({ code: 'RUNTIME_CLOSED' })
 		expect(reads).not.toHaveBeenCalled()
+	})
+
+	describe('a long drain is cut short by', () => {
+		/** An entry with a request and a sync message under way that never end. */
+		async function stuck() {
+			const slow = await slowStore('red')
+			const requested = gate()
+			const { port, server } = await start([
+				entry('red', {
+					store: slow.store,
+					httpRoutes: [
+						{
+							path: '/api/stuck',
+							handle: async () => {
+								requested.open()
+								await new Promise(() => {})
+								return { status: 200 }
+							},
+						},
+					],
+				}),
+			])
+			const device = await connect(port, 'red')
+			device.upload('stuck', createTestOperations(1, 'red-device'))
+			const reply = request(port, RED, '/api/stuck')
+			await Promise.all([slow.reached.wait, requested.wait])
+			const handle = server.runtime('red')
+			const drained = handle.drain({ timeoutMs: 60_000 })
+			// The store answers again as soon as the drain is over, so only the drain can be slow.
+			void drained.then(() => slow.hold.open())
+			return { server, handle, drained, reply }
+		}
+		const cut = { drained: false, remaining: 2 }
+
+		test('stop, within its own limit', async () => {
+			const { server, drained, reply } = await stuck()
+			await server.stop({ timeoutMs: 0 })
+			expect(await drained).toEqual(cut)
+			expect((await reply).status).toBe(503)
+		})
+
+		test('a second stop with a shorter limit', async () => {
+			const { server, drained } = await stuck()
+			const stopping = server.stop({ timeoutMs: 60_000 })
+			await server.stop({ timeoutMs: 0 })
+			await stopping
+			expect(await drained).toEqual(cut)
+		})
+
+		test('close', async () => {
+			const { handle, drained } = await stuck()
+			await handle.close()
+			expect(handle.state).toBe('unavailable')
+			expect(await drained).toEqual(cut)
+		})
+
+		test('another drain with a shorter limit; a longer one does not extend it', async () => {
+			const { handle, drained } = await stuck()
+			const shorter = handle.drain({ timeoutMs: 30 })
+			const longer = handle.drain({ timeoutMs: 90_000 })
+			expect(await Promise.all([drained, shorter, longer])).toEqual([cut, cut, cut])
+			await handle.close()
+		})
 	})
 
 	test('a client that never answers the close does not hold it up', async () => {

@@ -22,13 +22,11 @@ export function isOperationalPath(pathname: string): boolean {
 	for (let round = 0; ; round++) {
 		if (namesOperational(path)) return true
 		if (round >= MAX_DECODE_ROUNDS) return false
-		let decoded: string
-		try {
-			decoded = decodeURIComponent(path)
-		} catch {
-			// Not valid encoding: no handler decodes it either.
-			return false
-		}
+		// Only the ASCII escapes: they are all the name can be written with, and unlike
+		// decodeURIComponent this does not give up on the whole path for an invalid escape in it.
+		const decoded = path.replace(/%[0-7][0-9a-f]/gi, (encoded) =>
+			String.fromCharCode(Number.parseInt(encoded.slice(1), 16)),
+		)
 		if (decoded === path) return false
 		path = decoded
 	}
@@ -36,11 +34,30 @@ export function isOperationalPath(pathname: string): boolean {
 
 /**
  * {@link isOperationalPath} for a request: its parsed path, and its target as sent, which URL
- * parsing can read differently (`//__kora/status` parses as a host and `/status`).
+ * parsing can read differently (`//__kora/status` parses as a host and `/status`) or not at all.
+ *
+ * @param target - The request target as sent (`req.url`)
+ * @param pathname - Its {@link requestPathname}
  */
-export function targetsOperational(target: string | undefined, pathname: string): boolean {
-	if (isOperationalPath(pathname)) return true
-	return target?.startsWith('/') === true && isOperationalPath(target.split('?')[0] ?? '')
+export function targetsOperational(target: string | undefined, pathname: string | null): boolean {
+	if (pathname !== null && isOperationalPath(pathname)) return true
+	const sent = target?.split('?')[0] ?? ''
+	return isOperationalPath(sent.replace(ABSOLUTE_FORM_ORIGIN, ''))
+}
+
+/** What precedes the path in `GET http://host/path`. */
+const ABSOLUTE_FORM_ORIGIN = /^[a-z][a-z0-9+.-]*:\/\/[^/\\]*/i
+
+/**
+ * The path of a request target, whatever its Host header says. Null when the target cannot be
+ * parsed.
+ */
+export function requestPathname(target: string | undefined): string | null {
+	try {
+		return new URL(target || '/', 'http://host.invalid').pathname
+	} catch {
+		return null
+	}
 }
 
 function namesOperational(path: string): boolean {

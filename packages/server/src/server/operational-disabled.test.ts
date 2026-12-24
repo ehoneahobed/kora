@@ -220,6 +220,32 @@ describe("operationalAuth: { mode: 'disabled' }", () => {
 		}
 	})
 
+	test('a Host header that is empty or malformed changes nothing', async () => {
+		const base = await start({ operationalAuth: { mode: 'disabled' } })
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+		const upgrade = [
+			'Connection: Upgrade',
+			'Upgrade: websocket',
+			'Sec-WebSocket-Version: 13',
+			'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+		]
+		for (const host of ['a b', '[', '', 'ok.com']) {
+			for (const target of ['/__kora/status', '/%5f_kora/insights', 'http://[/__kora/status']) {
+				for (const extra of [[], upgrade]) {
+					const reply = await rawRequest(base, [
+						`GET ${target} HTTP/1.1`,
+						`Host: ${host}`,
+						...extra,
+					])
+					const asked = { host, target, upgrade: extra.length > 0 }
+					expect({ ...asked, status: statusOf(reply) }).toEqual({ ...asked, status: 404 })
+				}
+			}
+		}
+		expect(logged).not.toHaveBeenCalled()
+		logged.mockRestore()
+	})
+
 	test('a real upgrade to an operational path is answered 404 too', async () => {
 		const base = await start({ operationalAuth: { mode: 'disabled' } })
 		const status = await new Promise<number | undefined>((resolve) => {

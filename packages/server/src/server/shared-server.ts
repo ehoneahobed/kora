@@ -7,8 +7,9 @@ import { NoAuthProvider } from '../auth/no-auth'
 import { type Logger, createDefaultLogger } from '../logging/structured-logger'
 import type { ServerStore } from '../store/server-store'
 import { corsPreflightHeaders, corsResponseHeaders, createOriginPolicy } from './cross-origin'
+import { Deadline } from './deadline'
 import { type HostTable, createHostTable } from './host-table'
-import { targetsOperational } from './operational-path'
+import { requestPathname, targetsOperational } from './operational-path'
 import {
 	NOT_FOUND_ANSWER,
 	type PlainAnswer,
@@ -141,11 +142,12 @@ export interface HostRuntimeHandle {
 	/**
 	 * Refuse new requests, messages and connections with the entry's `unavailable` answer, close
 	 * the sync sockets with a retriable error, and wait for work under way, `timeoutMs` at most.
-	 * Then call {@link close}. Does nothing when there is no runtime.
+	 * Then call {@link close}. Does nothing when there is no runtime. Called again meanwhile, it
+	 * waits for the same drain, which then ends at the earlier of the two limits.
 	 */
 	drain(options: { readonly timeoutMs: number }): Promise<DrainResult>
 	/**
-	 * Stop the runtime. Work still under way is cut off. Once this resolves nothing of it calls
+	 * Stop the runtime. Work still under way is cut off, a drain in progress included. Once this resolves nothing of it calls
 	 * `store`, which may be closed, or used to open the entry again. Other entries are not affected.
 	 */
 	close(): Promise<void>
@@ -160,7 +162,10 @@ export interface SharedServer {
 	 * @returns The local URL
 	 */
 	start(): Promise<string>
-	/** Drain and close every runtime, then stop listening. Safe to call again. */
+	/**
+	 * Drain and close every runtime, then stop listening. A drain already in progress ends within
+	 * `timeoutMs` too. Safe to call again: a shorter limit brings the end forward.
+	 */
 	stop(options?: { readonly timeoutMs?: number }): Promise<void>
 	/**
 	 * The entry with this id.
@@ -286,7 +291,7 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 
 	function probeAnswer(req: IncomingMessage): PlainAnswer | null {
 		if (req.method !== 'GET' && req.method !== 'HEAD') return null
-		const path = pathnameOf(req)
+		const path = requestPathname(req.url)
 		if (path === '/health') return HEALTHY_ANSWER
 		if (path !== readinessPath) return null
 		if (stopping) return NOT_READY_ANSWER
@@ -315,7 +320,7 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 			sendPlainAnswer(req, res, probeAnswer(req) ?? NOT_FOUND_ANSWER)
 			return
 		}
-		const path = pathnameOf(req)
+		const path = requestPathname(req.url)
 		if (
 			path === null ||
 			path === '/health' ||
@@ -334,7 +339,7 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 			refuseUpgrade(socket, MISDIRECTED_ANSWER)
 			return
 		}
-		const path = pathnameOf(req)
+		const path = requestPathname(req.url)
 		if (target === 'platform' || path === null || targetsOperational(req.url, path)) {
 			refuseUpgrade(socket, NOT_FOUND_ANSWER)
 			return
@@ -405,9 +410,13 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 			)
 			return `http://localhost:${listeningPort}`
 		},
-		stop(options) {
-			stopped ??= stop(options?.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS)
-			return stopped
+		async stop(options) {
+			const timeoutMs = options?.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS
+			if (stopped) {
+				await Promise.all([...entries.values()].map((entry) => entry.drain({ timeoutMs })))
+			}
+			stopped ??= stop(timeoutMs)
+			await stopped
 		},
 		runtime(id) {
 			const entry = entries.get(id)
@@ -449,6 +458,7 @@ type Phase =
 	| {
 			readonly name: 'draining'
 			readonly open: OpenRuntime
+			readonly deadline: Deadline
 			readonly result: Promise<DrainResult>
 	  }
 	| { readonly name: 'closing'; readonly closed: Promise<void> }
@@ -561,11 +571,15 @@ class HostEntry implements HostRuntimeHandle {
 			)
 		}
 		if (this.phase.name === 'opening') await this.settleOpening()
-		if (this.phase.name === 'draining') return this.phase.result
+		if (this.phase.name === 'draining') {
+			this.phase.deadline.bringForward(timeoutMs)
+			return this.phase.result
+		}
 		if (this.phase.name !== 'serving') return { drained: true, remaining: 0 }
 		const { open } = this.phase
-		const result = this.finishWork(open, timeoutMs)
-		this.phase = { name: 'draining', open, result }
+		const deadline = new Deadline(timeoutMs)
+		const result = this.finishWork(open, deadline)
+		this.phase = { name: 'draining', open, deadline, result }
 		return result
 	}
 
@@ -574,7 +588,9 @@ class HostEntry implements HostRuntimeHandle {
 		const phase = this.phase
 		if (phase.name === 'closing') return phase.closed
 		if (phase.name !== 'serving' && phase.name !== 'draining') return
-		const drained = phase.name === 'draining' ? phase.result : this.finishWork(phase.open, 0)
+		if (phase.name === 'draining') phase.deadline.bringForward(0)
+		const drained =
+			phase.name === 'draining' ? phase.result : this.finishWork(phase.open, new Deadline(0))
 		const closed = this.shutDown(phase.open, drained)
 		this.phase = { name: 'closing', closed }
 		await closed
@@ -617,28 +633,27 @@ class HostEntry implements HostRuntimeHandle {
 		}
 	}
 
-	private async finishWork(open: OpenRuntime, timeoutMs: number): Promise<DrainResult> {
+	private async finishWork(open: OpenRuntime, deadline: Deadline): Promise<DrainResult> {
 		const { code } = this.config.unavailable
 		const [messages] = await Promise.all([
-			open.runtime.drain(timeoutMs, {
+			open.runtime.drain(deadline, {
 				code,
 				message: 'This server is unavailable for the moment. Unsent changes are kept.',
 			}),
-			this.requestsDone(open, timeoutMs),
+			this.requestsDone(open, deadline),
 		])
+		deadline.cancel()
 		const remaining = messages + open.requests.size
 		this.note('shared_server.runtime_drained', { remaining }, remaining > 0 ? 'warn' : 'info')
 		return { drained: remaining === 0, remaining }
 	}
 
-	private async requestsDone(open: OpenRuntime, timeoutMs: number): Promise<void> {
+	private async requestsDone(open: OpenRuntime, deadline: Deadline): Promise<void> {
 		if (open.requests.size === 0) return
-		let timer: ReturnType<typeof setTimeout> | undefined
-		await new Promise<void>((resolve) => {
+		const idle = new Promise<void>((resolve) => {
 			open.idle = resolve
-			timer = setTimeout(resolve, timeoutMs)
 		})
-		clearTimeout(timer)
+		await Promise.race([idle, deadline.elapsed])
 	}
 
 	private async shutDown(open: OpenRuntime, drained: Promise<DrainResult>): Promise<void> {
@@ -677,7 +692,7 @@ class HostEntry implements HostRuntimeHandle {
 	/** Files as ever, so the app opens; the entry's 503 for anything a runtime would answer. */
 	private answerUnavailable(req: IncomingMessage, res: ServerResponse): void {
 		const refuse = (): void => sendPlainAnswer(req, res, this.unavailableAnswer)
-		const path = pathnameOf(req) ?? '/'
+		const path = requestPathname(req.url) ?? '/'
 		const origin = req.headers.origin
 		if (createOriginPolicy(this.last?.allowedOrigins).allows(origin)) {
 			// A native app shell must be able to read why it is refused.
@@ -813,15 +828,6 @@ function validate(config: SharedServerConfig): void {
 				'a whole number of seconds',
 			)
 		}
-	}
-}
-
-/** The path of a request, read as the runtimes read it; null for a target with none. */
-function pathnameOf(req: IncomingMessage): string | null {
-	try {
-		return new URL(req.url || '/', 'http://host.invalid').pathname
-	} catch {
-		return null
 	}
 }
 

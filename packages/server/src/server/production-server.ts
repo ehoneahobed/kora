@@ -23,13 +23,14 @@ import type { StoreInsights } from '../store/store-insights'
 import type { WsWebSocket } from '../transport/ws-server-transport'
 import type { KoraSyncServerConfig } from '../types'
 import { corsPreflightHeaders, corsResponseHeaders, createOriginPolicy } from './cross-origin'
+import type { Deadline } from './deadline'
 import { withHostSettings } from './host-settings'
 import {
 	DEFAULT_MAX_MESSAGE_BYTES,
 	KoraSyncServer,
 	resolvePerMessageDeflate,
 } from './kora-sync-server'
-import { isOperationalPath, targetsOperational } from './operational-path'
+import { isOperationalPath, requestPathname, targetsOperational } from './operational-path'
 import { tokensMatch } from './operational-token'
 import type { OperationsCommittedHandler } from './operations-committed'
 import { NOT_FOUND_ANSWER, answerNotFound, refuseUpgrade } from './plain-answers'
@@ -416,8 +417,9 @@ export interface ProductionRuntime {
 	/**
 	 * Refuse new sync work with `refusal`, let the messages already received finish, end every
 	 * session and wait for its socket to close. Resolves with the messages still unhandled.
+	 * The deadline may be brought forward meanwhile.
 	 */
-	drain(timeoutMs: number, refusal: { code: string; message: string }): Promise<number>
+	drain(deadline: Deadline, refusal: { code: string; message: string }): Promise<number>
 	/** Stops the sweep and the sync server, and ends the dashboard feeds. */
 	stop(): Promise<void>
 	/** Cut the sync sockets whose client never answered the close. After `stop`. */
@@ -1048,13 +1050,14 @@ export function createProductionRuntime(
 		res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
 		res.setHeader('Cross-Origin-Embedder-Policy', crossOriginEmbedderPolicy)
 
-		const url = new URL(req.url || '/', `http://${req.headers.host}`)
 		// ── Operational endpoints switched off ───────────────────────
-		// Before CORS, routes and files: no spelling of /__kora gets another answer.
-		if (operationalDisabled && targetsOperational(req.url, url.pathname)) {
+		// Before CORS, routes and files, and before the Host header is read (a malformed one
+		// throws below): no spelling of /__kora gets another answer.
+		if (operationalDisabled && targetsOperational(req.url, requestPathname(req.url))) {
 			answerNotFound(req, res)
 			return
 		}
+		const url = new URL(req.url || '/', `http://${req.headers.host}`)
 
 		const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined
 		const crossOrigin = originPolicy.allows(origin) ? origin : null
@@ -1446,6 +1449,10 @@ export function createProductionRuntime(
 		socket: import('node:stream').Duplex,
 		head: Buffer,
 	): void {
+		if (operationalDisabled && targetsOperational(req.url, requestPathname(req.url))) {
+			refuseUpgrade(socket, NOT_FOUND_ANSWER)
+			return
+		}
 		// An upgrade listener runs outside the request handler's try/catch, so a
 		// malformed Host header (`new URL` throws) would crash the process.
 		let pathname: string
@@ -1466,18 +1473,17 @@ export function createProductionRuntime(
 					// already told the client and closed the socket.
 				}
 			})
-		} else if (operationalDisabled && targetsOperational(req.url, pathname)) {
-			refuseUpgrade(socket, NOT_FOUND_ANSWER)
 		} else {
 			socket.destroy()
 		}
 	}
 
 	async function drain(
-		timeoutMs: number,
+		deadline: Deadline,
 		refusal: { code: string; message: string },
 	): Promise<number> {
-		const { remaining } = await syncServer.drain({ timeoutMs, ...refusal })
+		const { timeoutMs, signal } = deadline
+		const { remaining } = await syncServer.drain({ timeoutMs, signal, ...refusal })
 		const open = [...(wss?.clients ?? [])]
 		if (open.length > 0) {
 			// The close frames are sent; a client that is really there answers at once.
@@ -1485,7 +1491,7 @@ export function createProductionRuntime(
 			await Promise.race([
 				Promise.all(open.map((ws) => new Promise<void>((resolve) => ws.once('close', resolve)))),
 				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, Math.min(timeoutMs, SOCKET_CLOSE_WAIT_MS))
+					timer = setTimeout(resolve, Math.min(deadline.timeoutMs, SOCKET_CLOSE_WAIT_MS))
 				}),
 			])
 			clearTimeout(timer)

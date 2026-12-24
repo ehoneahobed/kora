@@ -115,7 +115,8 @@ An entry's `runtime` (`HostRuntimeConfig`) takes `store`, `syncPath`, `syncOptio
 `routeBodyTimeoutMs`, `spaFallback`, `shellMeta`, `blobStore` (default `false`) and
 `blobGarbageCollection`, with their meaning in `createProductionServer`.
 
-The handle (`SharedServer`) has `start()` (resolves to the URL), `stop({ timeoutMs? })` (default 15 s)
+The handle (`SharedServer`) has `start()` (resolves to the URL), `stop({ timeoutMs? })` (default 15 s; also
+the limit for a drain already in progress, and a second call can shorten it)
 and `runtime(id)`, which returns a `HostRuntimeHandle`:
 
 | Member | Description |
@@ -123,8 +124,8 @@ and `runtime(id)`, which returns a `HostRuntimeHandle`:
 | `state` | `'unavailable'`, `'serving'` or `'draining'`. |
 | `kora`, `access` | As on `ProductionServer`; `null` unless serving. |
 | `open(runtime)` | Serves an unavailable entry. |
-| `drain({ timeoutMs })` | Refuses new work and waits for the work under way. Resolves to `{ drained, remaining }`. |
-| `close()` | Stops the runtime. Afterwards nothing of it calls the store, which the caller closes. |
+| `drain({ timeoutMs })` | Refuses new work and waits for the work under way. Resolves to `{ drained, remaining }`. Called again meanwhile, it waits for the same drain, which ends at the earlier limit. |
+| `close()` | Stops the runtime, cutting off work under way and any drain in progress. Afterwards nothing of it calls the store, which the caller closes. |
 
 A call that does not fit the state throws `SharedServerStateError` (`SHARED_SERVER_STATE`).
 
@@ -136,7 +137,7 @@ A call that does not fit the state throws `SharedServerStateError` (`SHARED_SERV
 | Method | Description |
 |--------|-------------|
 | `start(wsServerImpl?)` / `stop()` | Standalone WebSocket server on `port`. |
-| `drain({ timeoutMs, code?, message? })` | Before `stop()`: refuses new connections and messages, lets each session finish what it had received, then ends it with a retriable error (`SERVER_DRAINING` by default) and close code 1012. Resolves to `{ remaining }`, the messages still not handled when the time was up. |
+| `drain({ timeoutMs, signal?, code?, message? })` | Before `stop()`: refuses new connections and messages, lets each session finish what it had received, then ends it with a retriable error (`SERVER_DRAINING` by default) and close code 1012. Resolves to `{ remaining }`, the messages still not handled when the time was up. Aborting `signal` ends the wait early. |
 | `handleWebSocket(ws)` / `handleConnection(transport)` | Attach a connection from your own server. |
 | `handleHttpRequest(request)` | HTTP long-polling: map `method`, `body`, `contentType`, `ifNoneMatch`, `authorization` and the `x-kora-session` header (`sessionId`). The handshake response carries a server-issued session id; every request is authenticated and must match the session's user and device. Idle sessions close after `httpSessionIdleTimeoutMs` (2 minutes). |
 | `terminateSessions({ userId?, deviceId?, code? })` | Ends matching live sessions (`AUTH_REVOKED` by default); returns how many. |

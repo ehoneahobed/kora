@@ -418,6 +418,10 @@ export class PostgresServerStore implements ServerStore {
 	private deliveryBackfillAgain = false
 	/** The running background index build and backfill. */
 	private deliveryIndexBuild: Promise<void> | null = null
+	/** The running build was told to end (see interruptDeliveryIndexBuild). */
+	private deliveryIndexBuildInterrupted = false
+	/** Marks this instance's build statements, to tell them from another instance's. */
+	private readonly deliveryIndexBuildTag = `/* kora-index-build ${randomUUID()} */`
 	private deliveryBackfill: Promise<void> | null = null
 	private closed = false
 	/** Ends the start delay of the queued live-view backfill (see cancellableDelay). */
@@ -805,8 +809,14 @@ export class PostgresServerStore implements ServerStore {
 		// connections until every transaction that was open when it started has ended, the setup
 		// transaction included, while setup waits for the connection. With a pool of two that
 		// never ends, and Postgres sees no deadlock (the setup transaction is only idle).
-		while (this.deliveryIndexBuild) await this.deliveryIndexBuild
-		await this.withSchemaSetupLock(() => this.installSchemaLocked(schema, options, mutated))
+		const interrupted = await this.interruptDeliveryIndexBuild()
+		try {
+			await this.withSchemaSetupLock(() => this.installSchemaLocked(schema, options, mutated))
+		} catch (error) {
+			// The schema set before stays in force, and so does its need for the indexes.
+			if (interrupted) this.kickDeliveryIndexBuild()
+			throw error
+		}
 		this.kickDeliveryIndexBuild()
 		this.kickLiveViewBackfill()
 	}
@@ -818,8 +828,10 @@ export class PostgresServerStore implements ServerStore {
 	 */
 	private kickDeliveryIndexBuild(): void {
 		if (this.closed || this.deliveryIndexBuild || this.deliveryIndexesValid) return
+		this.deliveryIndexBuildInterrupted = false
 		this.deliveryIndexBuild = this.ensureDeliveryIndexes()
 			.catch((error: unknown) => {
+				if (this.deliveryIndexBuildInterrupted) return
 				console.warn(
 					`[kora] delivery index build failed; sessions read through the global scan until the next start: ${error instanceof Error ? error.message : String(error)}`,
 				)
@@ -827,6 +839,33 @@ export class PostgresServerStore implements ServerStore {
 			.finally(() => {
 				this.deliveryIndexBuild = null
 			})
+	}
+
+	/**
+	 * End the background index build now, for the caller to start it over. Left alone it can take
+	 * as long as the oldest transaction in the database (a dump, for example). The unfinished
+	 * index it leaves is invalid: the next build replaces it.
+	 *
+	 * @returns Whether a build was running
+	 */
+	private async interruptDeliveryIndexBuild(): Promise<boolean> {
+		if (!this.deliveryIndexBuild) return false
+		while (this.deliveryIndexBuild) {
+			this.deliveryIndexBuildInterrupted = true
+			// Repeated, because the build may be between two statements just now.
+			await this.db
+				.execute(
+					sql`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+						WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'
+						AND position(${this.deliveryIndexBuildTag} in query) > 0`,
+				)
+				.catch(() => undefined) // Not possible here: the build then ends by itself.
+			await Promise.race([
+				this.deliveryIndexBuild,
+				new Promise((resolve) => setTimeout(resolve, 50)),
+			])
+		}
+		return true
 	}
 
 	private async withSchemaSetupLock(body: () => Promise<void>): Promise<void> {
@@ -1087,7 +1126,8 @@ export class PostgresServerStore implements ServerStore {
 			return rows.length > 0
 		}
 		for (const [name, definition] of DELIVERY_INDEXES) {
-			for (let attempt = 0; attempt < 3 && !this.closed; attempt++) {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				if (this.closed || this.deliveryIndexBuildInterrupted) return
 				const current = await state(name)
 				if (current === 'valid') break
 				if (current === 'invalid') {
@@ -1096,11 +1136,15 @@ export class PostgresServerStore implements ServerStore {
 						await new Promise((resolve) => setTimeout(resolve, 500))
 						continue
 					}
-					await this.db.execute(sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`))
+					await this.db.execute(
+						sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${name} ${this.deliveryIndexBuildTag}`),
+					)
 				}
 				try {
 					await this.db.execute(
-						sql.raw(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${definition}`),
+						sql.raw(
+							`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${definition} ${this.deliveryIndexBuildTag}`,
+						),
 					)
 				} catch (error) {
 					// Two instances creating the same index at once: the loser re-checks.
