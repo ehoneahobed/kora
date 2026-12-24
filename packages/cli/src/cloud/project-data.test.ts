@@ -301,3 +301,12 @@ test('secrets in an error are taken out whatever form they come in', () => {
 		}
 	}
 })
+
+test('a backup that waited in the queue counts from when it started', () => {
+	const waited = backup('bkp_waited', '2026-12-23T09:05:00.000Z', {
+		startedAt: '2026-12-23T09:15:00.000Z',
+	})
+	expect(text(answer({ backups: [waited], replacements: [replacement()] }))).toContain(
+		'as of the backup at 2026-12-23 09:15 UTC (3 hours ago)',
+	)
+})

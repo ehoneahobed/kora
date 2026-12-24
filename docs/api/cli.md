@@ -631,7 +631,7 @@ folder is linked to. It only reads.
   its own isn't shown.
 - The newest count of production's rows, "as of the backup at" its time: a backup's count, not a
   live one. There is none until a backup has run since the data was last replaced, or since an
-  attempt to replace it failed.
+  attempt to replace it failed, and none while it is being switched.
 - Each backup and import, with its tables, rows, size, operations and files. An `expired` one is
   only a record: its copy has been deleted.
 

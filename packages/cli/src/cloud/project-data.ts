@@ -154,7 +154,7 @@ export function describeData(data: ProjectData, now: number = Date.now()): strin
 	const counted = newestCount(data)
 	if (counted?.database)
 		lines.push(
-			`Newest count: ${rowsIn(counted.database)}, as of the backup at ${time(counted.createdAt)} (${ago(counted.createdAt, now)})`,
+			`Newest count: ${rowsIn(counted.database)}, as of the backup at ${time(takenAt(counted))} (${ago(takenAt(counted), now)})`,
 		)
 	if (!data.backupsAvailable) lines.push("Backups aren't set up on this Kora Cloud")
 	if (data.backups.length > 0) {
@@ -227,8 +227,13 @@ function newestCount(data: ProjectData): BackupDetails | undefined {
 			backup.status === 'verified' &&
 			backup.database !== null &&
 			backupKind(backup.trigger) === 'backup' &&
-			Date.parse(backup.startedAt ?? backup.createdAt) > changedAt,
+			Date.parse(takenAt(backup)) > changedAt,
 	)
+}
+
+/** The moment its copy shows: a backup can wait in the queue after it is asked for. */
+function takenAt(backup: BackupDetails): string {
+	return backup.startedAt ?? backup.createdAt
 }
 
 const TRIGGERS: Readonly<Record<string, string>> = { schedule: 'automatic' }
