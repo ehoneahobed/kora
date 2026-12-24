@@ -9,7 +9,7 @@ description: "@korajs/server API reference: KoraSyncServer, createProductionServ
 explains every option and deployment concern; this page lists the API.
 
 <!-- docs-check-prelude
-import { createProductionServer, createSqliteServerStore } from '@korajs/server'
+import { createProductionServer, createSharedServer, createSqliteServerStore } from '@korajs/server'
 import { defineSchema, t } from '@korajs/core'
 const schema = defineSchema({
   version: 1,
@@ -81,9 +81,8 @@ numbers (`routeBodyTimeoutMs` at most 2,147,483,647); anything else throws
 Several independent runtimes in one process, behind one port, chosen by host name. See
 [Several apps in one process](/guide/production-server#shared-server) for how to use it.
 
+<!-- docs-check: continue -->
 ```typescript
-import { createSharedServer } from '@korajs/server'
-
 const northStore = createSqliteServerStore({ filename: './north.db' })
 await northStore.setSchema(schema)
 
