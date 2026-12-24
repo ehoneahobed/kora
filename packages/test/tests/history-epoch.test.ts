@@ -619,6 +619,110 @@ describe('what a device may see and send', () => {
 		expect(await titles(one)).toEqual(['in 1'])
 	})
 
+	test.each(['its author', 'the device that sends it back'])(
+		'a change by %s to a record put off for a moment is not refused for good',
+		async (who) => {
+			options = {
+				auth: {
+					authenticate: async () => ({ userId: 'ama', scopes: { sales: { note: 'shop' } } }),
+				},
+			}
+			await start()
+			const [gone, other, peer] = [
+				await device('gone', { user: 'ama' }),
+				await device('other', { user: 'ama' }),
+				await device('peer', { user: 'ama' }),
+			]
+			for (const each of [gone, other, peer]) await each.sync()
+			await backup('one')
+			const record = await gone.collection('sales').insert({ title: 'v1', note: 'shop' })
+			await gone.sync()
+			await peer.sync()
+			await (who === 'its author' ? gone : peer)
+				.collection('sales')
+				.update(String(record.id), { title: 'v2' })
+			await other.collection('sales').insert({ title: 'another', note: 'shop' })
+			for (const each of [gone, other, peer]) await each.sync()
+			await peer.sync()
+			expect(await titles(peer)).toEqual(['another', 'v2'])
+
+			let failures = 1
+			options = {
+				...options,
+				validateOperation: async (op) => {
+					if (op.data?.title === 'v1' && failures-- > 0) throw new Error('not reachable')
+					return { action: 'accept' }
+				},
+			}
+			await restore('one', 'epoch-2')
+			const events = historyEvents(peer)
+			await peer.sync()
+			await vi.waitFor(async () => expect(await serverTitles()).toEqual(['another', 'v2']))
+			expect(completed(events)).toMatchObject({ resupplied: 3, refused: 0 })
+			expect(await titles(peer)).toEqual(['another', 'v2'])
+			expect(await peer.getRejectedOperations()).toEqual([])
+		},
+	)
+
+	test("a device's own write put off does not hold back the lost writes of others", async () => {
+		await start()
+		const [gone, peer] = [await device('gone'), await device('peer')]
+		await gone.sync()
+		await peer.sync()
+		await backup('one')
+		await add(peer, 'own, not yet')
+		await peer.sync()
+		await gone.sync()
+		await add(gone, 'lost')
+		await add(peer, 'own, later')
+		await gone.sync()
+		await peer.sync()
+		let accept = false
+		options = {
+			validateOperation: async (op) =>
+				accept || op.data?.title !== 'own, not yet'
+					? { action: 'accept' }
+					: { action: 'reject', code: 'LATER', message: 'later', retriable: true },
+		}
+		await restore('one', 'epoch-2')
+		await peer.sync()
+		await vi.waitFor(async () => expect(await serverTitles()).toContain('lost'))
+		expect(await serverTitles()).not.toContain('own, not yet')
+		accept = true
+		await peer.disconnect()
+		await peer.sync()
+		await vi.waitFor(async () =>
+			expect(await serverTitles()).toEqual(['lost', 'own, later', 'own, not yet']),
+		)
+		expect(await peer.getRejectedOperations()).toEqual([])
+	})
+
+	test('two writes put off and then refused are both refused in the end', async () => {
+		await start()
+		const [gone, peer] = [await device('gone'), await device('peer')]
+		await gone.sync()
+		await peer.sync()
+		await backup('one')
+		for (const title of ['bad 1', 'bad 2', 'good']) await add(gone, title)
+		await gone.sync()
+		await peer.sync()
+		const seen = new Set<string>()
+		options = {
+			validateOperation: async (op) => {
+				const title = String(op.data?.title)
+				if (!title.startsWith('bad')) return { action: 'accept' }
+				const retriable = !seen.has(title)
+				seen.add(title)
+				return { action: 'reject', code: 'NO', message: 'no', retriable }
+			},
+		}
+		await restore('one', 'epoch-2')
+		const events = historyEvents(peer)
+		await peer.sync()
+		await vi.waitFor(() => expect(completed(events)).toMatchObject({ resupplied: 1, refused: 2 }))
+		expect(await serverTitles()).toEqual(['good'])
+	})
+
 	test('with end-to-end encryption each device sends back its own writes', async () => {
 		const encryption = {
 			config: { enabled: true, key: 'a shared passphrase' },

@@ -999,6 +999,8 @@ export class ClientSession {
 	private readonly awaitedResupply = new Set<string>()
 	/** Those the validator ignored, for this session only: their author is judged on its own. */
 	private readonly ignoredResupply = new Set<string>()
+	/** Operations sent back that this session put off: what builds on them can't be judged yet. */
+	private readonly heldResupply = new Set<string>()
 	/**
 	 * Through where this device itself had sent its operations when others began to send some
 	 * back, while that is what the handshake reported. Null when the stored maximum was.
@@ -4330,11 +4332,22 @@ export class ClientSession {
 		const deferredEffects: DeferredSideEffect[] = []
 		const storedInBatch = new Set<string>()
 
-		// A retriable refusal of this device's own write stops the batch, so that its writes stay in
-		// order. Another device's returned write is only skipped: the batch mixes authors, and one
-		// held back would keep every other lost write behind it, in every session.
-		const heldBack = (op: Operation): void => {
-			if (op.nodeId === this.clientNodeId) canAdvanceAck = false
+		// A write put off for now stops an ordinary upload, so that the device's writes stay in order.
+		// Among lost operations sent back it is only skipped: they are of many devices, and it would
+		// keep every one behind it from returning, in every session. The device still owes it.
+		const holdBack = (op: Operation): void => {
+			if (resupplied) this.heldResupply.add(op.id)
+			else canAdvanceAck = false
+		}
+		// While one is put off, a refusal of another may only mean that what it builds on is not
+		// back yet (its record, its parent): it is not final until nothing is.
+		const refuse = async (op: Operation, code: string, message: string): Promise<void> => {
+			this.heldResupply.delete(op.id)
+			if (resupplied && this.heldResupply.size > 0) {
+				this.sendOperationRejected(op, code, message, true)
+			} else {
+				await this.refuseTerminally(op, code, message)
+			}
 		}
 
 		for (const op of operations) {
@@ -4390,6 +4403,7 @@ export class ClientSession {
 					await this.resumeStoredDeleteEffects(storedCopy, authoredCopies, deferredEffects, applied)
 				}
 				storedInBatch.add(op.id)
+				this.heldResupply.delete(op.id)
 				duplicateOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 				continue
@@ -4488,6 +4502,7 @@ export class ClientSession {
 			) {
 				await this.noteStoredElsewhere(op, stored)
 				storedInBatch.add(op.id)
+				this.heldResupply.delete(op.id)
 				duplicateOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 				continue
@@ -4497,7 +4512,7 @@ export class ClientSession {
 			// and its content must match its id: that is all that vouches for it. A refusal is
 			// not remembered, so the author can still send it under its own rights.
 			if (foreign && isSealed(op)) {
-				await this.refuseTerminally(
+				await refuse(
 					op,
 					HISTORY_NOT_VERIFIABLE,
 					`Operation "${op.id}" is another device's sealed operation, which the server can't check. Only the device that wrote it can send it back.`,
@@ -4508,7 +4523,7 @@ export class ClientSession {
 
 			const authorization = await this.authorizeClientOperation(op)
 			if (!authorization.allowed) {
-				await this.refuseTerminally(
+				await refuse(
 					op,
 					authorization.code,
 					authorization.code === 'SCOPE_VIOLATION'
@@ -4528,7 +4543,7 @@ export class ClientSession {
 				} else {
 					this.sendError('INVALID_TIMESTAMP', message, false)
 				}
-				heldBack(op)
+				holdBack(op)
 				continue
 			}
 
@@ -4538,7 +4553,7 @@ export class ClientSession {
 			// ever reach the server. The device records the refusal (sync:operation-rejected).
 			const sizeCheck = validateOperationSize(op, this.maxOperationBytes)
 			if (!sizeCheck.valid) {
-				await this.refuseTerminally(
+				await refuse(
 					op,
 					OPERATION_TOO_LARGE_CODE,
 					`${sizeCheck.message ?? `Operation "${op.id}" is too large.`} Store large content as a blob, or raise maxOperationBytes on the server and the client together.`,
@@ -4555,7 +4570,7 @@ export class ClientSession {
 			// after decryption), and a version-1 id never covered every field.
 			const integrity = await this.checkUploadIntegrity(op)
 			if (integrity !== null) {
-				await this.refuseTerminally(op, integrity.code, integrity.message)
+				await refuse(op, integrity.code, integrity.message)
 				rejectedOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 				continue
@@ -4573,7 +4588,7 @@ export class ClientSession {
 				) {
 					// Stored, it would use up the author's sequence numbers: the author continues
 					// above the highest one the server holds.
-					await this.refuseTerminally(
+					await refuse(
 						op,
 						IMPLAUSIBLE_SEQUENCE,
 						`Operation "${op.id}" has sequence number ${String(op.sequenceNumber)}, too far above ${String(authorThrough)}, the last one its own device sent. Only that device can send it.`,
@@ -4591,7 +4606,7 @@ export class ClientSession {
 			const storedOp = this.declareVerifiedHashVersion(op)
 			const view = this.schemaView(storedOp)
 			if (!view.ok) {
-				await this.refuseTerminally(op, view.code, view.message)
+				await refuse(op, view.code, view.message)
 				rejectedOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 				continue
@@ -4611,14 +4626,23 @@ export class ClientSession {
 				} catch (error) {
 					// A throwing validator must not crash ingestion or silently accept.
 					// Treat it as a retriable rejection so the submitter can try again.
-					const message = error instanceof Error ? error.message : 'validator error'
+					// What it threw may be a database error, so only the log gets it.
+					this.logger?.log({
+						timestamp: Date.now(),
+						level: 'error',
+						event: 'session.validator_failed',
+						sessionId: this.sessionId,
+						nodeId: this.clientNodeId ?? undefined,
+						error: error instanceof Error ? error.message : String(error),
+						details: { operationId: op.id, collection: op.collection },
+					})
 					this.sendOperationRejected(
 						serverOp,
 						'VALIDATION_ERROR',
-						`Validator threw: ${message}`,
+						'validateOperation failed on the server; see its log. The write will be sent again.',
 						true,
 					)
-					heldBack(op)
+					holdBack(op)
 					continue
 				}
 				if (decision.action === 'reject') {
@@ -4626,11 +4650,11 @@ export class ClientSession {
 					if (retriable) {
 						this.sendOperationRejected(serverOp, decision.code, decision.message, true)
 					} else {
-						await this.refuseTerminally(serverOp, decision.code, decision.message)
+						await refuse(serverOp, decision.code, decision.message)
 					}
 					rejectedOperations += 1
 					if (retriable) {
-						heldBack(op)
+						holdBack(op)
 					} else {
 						acknowledgedThrough = op.sequenceNumber
 					}
@@ -4655,7 +4679,7 @@ export class ClientSession {
 			// what this writer may read (RT-11, RT-13).
 			const references = await this.authorizeReferences(serverOp)
 			if (!references.allowed) {
-				await this.refuseTerminally(serverOp, references.code, references.message)
+				await refuse(serverOp, references.code, references.message)
 				rejectedOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 				continue
@@ -4778,15 +4802,11 @@ export class ClientSession {
 						applyResult.rejection.retriable,
 					)
 				} else {
-					await this.refuseTerminally(
-						serverOp,
-						applyResult.rejection.code,
-						applyResult.rejection.message,
-					)
+					await refuse(serverOp, applyResult.rejection.code, applyResult.rejection.message)
 				}
 				rejectedOperations += 1
 				if (applyResult.rejection.retriable) {
-					heldBack(op)
+					holdBack(op)
 				} else {
 					acknowledgedThrough = op.sequenceNumber
 				}
@@ -4794,10 +4814,12 @@ export class ClientSession {
 			}
 			if (applyResult.result === 'applied') {
 				storedInBatch.add(op.id)
+				this.heldResupply.delete(op.id)
 				uniqueOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 			} else {
 				storedInBatch.add(op.id)
+				this.heldResupply.delete(op.id)
 				duplicateOperations += 1
 				acknowledgedThrough = op.sequenceNumber
 			}
