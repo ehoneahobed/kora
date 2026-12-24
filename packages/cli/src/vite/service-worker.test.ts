@@ -252,6 +252,7 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 	const sha = (body: string) => createHash('sha256').update(body).digest('hex')
 	interface FakeResponse {
 		ok: boolean
+		status: number
 		type: string
 		body: string
 		headers: { get(name: string): string | null }
@@ -260,15 +261,16 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 		arrayBuffer(): Promise<ArrayBuffer>
 		clone(): FakeResponse
 	}
-	const respond = (body: string, contentType: string): FakeResponse => ({
-		ok: true,
+	const respond = (body: string, contentType: string, status = 200): FakeResponse => ({
+		ok: status >= 200 && status < 300,
+		status,
 		type: 'basic',
 		body,
 		headers: { get: (name) => (name.toLowerCase() === 'content-type' ? contentType : null) },
 		redirected: false,
 		text: async () => body,
 		arrayBuffer: async () => new TextEncoder().encode(body).buffer as ArrayBuffer,
-		clone: () => respond(body, contentType),
+		clone: () => respond(body, contentType, status),
 	})
 	const typeOf = (path: string): string =>
 		path.endsWith('.html') || !path.includes('.') ? 'text/html' : 'application/octet-stream'
@@ -281,6 +283,7 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 		lazy: Record<string, string> = {},
 	) {
 		let network = initialNetwork
+		let networkStatus = 200
 		type Handler = (event: unknown) => void
 		const handlers = new Map<string, Handler>()
 		const cache = new Map<string, string>()
@@ -312,7 +315,7 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 			if ((!installing && network === null) || body === undefined) {
 				throw new TypeError('Failed to fetch')
 			}
-			return respond(body, typeOf(path))
+			return respond(body, typeOf(path), installing ? 200 : networkStatus)
 		}
 		class FakeRequest {
 			url: string
@@ -335,8 +338,12 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 		)
 		return {
 			/** What the server serves from now on (null: offline). */
-			setNetwork(next: Record<string, string> | null): void {
+			setNetwork(next: Record<string, string> | null, status = 200): void {
 				network = next
+				networkStatus = status
+			},
+			loseCache(): void {
+				cache.clear()
 			},
 			async install(): Promise<void> {
 				let done: unknown = undefined
@@ -396,6 +403,42 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 		await offline.install()
 		expect(await offline.get('/', 'navigate')).toBe(page('v1'))
 		expect(await offline.get('/admin.html', 'navigate')).toBe(page('v1', 'admin'))
+	})
+
+	const refused = { '/': 'refused', '/todos/42': 'refused', '/admin.html': 'refused' }
+
+	test.each([431, 500, 502, 503, 504, 599])(
+		'a navigation answered %i opens the cached page, as offline',
+		async (status) => {
+			const sw = worker(v1Files, null)
+			await sw.install()
+			sw.setNetwork(refused, status)
+			expect(await sw.get('/', 'navigate')).toBe(page('v1'))
+			expect(await sw.get('/todos/42', 'navigate')).toBe(page('v1'))
+			expect(await sw.get('/admin.html', 'navigate')).toBe(page('v1', 'admin'))
+			// Nothing cached to open: the server's own answer, not a network error.
+			sw.loseCache()
+			expect(await sw.get('/', 'navigate')).toBe('refused')
+		},
+	)
+
+	// 0: a redirect, which a navigation's fetch hands over unfollowed.
+	test.each([0, 400, 401, 403, 404, 410, 429])(
+		'a navigation answered %i is passed on',
+		async (status) => {
+			const sw = worker(v1Files, null)
+			await sw.install()
+			sw.setNetwork(refused, status)
+			expect(await sw.get('/', 'navigate')).toBe('refused')
+		},
+	)
+
+	test('only a page is replaced: any other request, and a bypassed path, gets the answer', async () => {
+		const sw = worker(v1Files, null)
+		await sw.install()
+		sw.setNetwork({ '/api/items': 'refused', '/auth/callback': 'refused' }, 503)
+		expect(await sw.get('/api/items')).toBe('refused')
+		expect(await sw.get('/auth/callback', 'navigate')).toBe('<not handled>')
 	})
 
 	test('the same build, server-rendered pages and non-HTML navigations come from the network', async () => {
