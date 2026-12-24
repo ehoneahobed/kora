@@ -47,11 +47,12 @@ export interface ResponseHeaders {
 	/** Put them on an answer, before anything else does: what the answer sets itself wins. */
 	apply(res: ServerResponse): void
 	/**
-	 * Before an answer's own headers are written: take back a header of ours that would
-	 * contradict them. A browser given `frame-ancestors` ignores `X-Frame-Options`, so of the two
-	 * the answer's own must be the only one that speaks about framing.
+	 * Put an answer's own headers over ours, right before they are written. They replace ours of
+	 * the same name, and what they say about framing is all that is said: a browser given
+	 * `frame-ancestors` ignores `X-Frame-Options`, so one of ours would overrule the answer's
+	 * other. An answer whose policy says nothing about framing keeps our framing rule.
 	 */
-	yieldTo(res: ServerResponse, own: Readonly<Record<string, string>>): void
+	combine(res: ServerResponse, own: Readonly<Record<string, string>>): Record<string, string>
 }
 
 /**
@@ -98,29 +99,72 @@ export function resolveResponseHeaders(
 	const frameOptions = own.get(FRAME_OPTIONS.toLowerCase())
 	const headers = new Map<string, string>()
 	if (!frameOptions && !controlsFraming(policy?.[1])) headers.set(FRAME_OPTIONS, 'SAMEORIGIN')
-	const defaultPolicy = !frameOptions && !policy
-	if (defaultPolicy) headers.set(CONTENT_SECURITY_POLICY, DEFAULT_CONTENT_SECURITY_POLICY)
+	if (!frameOptions && !policy)
+		headers.set(CONTENT_SECURITY_POLICY, DEFAULT_CONTENT_SECURITY_POLICY)
 	for (const [name, value] of own.values()) {
 		if (value !== null) headers.set(name, value)
 	}
+	const ownPolicy = [...headers].find(
+		([name]) => name.toLowerCase() === 'content-security-policy',
+	)?.[1]
 
 	return {
 		apply(res) {
 			for (const [name, value] of headers) res.setHeader(name, value)
 		},
-		yieldTo(res, answer) {
-			const names = new Map(Object.entries(answer).map(([n, value]) => [n.toLowerCase(), value]))
-			const answerPolicy = names.get(CONTENT_SECURITY_POLICY.toLowerCase())
-			const answerFrameOptions = names.has(FRAME_OPTIONS.toLowerCase())
-			if (controlsFraming(answerPolicy) && !answerFrameOptions) res.removeHeader(FRAME_OPTIONS)
-			if (defaultPolicy && answerFrameOptions && answerPolicy === undefined) {
-				res.removeHeader(CONTENT_SECURITY_POLICY)
+		combine(res, answer) {
+			const combined = { ...answer }
+			const named = (name: string): string | undefined =>
+				Object.keys(answer).find((key) => key.toLowerCase() === name.toLowerCase())
+			const answerPolicyName = named(CONTENT_SECURITY_POLICY)
+			const answerPolicy = answerPolicyName === undefined ? undefined : answer[answerPolicyName]
+			const answersFrameOptions = named(FRAME_OPTIONS) !== undefined
+			if (answersFrameOptions) {
+				if (answerPolicyName === undefined) {
+					const rest = withoutFraming(ownPolicy)
+					if (rest === '') res.removeHeader(CONTENT_SECURITY_POLICY)
+					else if (rest !== ownPolicy) res.setHeader(CONTENT_SECURITY_POLICY, rest)
+				}
+			} else if (controlsFraming(answerPolicy)) {
+				res.removeHeader(FRAME_OPTIONS)
+			} else if (answerPolicyName !== undefined && controlsFraming(ownPolicy)) {
+				// As policies of their own: every policy of the header applies.
+				combined[answerPolicyName] = [answerPolicy, ...framingOf(ownPolicy)].join(', ')
 			}
+			return combined
 		},
 	}
 }
 
+const FRAME_ANCESTORS = /^\s*frame-ancestors(\s|$)/i
+
+/** A header holds policies separated by commas, each made of directives separated by semicolons. */
+function directives(policy: string): string[][] {
+	return policy.split(',').map((one) => one.split(';'))
+}
+
+/** The rules of a policy header on who may frame the page. */
+function framingOf(policy: string | undefined): string[] {
+	return directives(policy ?? '')
+		.flat()
+		.filter((directive) => FRAME_ANCESTORS.test(directive))
+		.map((directive) => directive.trim())
+}
+
+/** A policy header without them. */
+function withoutFraming(policy: string | undefined): string {
+	return directives(policy ?? '')
+		.map((one) =>
+			one
+				.filter((directive) => !FRAME_ANCESTORS.test(directive))
+				.join(';')
+				.trim(),
+		)
+		.filter((one) => one !== '')
+		.join(', ')
+}
+
 /** Whether a policy says who may frame the page. */
 function controlsFraming(policy: string | null | undefined): boolean {
-	return typeof policy === 'string' && /(^|[;,])\s*frame-ancestors(\s|;|,|$)/i.test(policy)
+	return typeof policy === 'string' && framingOf(policy).length > 0
 }

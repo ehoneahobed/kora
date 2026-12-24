@@ -35,6 +35,7 @@ const routes = [
 			const headers: Record<string, Record<string, string>> = {
 				'/api/embed': { 'content-security-policy': 'frame-ancestors https://partner.example.com' },
 				'/api/deny': { 'X-Frame-Options': 'DENY' },
+				'/api/policy': { 'content-security-policy': "default-src 'none'" },
 				'/api/own': { 'X-App': 'route' },
 			}
 			return { status: 200, body: {}, headers: headers[path] ?? {} }
@@ -128,6 +129,43 @@ describe('responseHeaders of a production server', () => {
 		])
 		// `frame-ancestors 'self'` beside it would win, and allow more than the route did.
 		expect(framing(await get('/api/deny'))).toEqual(['DENY', undefined])
+	})
+
+	const APP_POLICY = "object-src 'none'; frame-ancestors 'self' https://partner.example.com"
+	test.each<[string, string, Record<string, string>, [string | undefined, string | undefined]]>([
+		[
+			"a route's X-Frame-Options replaces the app's frame-ancestors, and nothing else of it",
+			'/api/deny',
+			{ 'Content-Security-Policy': APP_POLICY },
+			['DENY', "object-src 'none'"],
+		],
+		[
+			'the same when the policy says nothing else',
+			'/api/deny',
+			{ 'Content-Security-Policy': POLICY },
+			['DENY', undefined],
+		],
+		[
+			"a route's policy silent on framing keeps the app's frame-ancestors",
+			'/api/policy',
+			{ 'Content-Security-Policy': APP_POLICY },
+			[undefined, "default-src 'none', frame-ancestors 'self' https://partner.example.com"],
+		],
+		[
+			"a route's frame-ancestors replaces the app's X-Frame-Options",
+			'/api/embed',
+			{ 'X-Frame-Options': 'DENY' },
+			[undefined, 'frame-ancestors https://partner.example.com'],
+		],
+		[
+			"a route's policy silent on framing keeps the default",
+			'/api/policy',
+			{},
+			['SAMEORIGIN', "default-src 'none', frame-ancestors 'self'"],
+		],
+	])('%s', async (_name, path, responseHeaders, expected) => {
+		const get = await start({ responseHeaders })
+		expect(framing(await get(path))).toEqual(expected)
 	})
 
 	test.each([

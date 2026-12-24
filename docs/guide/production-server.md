@@ -437,7 +437,10 @@ HTTP answer, and changes that default:
 | Add a policy and keep the default framing | `'Content-Security-Policy': "default-src 'self'"` (without `frame-ancestors`) |
 | Add another header | `'Referrer-Policy': 'same-origin'` |
 
-- A header one of your routes sets itself wins on that route's answers.
+- A header one of your routes sets itself wins on that route's answers. That holds for framing
+  whichever of the two headers it uses: a route's `X-Frame-Options` replaces your
+  `frame-ancestors`, and the other way round. A route whose own `Content-Security-Policy` does not
+  mention `frame-ancestors` replaces the rest of yours and keeps your `frame-ancestors`.
 - Headers the server depends on cannot be set: the `Content-*` headers of a body (such as
   `Content-Type`), caching (`Cache-Control`, `ETag`, `Vary`), `Set-Cookie`, CORS, COOP and COEP.
   Such a name, an invalid one, or an invalid value throws when the server is created.

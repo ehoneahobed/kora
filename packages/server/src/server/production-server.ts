@@ -860,11 +860,11 @@ export function createProductionRuntime(
 		res: import('node:http').ServerResponse,
 		result: ProductionHttpRouteResponse,
 	): void {
-		if (result.headers) responseHeaders.yieldTo(res, result.headers)
+		const own = result.headers ? responseHeaders.combine(res, result.headers) : {}
 		if (result.raw !== undefined) {
 			res.writeHead(result.status, {
 				'Content-Type': 'application/octet-stream',
-				...(result.headers ?? {}),
+				...own,
 			})
 			res.end(result.raw)
 			return
@@ -872,14 +872,14 @@ export function createProductionRuntime(
 		if (result.html !== undefined) {
 			res.writeHead(result.status, {
 				'Content-Type': 'text/html; charset=utf-8',
-				...(result.headers ?? {}),
+				...own,
 			})
 			res.end(result.html)
 			return
 		}
 		const headers = {
 			'Content-Type': 'application/json',
-			...(result.headers ?? {}),
+			...own,
 		}
 		res.writeHead(result.status, headers)
 		res.end(JSON.stringify(result.body ?? null))
