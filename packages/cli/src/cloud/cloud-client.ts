@@ -125,6 +125,14 @@ export interface CloudLogLine {
  * uses; the CLI holds no provider credentials.
  */
 /** A backup or import as the CLI follows it. */
+export interface CloudDatabaseCopy {
+	bytes: number
+	tables: number
+	rows: number
+	/** The app's own tables first, and it can stop short of `tables`. Absent from older backups. */
+	tableRows?: Array<{ name: string; rows: number; kora?: boolean }>
+}
+
 export interface CloudBackup {
 	id: string
 	status: 'queued' | 'running' | 'verified' | 'failed' | 'expired'
@@ -134,7 +142,7 @@ export interface CloudBackup {
 	finishedAt: string | null
 	failure: string | null
 	report: {
-		database: { bytes: number; tables: number; rows: number } | null
+		database: CloudDatabaseCopy | null
 		kora: { operations: number } | null
 		/** `included` is false for an app whose files are on a volume, which a backup can't copy. */
 		files: { included?: boolean; count: number; bytes: number } | null
@@ -143,7 +151,7 @@ export interface CloudBackup {
 		additionalDatabases?: Array<{
 			id: string
 			status: string
-			database: { bytes: number; tables: number; rows: number } | null
+			database: CloudDatabaseCopy | null
 		}>
 	} | null
 	/** An import waiting for its upload: where to send the file, until when. Owners only. */

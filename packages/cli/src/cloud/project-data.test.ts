@@ -310,3 +310,76 @@ test('a backup that waited in the queue counts from when it started', () => {
 		'as of the backup at 2026-12-23 09:15 UTC (3 hours ago)',
 	)
 })
+
+const counted = (tableRows: unknown, tables = 4) =>
+	backup('bkp_1', '2026-12-23T11:00:00.000Z', {
+		report: {
+			database: { bytes: 1024, tables, rows: 340, tableRows } as never,
+			kora: { operations: 300 },
+			files: null,
+			checks: [],
+			additionalDatabases: [
+				{
+					id: 'db_1',
+					status: 'verified',
+					database: {
+						bytes: 10,
+						tables: 1,
+						rows: 7,
+						tableRows: [{ name: 'public.ledger', rows: 7 }],
+					},
+				},
+			],
+		},
+	})
+const rows = [
+	{ name: 'public.todos', rows: 1040 },
+	{ name: 'audit.log', rows: 1 },
+	{ name: 'public.operations', rows: 300, kora: true },
+]
+const tablesText = (value: CloudProjectBackups): string =>
+	describeData(projectData('prj_1', value), now, { tables: true }).join('\n')
+
+test('each table has its rows in the JSON, with those Kora keeps for itself marked', () => {
+	expect(projectData('prj_1', answer({ backups: [counted(rows)] })).backups[0]).toMatchObject({
+		database: {
+			tables: 4,
+			tableRows: [
+				{ name: 'public.todos', rows: 1040, kora: false },
+				{ name: 'audit.log', rows: 1, kora: false },
+				{ name: 'public.operations', rows: 300, kora: true },
+			],
+		},
+		additionalDatabases: [
+			{ database: { tableRows: [{ name: 'public.ledger', rows: 7, kora: false }] } },
+		],
+	})
+	expect(
+		projectData('prj_1', answer({ backups: [imported] })).backups[0]?.database?.tableRows,
+	).toBeNull()
+})
+
+test('--tables lists them under each backup, the extra databases apart; without it only totals show', () => {
+	const value = answer({ backups: [counted(rows), imported] })
+	expect(text(value)).not.toContain('todos')
+	const lines = tablesText(value).split('\n')
+	const at = lines.findIndex((line) => line.includes('bkp_1'))
+	expect(lines.slice(at + 2, at + 9)).toEqual([
+		'      1,040  todos',
+		'          1  audit.log',
+		'        300  operations (kept by Kora)',
+		"      1 more table isn't listed",
+		'      In extra database db_1:',
+		'          7  ledger',
+		expect.stringContaining('bkp_import'),
+	])
+	expect(lines.at(-1)).toBe('      Rows per table: not recorded for this backup')
+})
+
+test('a table name can not move the cursor or colour the terminal', () => {
+	const value = answer({ backups: [counted([{ name: 'public.a\u001b[2J\nb\u202e', rows: 1 }], 1)] })
+	expect(tablesText(value)).toContain('a�[2J�b�')
+	expect(projectData('prj_1', value).backups[0]?.database?.tableRows?.[0]?.name).toBe(
+		'public.a�[2J�b�',
+	)
+})

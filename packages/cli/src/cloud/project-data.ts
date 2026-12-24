@@ -1,5 +1,10 @@
 import { formatBytes } from '../utils/format-bytes'
-import type { CloudBackup, CloudProjectBackups, CloudReplacement } from './cloud-client'
+import type {
+	CloudBackup,
+	CloudDatabaseCopy,
+	CloudProjectBackups,
+	CloudReplacement,
+} from './cloud-client'
 import { ago } from './deployment-details'
 
 /** What one database's copy holds. */
@@ -7,6 +12,11 @@ export interface DatabaseTotals {
 	tables: number
 	rows: number
 	bytes: number
+	/**
+	 * Rows per table (`schema.table`), the app's own first. `kora` marks those Kora's server keeps for
+	 * itself, such as its operation log. It can hold fewer than `tables`. Null when it wasn't recorded.
+	 */
+	tableRows: Array<{ name: string; rows: number; kora: boolean }> | null
 }
 
 export interface BackupDetails {
@@ -123,8 +133,19 @@ function backupDetails(backup: CloudBackup): BackupDetails {
 	}
 }
 
-function totals(database: DatabaseTotals): DatabaseTotals {
-	return { tables: database.tables, rows: database.rows, bytes: database.bytes }
+function totals(database: CloudDatabaseCopy): DatabaseTotals {
+	return {
+		tables: database.tables,
+		rows: database.rows,
+		bytes: database.bytes,
+		tableRows:
+			database.tableRows?.map(({ name, rows, kora }) => ({
+				// An imported database can name its tables anything, and this is printed in a terminal.
+				name: name.replace(/[\p{Cc}\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, '\ufffd'),
+				rows,
+				kora: kora === true,
+			})) ?? null,
+	}
 }
 
 /** An error can quote the address it failed on, with a signature, a password or a token in it. */
@@ -145,7 +166,11 @@ const LISTED_BACKUPS = 60
 const LISTED_REPLACEMENTS = 5
 
 /** The same facts as lines to read. A count is always said to be a backup's, never production's now. */
-export function describeData(data: ProjectData, now: number = Date.now()): string[] {
+export function describeData(
+	data: ProjectData,
+	now: number = Date.now(),
+	show: { tables?: boolean | undefined } = {},
+): string[] {
 	const lines: string[] = []
 	if (!data.deployed) lines.push('Nothing is deployed to production yet')
 	lines.push(...describeReplacements(data, now))
@@ -159,7 +184,10 @@ export function describeData(data: ProjectData, now: number = Date.now()): strin
 	if (!data.backupsAvailable) lines.push("Backups aren't set up on this Kora Cloud")
 	if (data.backups.length > 0) {
 		lines.push('Backups:')
-		for (const backup of data.backups.slice(0, SHOWN)) lines.push(...describeBackup(backup))
+		for (const backup of data.backups.slice(0, SHOWN)) {
+			lines.push(...describeBackup(backup))
+			if (show.tables) lines.push(...describeTables(backup))
+		}
 		const older = data.backups.length - SHOWN
 		if (data.backups.length >= LISTED_BACKUPS)
 			lines.push(`  ${older} or more older ones: --json has the newest ${data.backups.length}`)
@@ -251,6 +279,29 @@ function describeBackup(backup: BackupDetails): string[] {
 	]
 	if (held.length > 0) lines.push(`    ${held.join(', ')}`)
 	if (backup.failure) lines.push(`    ${backup.failure}`)
+	return lines
+}
+
+function describeTables(backup: BackupDetails): string[] {
+	if (!backup.database) return []
+	const lines = tableLines(backup.database)
+	for (const extra of backup.additionalDatabases)
+		if (extra.database)
+			lines.push(`      In extra database ${extra.id}:`, ...tableLines(extra.database))
+	return lines
+}
+
+function tableLines({ tables, tableRows }: DatabaseTotals): string[] {
+	if (!tableRows) return ['      Rows per table: not recorded for this backup']
+	const lines = tableRows.map(
+		({ name, rows, kora }) =>
+			`    ${rows.toLocaleString('en-US').padStart(7)}  ${name.replace(/^public\./, '')}${kora ? ' (kept by Kora)' : ''}`,
+	)
+	const unlisted = tables - tableRows.length
+	if (unlisted > 0)
+		lines.push(
+			`      ${unlisted === 1 ? "1 more table isn't" : `${unlisted.toLocaleString('en-US')} more tables aren't`} listed`,
+		)
 	return lines
 }
 
