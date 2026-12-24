@@ -425,6 +425,9 @@ describe.each(kinds)('round-3 live-view fixes (%s)', (_name, make) => {
 
 	test('L2: a fold state invalidated in place leaves the summary unknown', async () => {
 		const pair = await open(make)
+		// The backfill open() started must not rebuild the summary behind this test's back.
+		await pair.a.whenLiveViewsIdle?.()
+		await pair.b.whenLiveViewsIdle?.()
 		await pair.a.applyRemoteOperation(op('ins', 'insert', 1000, { title: 'r', school: 'school-0' }))
 		expect((await pair.a.getRecordLiveViews?.('lessons', ['r']))?.get('r')?.current).toBe(true)
 		// What a fold-plan change or a legacy-body migration does (any version, before the
