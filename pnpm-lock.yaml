@@ -792,6 +792,9 @@ importers:
       '@types/node':
         specifier: ^25.5.2
         version: 25.5.2
+      '@types/ws':
+        specifier: ^8.5.13
+        version: 8.18.1
       playwright-core:
         specifier: ^1.59.1
         version: 1.59.1
@@ -804,6 +807,9 @@ importers:
       vitest:
         specifier: ^3.0.4
         version: 3.2.4(@types/node@25.5.2)(happy-dom@17.6.3)(jiti@2.7.0)(jsdom@25.0.1)(lightningcss@1.32.0)(tsx@4.21.0)
+      ws:
+        specifier: ^8.18.0
+        version: 8.20.0
       yjs:
         specifier: ^13.6.30
         version: 13.6.30

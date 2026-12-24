@@ -2993,8 +2993,14 @@ export class ClientSession {
 				errorName: error instanceof Error ? error.name : typeof error,
 			},
 		})
-		this.sendError('SYNC_ERROR', reason, true)
-		this.close(reason)
+		// Kora's own messages are written for the app. Anything else (a database error with its SQL and
+		// values) stays in the server's log.
+		const told =
+			error instanceof KoraError
+				? reason
+				: "The server failed to handle a message; see the server's log."
+		this.sendError('SYNC_ERROR', told, true)
+		this.close(told)
 	}
 
 	private async handleHandshake(msg: HandshakeMessage): Promise<void> {
@@ -4324,6 +4330,13 @@ export class ClientSession {
 		const deferredEffects: DeferredSideEffect[] = []
 		const storedInBatch = new Set<string>()
 
+		// A retriable refusal of this device's own write stops the batch, so that its writes stay in
+		// order. Another device's returned write is only skipped: the batch mixes authors, and one
+		// held back would keep every other lost write behind it, in every session.
+		const heldBack = (op: Operation): void => {
+			if (op.nodeId === this.clientNodeId) canAdvanceAck = false
+		}
+
 		for (const op of operations) {
 			if (!canAdvanceAck) {
 				continue
@@ -4508,12 +4521,14 @@ export class ClientSession {
 			}
 
 			if (!isOperationTimestampValid(op)) {
-				this.sendError(
-					'INVALID_TIMESTAMP',
-					`Operation "${op.id}" timestamp is too far in the future`,
-					false,
-				)
-				canAdvanceAck = false
+				const message = `Operation "${op.id}" timestamp is too far in the future`
+				if (foreign) {
+					this.sendOperationRejected(op, 'INVALID_TIMESTAMP', message, true)
+					rejectedOperations += 1
+				} else {
+					this.sendError('INVALID_TIMESTAMP', message, false)
+				}
+				heldBack(op)
 				continue
 			}
 
@@ -4603,7 +4618,7 @@ export class ClientSession {
 						`Validator threw: ${message}`,
 						true,
 					)
-					canAdvanceAck = false
+					heldBack(op)
 					continue
 				}
 				if (decision.action === 'reject') {
@@ -4615,7 +4630,7 @@ export class ClientSession {
 					}
 					rejectedOperations += 1
 					if (retriable) {
-						canAdvanceAck = false
+						heldBack(op)
 					} else {
 						acknowledgedThrough = op.sequenceNumber
 					}
@@ -4771,7 +4786,7 @@ export class ClientSession {
 				}
 				rejectedOperations += 1
 				if (applyResult.rejection.retriable) {
-					canAdvanceAck = false
+					heldBack(op)
 				} else {
 					acknowledgedThrough = op.sequenceNumber
 				}

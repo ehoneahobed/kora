@@ -327,6 +327,9 @@ writing: one numbered more than 1,000,000 above what the device had sent itself 
 Good to know:
 
 - The first time you declare an epoch, every device does steps 2 and 3 once.
+- Once you declare an epoch, keep declaring one, also when you roll the server back. A device that is
+  still recovering when the epoch disappears keeps its whole operation log (compaction stays off)
+  until a server names an epoch again.
 - Update the apps first, then change the epoch. Clients from before history epochs sync as they
   always did, with the gaps above.
 - Lost operations count against `maxOpsPerMinute`. A device with more than that sends the rest when

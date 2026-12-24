@@ -13,7 +13,7 @@ import { createSqliteServerStore } from '@korajs/server'
 import type { ServerStore, ServerTransport } from '@korajs/server'
 import { createServerTransportPair } from '@korajs/server/internal'
 import type { SyncMessage, SyncTransport } from '@korajs/sync'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import {
 	TestDevice,
 	type TestDeviceOptions,
@@ -382,6 +382,54 @@ describe('a server whose history was replaced', () => {
 		})
 		expect(a.getSyncEngine()?.getHistoryEpoch()?.report?.unrecoveredCount).toBe(1)
 	})
+
+	test.each([
+		['refuses for now', { action: 'reject', code: 'LATER', message: 'later', retriable: true }],
+		['throws on', null],
+	] as const)(
+		"one returned write the validator %s doesn't hold back the others",
+		async (_name, decision) => {
+			await start()
+			const [first, second, peer] = [
+				await device('first'),
+				await device('second'),
+				await device('peer'),
+			]
+			for (const each of [first, second, peer]) await each.sync()
+			await backup('one')
+			await add(first, 'not yet')
+			await add(second, 'good 1')
+			await add(first, 'good 2')
+			await add(peer, 'own')
+			for (const each of [first, second, peer]) await each.sync()
+			await peer.sync()
+			expect(await titles(peer)).toEqual(['good 1', 'good 2', 'not yet', 'own'])
+
+			options = {
+				validateOperation: async (op) => {
+					if (op.data?.title !== 'not yet') return { action: 'accept' }
+					if (decision === null) throw new Error('broken')
+					return decision
+				},
+			}
+			await restore('one', 'epoch-2')
+			const events = historyEvents(peer)
+			await peer.sync()
+
+			await vi.waitFor(async () => {
+				expect(await serverTitles()).toEqual(['good 1', 'good 2', 'own'])
+			})
+			// It is still owed: a later session sends it once the server takes it.
+			expect(completed(events)).toBeUndefined()
+			options = {}
+			await stop()
+			await start()
+			await peer.sync()
+			await vi.waitFor(async () => {
+				expect(await serverTitles()).toEqual(['good 1', 'good 2', 'not yet', 'own'])
+			})
+		},
+	)
 
 	test('a lost write the server refuses now is listed, and its author may still send it', async () => {
 		await start()
