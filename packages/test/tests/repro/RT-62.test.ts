@@ -85,9 +85,11 @@ describe('RT-62: auto-generated server node id across a restart', () => {
 			await holder.server.close()
 			holder.server = new TestServer(schema, { store: createSqliteServerStore({ filename }) })
 			await holder.server.ready
-			// Since RT-62 the server identity is persisted in the database, so a restart
-			// keeps the same authoritative node ids (at 959b791 this was a new random id).
-			expect(holder.server.authoritativeNodeIds).toEqual(firstIds)
+			// The deployment's id is kept in the database; its last part is new for each start, so
+			// that a restored database never reuses an id. Devices trust every id of a deployment.
+			const deployment = (ids: readonly string[]) =>
+				ids.map((nodeId) => nodeId.slice(0, nodeId.lastIndexOf(':')))
+			expect(deployment(holder.server.authoritativeNodeIds)).toEqual(deployment(firstIds))
 
 			await a.sync()
 			await a.sync()

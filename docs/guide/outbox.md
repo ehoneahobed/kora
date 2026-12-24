@@ -31,6 +31,7 @@ export default defineSchema({
 
 Write both in one mutation. They're then saved together or not at all, offline too:
 
+<!-- docs-check: skip uses the app and collections defined above -->
 ```ts
 await app.mutation('issue-invoice', async (tx) => {
   const invoice = await tx.invoices.insert({ number: 'INV-1', total: 2400 })
@@ -46,6 +47,7 @@ The entry is an ordinary synced record. It survives restarts, being offline and 
 
 ## Run one sender
 
+<!-- docs-check: skip partial example; app and authority are application code -->
 ```ts
 import { createOutboxSender, outboxCollectionFrom } from 'korajs'
 
