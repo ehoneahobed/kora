@@ -107,7 +107,7 @@ await shared.start()
 | `port`, `trustProxy` | As for `createProductionServer`. |
 | `operationalAuth` | Must be `{ mode: 'disabled' }`. |
 | `platform` | `{ hosts, readinessPath, ready }`: the names that reach no runtime, the path of the readiness check, and what decides it. `ready` is synchronous; a throw counts as not ready. |
-| `hosts` | The entries, fixed for the life of the server: `{ id, hosts, staticDir, unavailable, runtime }`. `runtime: null` starts the entry unavailable. |
+| `hosts` | The entries, fixed for the life of the server: `{ id, hosts, staticDir, unavailable, responseHeaders, runtime }`. `runtime: null` starts the entry unavailable; `responseHeaders` is as for `createProductionServer` ([Response headers and framing](/guide/production-server#response-headers)). |
 | `logger` | Where to log. Lines a runtime logs carry its entry's `id` as `runtime`. |
 
 An entry's `runtime` (`HostRuntimeConfig`) takes `store`, `syncPath`, `syncOptions`, `httpRoutes`,

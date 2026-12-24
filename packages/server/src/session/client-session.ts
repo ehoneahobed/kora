@@ -3611,6 +3611,8 @@ export class ClientSession {
 		// Rules installed during the reads above (the grant was never compiled): refused
 		// before the client is told it is in sync or sent anything.
 		if (this.refuseIfAccessUnenforceable()) return
+		// Before the send: the client may answer with a full-size batch at once.
+		this.transport.handshakeAccepted?.()
 		this.sendToClient(response)
 
 		this.emitter?.emit({ type: 'sync:connected', nodeId: msg.nodeId })

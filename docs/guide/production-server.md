@@ -66,6 +66,7 @@ relays operations. Add `auth` to `syncOptions` for any multi-user deployment (se
 | `routeBodyTimeoutMs` | enough for `maxRequestBodyBytes` at 16 KiB/s after 2 s, at least 30 s (66 s for 1 MiB) | The longest a custom route body may take to arrive. The default grows with `maxRequestBodyBytes`, so a client on a slow link (about 2G) can still upload a body near the limit. A body sent chunked (no `Content-Length`) has no declared size to rate-check: it gets this whole time, and the in-flight cap bounds how many such uploads wait at once. It can be at most 2,147,483,647 ms (about 24.8 days, the longest a timer can wait), and the default is capped there for a huge `maxRequestBodyBytes`. |
 | `maxBackupBytes` | 256 MiB | Largest backup import. |
 | `crossOriginEmbedderPolicy` | `'credentialless'` | COEP header for the served app. |
+| `responseHeaders` | framing by your own origin only | Headers added to every HTTP answer: `{ name: value }`, with `null` to drop a default. See [Response headers and framing](#response-headers). |
 
 The size and count options (`maxRequestBodyBytes`, `maxConcurrentRequestBodies`, `maxBackupBytes`, `routeBodyTimeoutMs`) must be positive whole numbers. Anything else, such as `NaN`, `0` or a fraction, throws `InvalidServerConfigError` (`INVALID_SERVER_CONFIG`) when the server is created, instead of turning the limit off or refusing every request.
 
@@ -82,6 +83,7 @@ A body over `maxRequestBodyBytes` (or `maxBackupBytes`) is answered `413` before
 | `encryption` | | `{ required: true }` refuses plaintext uploads (`PLAINTEXT_REJECTED`) unless `allowPlaintextMigration`. |
 | `maxConnections` | 10,000 | Concurrent sessions; one more gets a retriable `MAX_CONNECTIONS`. |
 | `maxMessageBytes` | 32 MiB | Largest WebSocket message. |
+| `maxHandshakeBytes` | 1 MiB | Largest WebSocket message until the client's handshake is accepted (never above `maxMessageBytes`). A larger one closes the connection with 1009 before it is held whole or parsed, and logs `session.handshake_too_large`. A handshake carries about 46 bytes for each device that ever wrote to the data the client holds, plus its scope and query views; raise this above roughly 15,000 devices. |
 | `maxOpsPerBatch` | 1000 | Largest upload batch (`BATCH_TOO_LARGE`). |
 | `historyEpoch` | none | Names the history in the database; change it when the database is replaced by an older copy ([Name the history](/guide/backup-restore#name-the-history-historyepoch)). |
 | `acceptResuppliedHistory` | none | With a `historyEpoch`: `{ until: Date }`, the time until which devices may also send back operations other devices wrote ([Take back other devices' writes](/guide/backup-restore#take-back-other-devices-writes)). |
@@ -417,6 +419,33 @@ and `Sec-Fetch-Mode`, and therefore gets a 404. Either send the header the brows
 (`fetch(url, { headers: { Accept: 'text/html' } })`), or set `spaFallback: 'extensionless'`
 on `createProductionServer`, which answers every missing path without a file extension (outside
 `/assets/`) with the shell.
+
+## Response headers and framing {#response-headers}
+
+By default every HTTP answer says that only pages of its own origin may show it in a frame
+(`X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`), so another
+site cannot lay your app under its own page and have people click in it unawares.
+
+`responseHeaders` adds headers to static files, the app shell, your routes, errors and every other
+HTTP answer, and changes that default:
+
+| To | Set |
+|----|-----|
+| Let named sites embed the app | `'Content-Security-Policy': "frame-ancestors 'self' https://partner.example"` |
+| Let any site embed it | `'X-Frame-Options': null` |
+| Refuse every frame | `'X-Frame-Options': 'DENY'` |
+| Add a policy and keep the default framing | `'Content-Security-Policy': "default-src 'self'"` (without `frame-ancestors`) |
+| Add another header | `'Referrer-Policy': 'same-origin'` |
+
+- A header one of your routes sets itself wins on that route's answers.
+- Headers the server depends on cannot be set: the `Content-*` headers of a body (such as
+  `Content-Type`), caching (`Cache-Control`, `ETag`, `Vary`), `Set-Cookie`, CORS, COOP and COEP.
+  Such a name, an invalid one, or an invalid value throws when the server is created.
+- In [`createSharedServer`](#shared-server) each entry of `hosts` has its own `responseHeaders`,
+  which also apply while its runtime is not open. Answers that belong to no entry (the `421` for
+  an unknown host, the platform hosts) carry none.
+- An installed [offline shell](/guide/offline-patterns) keeps the headers its pages were cached
+  with, so a changed header reaches a device with the next deploy it accepts.
 
 ## Link previews and per-page metadata
 
