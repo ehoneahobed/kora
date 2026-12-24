@@ -658,11 +658,11 @@ async function sameBuildOrOwn(url, response) {
 // A server that cannot serve pages right now (5xx), or finds this browser's headers too
 // large (431: every reload would send them again), is no better than no network. Any other
 // answer is about the page itself: a redirect, a sign-in, a missing page. So is one that
-// says it is not a page: a file to download, or data.
+// says it is a file to download. JSON says nothing: gateways, and Kora's own server, answer a
+// page they cannot serve with it.
 function cannotServe(response) {
 	if (response.status !== 431 && !(response.status >= 500)) return false
-	const header = (name) => (response.headers && response.headers.get(name)) || ''
-	return !/^\\s*attachment/i.test(header('content-disposition')) && !/[/+]json\\b/i.test(header('content-type'))
+	return !/^\\s*attachment/i.test((response.headers && response.headers.get('content-disposition')) || '')
 }
 
 // The page then opens as if nothing had failed: leave a trace of what the server said (no

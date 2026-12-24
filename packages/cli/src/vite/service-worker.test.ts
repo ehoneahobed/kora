@@ -446,14 +446,18 @@ describe('generated worker: one build per active worker (RT-109)', () => {
 		},
 	)
 
-	test.each([
-		['a download', { 'content-disposition': 'attachment; filename="a.pdf"' }],
-		['JSON', { 'content-type': 'application/json; charset=utf-8' }],
-		['a problem document', { 'content-type': 'application/problem+json' }],
-	])('a failed answer that says it is %s is passed on', async (_name, headers) => {
+	// Gateways, and Kora's own server, answer a page they cannot serve with JSON.
+	test('a failure answered with JSON opens the app too', async () => {
 		const sw = worker(v1Files, null)
 		await sw.install()
-		sw.setNetwork(refused, 503, headers)
+		sw.setNetwork(refused, 503, { 'content-type': 'application/json' })
+		expect(await sw.get('/todos/42', 'navigate')).toBe(page('v1'))
+	})
+
+	test('a failed download is passed on', async () => {
+		const sw = worker(v1Files, null)
+		await sw.install()
+		sw.setNetwork(refused, 503, { 'content-disposition': 'attachment; filename="a.pdf"' })
 		expect(await sw.get('/todos/42', 'navigate')).toBe('refused')
 		expect(sw.warnings).toEqual([])
 	})
