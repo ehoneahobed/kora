@@ -180,6 +180,53 @@ describe('an upload judged while the store fails', () => {
 })
 
 describe('a delivery decided while the store fails', () => {
+	test('a caught-up device gets the end of its download although nothing new comes', async () => {
+		// No delivery poll: nothing but the failed push itself can bring the next one.
+		const { store, server, login } = await createHarness(schema, null, {
+			deliveryPollIntervalMs: 0,
+		})
+		await sendAndAwaitAck(await login('t', 'ann-1'), [project()])
+		const watermark = (await store.getMaxDeliverySequence?.()) ?? 0
+		expect(watermark).toBeGreaterThan(0)
+		let failed = 0
+		for (const method of ['getOperationsAfterDelivery', 'getOperationsAfterDeliveryIn'] as const) {
+			const read = (store[method] as (...args: unknown[]) => Promise<unknown>).bind(store)
+			vi.spyOn(store, method as 'getOperationsAfterDelivery').mockImplementation((async (
+				...args: unknown[]
+			) => {
+				// Twice, so a retry that fails is retried too.
+				if (failed < 2 && new Error().stack?.includes('streamDelivery')) {
+					failed += 1
+					throw new Error('Connection terminated unexpectedly')
+				}
+				return read(...args)
+			}) as never)
+		}
+		const reader = await login('t', 'ann-2', {
+			lastDeliverySequence: watermark,
+		} as Partial<SyncMessage>)
+		await vi.waitFor(
+			() => expect(lastWatermark(reader.messages)).toEqual([{ max: watermark, final: true }]),
+			{ timeout: 10_000 },
+		)
+		expect(failed).toBe(2)
+		await server.stop()
+	})
+
+	test('a relay that cannot be judged sends a client without a delivery stream to reconnect', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		const writer = await login('t', 'ann-1')
+		const legacy = await login('t', 'ann-2')
+		vi.spyOn(store, 'getOperationScopeSnapshots').mockRejectedValueOnce(
+			new Error('Connection terminated unexpectedly'),
+		)
+		await sendAndAwaitAck(writer, [project()])
+		await vi.waitFor(() => expect(legacy.client.isConnected()).toBe(false))
+		expect(errors(legacy).map((e) => [e.code, e.retriable])).toEqual([['SYNC_ERROR', true]])
+		const again = await login('t', 'ann-2')
+		await vi.waitFor(() => expect(deliveredOpIds(again.messages)).toHaveLength(1))
+	})
+
 	const lastWatermark = (messages: SyncMessage[]) =>
 		messages.flatMap((m) =>
 			m.type === 'operation-batch' && m.maxDeliverySequence !== undefined

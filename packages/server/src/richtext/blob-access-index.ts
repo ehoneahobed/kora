@@ -20,6 +20,8 @@ const HEX_HASH = /^[0-9a-f]{64}$/
 interface ScopeEntry {
 	/** Blob and manifest hashes referenced by live records in the scope. */
 	direct: Set<string>
+	/** Referenced manifests whose chunk lists could not be read: see {@link BlobAccessIndex.isReferenced}. */
+	unread: string[]
 	builtAtMs: number
 	/** The invalidation generations this set was built against. */
 	stamp: GenerationStamp
@@ -86,7 +88,7 @@ export class BlobAccessIndex {
 	/** Rebuilds in progress per scope key, shared by concurrent lookups (RT-17). */
 	private readonly inflight = new Map<
 		string,
-		{ promise: Promise<Set<string>>; stamp: GenerationStamp }
+		{ promise: Promise<ScopeEntry>; stamp: GenerationStamp }
 	>()
 	/** manifestHash -> chunk hashes it lists (only from bytes verified against the hash). */
 	private readonly manifestChunks = new Map<string, string[]>()
@@ -134,12 +136,25 @@ export class BlobAccessIndex {
 	/**
 	 * True when a live record inside `scopes` references `hash`.
 	 *
+	 * Throws when that cannot be told: a manifest a record references could not be read, and
+	 * `hash` may be a chunk it lists. The read is tried again on the next question.
+	 *
 	 * @param scopes - The session's download scope, or undefined for unscoped
 	 * @param hash - The requested content hash
 	 */
 	async isReferenced(scopes: ScopeMap | undefined, hash: string): Promise<boolean> {
 		if (!HEX_HASH.test(hash)) return false
-		const direct = await this.directHashes(scopes)
+		const entry = await this.scopeEntry(scopes)
+		if (await this.reachable(entry.direct, hash)) return true
+		if (entry.unread.length === 0) return false
+		const { unread, error } = await this.loadManifests(entry.unread)
+		entry.unread = unread
+		if (await this.reachable(entry.direct, hash)) return true
+		if (unread.length > 0) throw error
+		return false
+	}
+
+	private async reachable(direct: ReadonlySet<string>, hash: string): Promise<boolean> {
 		if (direct.has(hash)) return true
 		const manifests = this.chunkManifests.get(hash)
 		if (!manifests) return false
@@ -191,9 +206,10 @@ export class BlobAccessIndex {
 		const { hash, scopes, owner } = request
 		if (!HEX_HASH.test(hash)) return false
 		if (request.alreadyReferenced?.has(hash)) return true
-		if (await this.isReferenced(scopes, hash)) return true
+		// Owners first: a writer that pushed the bytes needs no manifest read.
 		const owners = (await this.ownersOf([hash])).get(hash) ?? []
 		if (owners.includes(owner)) return true
+		if (await this.isReferenced(scopes, hash)) return true
 		if (owners.length > 0) return false
 		if (scopes !== undefined && (await this.isReferenced(undefined, hash))) return false
 		// With a central store a bare reference never claims a hash (RT-25): the writer
@@ -295,7 +311,7 @@ export class BlobAccessIndex {
 		return result
 	}
 
-	private async directHashes(scopes: ScopeMap | undefined): Promise<Set<string>> {
+	private async scopeEntry(scopes: ScopeMap | undefined): Promise<ScopeEntry> {
 		const partitionKey = scopes ? stableKey(scopes) : '*'
 		const collections = this.blobCollections(scopes)
 		const cached = this.byScope.get(partitionKey)
@@ -304,7 +320,7 @@ export class BlobAccessIndex {
 				// Most recently used last: the cap evicts from the front.
 				this.byScope.delete(partitionKey)
 				this.byScope.set(partitionKey, cached)
-				return cached.direct
+				return cached
 			}
 			this.byScope.delete(partitionKey)
 		}
@@ -312,17 +328,21 @@ export class BlobAccessIndex {
 		if (running && this.isCurrent(running.stamp)) return running.promise
 
 		const stamp = this.currentStamp(collections.map((c) => c.collection))
-		const promise = this.build(scopes, collections)
-		const entry = { promise, stamp }
-		this.inflight.set(partitionKey, entry)
+		const promise = this.build(scopes, collections).then(({ direct, unread }) => ({
+			direct,
+			unread,
+			builtAtMs: Date.now(),
+			stamp,
+		}))
+		const building = { promise, stamp }
+		this.inflight.set(partitionKey, building)
 		try {
-			const direct = await promise
+			const entry = await promise
 			// Only cache a set nothing invalidated while it was being built.
-			if (this.isCurrent(stamp))
-				this.remember(partitionKey, { direct, builtAtMs: Date.now(), stamp })
-			return direct
+			if (this.isCurrent(stamp)) this.remember(partitionKey, entry)
+			return entry
 		} finally {
-			if (this.inflight.get(partitionKey) === entry) this.inflight.delete(partitionKey)
+			if (this.inflight.get(partitionKey) === building) this.inflight.delete(partitionKey)
 		}
 	}
 
@@ -367,7 +387,7 @@ export class BlobAccessIndex {
 	private async build(
 		scopes: ScopeMap | undefined,
 		collections: Array<{ collection: string; fields: string[] }>,
-	): Promise<Set<string>> {
+	): Promise<{ direct: Set<string>; unread: string[] }> {
 		const direct = new Set<string>()
 		const manifests: string[] = []
 		for (const { collection, fields } of collections) {
@@ -385,25 +405,33 @@ export class BlobAccessIndex {
 				}
 			}
 		}
-		await this.loadManifests(manifests)
-		return direct
+		const { unread } = await this.loadManifests(manifests)
+		return { direct, unread }
 	}
 
-	/** Read unknown manifests from the central store, verifying them against their hash. */
-	private async loadManifests(manifestHashes: string[]): Promise<void> {
-		if (!this.resolveBlobChunk) return
+	/**
+	 * Read unknown manifests from the central store, verifying them against their hash.
+	 * Returns those whose read failed (not those the store does not hold), and the last error.
+	 */
+	private async loadManifests(
+		manifestHashes: string[],
+	): Promise<{ unread: string[]; error?: unknown }> {
+		const failed: { unread: string[]; error?: unknown } = { unread: [] }
+		if (!this.resolveBlobChunk) return failed
 		for (const manifestHash of manifestHashes) {
 			if (this.manifestChunks.has(manifestHash)) continue
 			let bytes: Uint8Array | null = null
 			try {
 				bytes = await this.resolveBlobChunk(manifestHash)
-			} catch {
-				bytes = null
+			} catch (error) {
+				failed.unread.push(manifestHash)
+				failed.error = error
 			}
 			if (bytes === null) continue
 			if ((await hashBlob(bytes)) !== manifestHash) continue
 			this.observeVerifiedBytes(manifestHash, bytes)
 		}
+		return failed
 	}
 
 	private async ownersOf(hashes: string[]): Promise<Map<string, string[]>> {

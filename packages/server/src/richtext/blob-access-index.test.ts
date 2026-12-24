@@ -51,6 +51,47 @@ async function storeWith(ref: Record<string, unknown>, owner = 'alice') {
 const alice = { files: { owner: 'alice' }, notes: { owner: 'alice' } }
 const bob = { files: { owner: 'bob' }, notes: { owner: 'bob' } }
 
+describe('a manifest that cannot be read', () => {
+	const setup = async () => {
+		const { chunkHashes, manifest, manifestHash, blobHash } = await chunked()
+		const store = await storeWith({ hash: blobHash, size: 16, manifestHash })
+		let failing = true
+		const resolve = vi.fn(async (hash: string) => {
+			if (failing) throw new Error('blob store unreachable')
+			return hash === manifestHash ? manifest : null
+		})
+		const chunk = chunkHashes[0] ?? ''
+		return {
+			index: new BlobAccessIndex(store, resolve, 60_000),
+			chunk,
+			manifestHash,
+			recover: () => {
+				failing = false
+			},
+		}
+	}
+
+	test('its chunks are neither allowed nor refused, and are known once it can be', async () => {
+		const { index, chunk, manifestHash, recover } = await setup()
+		const reference = { hash: chunk, scopes: alice, owner: 'alice' }
+		await expect(index.authorizeReference(reference)).rejects.toThrow('blob store unreachable')
+		// What does not depend on it is answered.
+		expect(await index.isReferenced(alice, manifestHash)).toBe(true)
+		expect(await index.isReferenced(bob, chunk)).toBe(false)
+		recover()
+		// Within the time a scope's set is kept: the failure was not kept with it.
+		expect(await index.authorizeReference(reference)).toBe(true)
+	})
+
+	test('a writer that pushed the bytes is not held up by it', async () => {
+		const { index } = await setup()
+		const bytes = enc('mine')
+		const hash = await hashBlob(bytes)
+		await index.recordPush(hash, bytes, 'alice')
+		expect(await index.authorizeReference({ hash, scopes: alice, owner: 'alice' })).toBe(true)
+	})
+})
+
 describe('BlobAccessIndex (RT-1)', () => {
 	test('a hash is referenced only for scopes containing a live record that uses it', async () => {
 		const { blobHash } = await chunked()

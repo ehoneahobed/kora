@@ -204,6 +204,9 @@ export const DEFAULT_MAX_QUEUED_MESSAGES = 10_000
 export const DEFAULT_MAX_QUEUED_BYTES = 64 * 1024 * 1024
 /** Messages that may wait before a handshake is accepted (the handshake and a few more). */
 const PRE_HANDSHAKE_QUEUED_MESSAGES = 16
+/** First wait before a failed delivery push is tried again; it doubles up to the maximum. */
+const DELIVERY_RETRY_MS = 250
+const DELIVERY_RETRY_MAX_MS = 10_000
 
 const DEFAULT_BATCH_SIZE = 100
 const DEFAULT_SCHEMA_VERSION = 1
@@ -935,6 +938,9 @@ export class ClientSession {
 	private deliveryFinalizeOwed = false
 	/** The initial stream failed before sending anything: the next push starts it over. */
 	private initialStreamOwed = false
+	/** Pushes again after one failed: nothing else has to come for the client to catch up. */
+	private deliveryRetryTimer: ReturnType<typeof setTimeout> | null = null
+	private deliveryRetryDelayMs = DELIVERY_RETRY_MS
 	private smoothedRttMs: number | null = null
 	private rttVarianceMs = 0
 	/**
@@ -1291,6 +1297,11 @@ export class ClientSession {
 					nodeId: this.clientNodeId ?? undefined,
 					error: error instanceof Error ? error.message : String(error),
 				})
+				// This client has no delivery stream to repeat what the relay lost: reconnecting,
+				// it is sent every operation its version vector lacks.
+				if (this.isClosed()) return
+				this.sendError('SYNC_ERROR', 'A change could not be relayed. Reconnect to get it.', true)
+				this.close('relay failed')
 			})
 	}
 
@@ -1328,6 +1339,7 @@ export class ClientSession {
 					initial,
 				)
 				this.deliveryFinalizeOwed = false
+				this.deliveryRetryDelayMs = DELIVERY_RETRY_MS
 			} catch (error) {
 				if (error instanceof DeliveryStreamInterrupted) {
 					// The queued retransmission continues from the acknowledged position.
@@ -1342,7 +1354,9 @@ export class ClientSession {
 				}
 				// A failed push (for example a transient store read error) must not reject the
 				// chain and stall every future push. What it did not send stays above the send
-				// cursor, so the next wake-up (a relay or the delivery poll) sends it.
+				// cursor for the next push. That one is scheduled here: a client that has every
+				// operation but not the end of its initial stream gets no other wake-up.
+				this.scheduleDeliveryRetry()
 				this.logger?.log({
 					timestamp: Date.now(),
 					level: 'warn',
@@ -1353,6 +1367,20 @@ export class ClientSession {
 				})
 			}
 		})
+	}
+
+	/** Push again after a failure, backed off while it lasts and spread over the sessions. */
+	private scheduleDeliveryRetry(): void {
+		if (this.deliveryRetryTimer !== null || this.isClosed()) return
+		this.deliveryRetryTimer = setTimeout(
+			() => {
+				this.deliveryRetryTimer = null
+				this.pushDeliveryStream('continue')
+			},
+			this.deliveryRetryDelayMs * (0.5 + Math.random() / 2),
+		)
+		this.deliveryRetryTimer.unref?.()
+		this.deliveryRetryDelayMs = Math.min(this.deliveryRetryDelayMs * 2, DELIVERY_RETRY_MAX_MS)
 	}
 
 	private async relayVisibleOperations(operations: Operation[]): Promise<void> {
@@ -2045,6 +2073,10 @@ export class ClientSession {
 		if (this.retransmitTimer !== null) {
 			clearTimeout(this.retransmitTimer)
 			this.retransmitTimer = null
+		}
+		if (this.deliveryRetryTimer !== null) {
+			clearTimeout(this.deliveryRetryTimer)
+			this.deliveryRetryTimer = null
 		}
 		if (this.tombstoneRetryTimer !== null) {
 			clearTimeout(this.tombstoneRetryTimer)
@@ -6300,12 +6332,10 @@ export class ClientSession {
 	private async scopeSnapshotsFor(
 		operations: Operation[],
 	): Promise<Map<string, OperationScopeSnapshot>> {
+		// A failed read is not "no snapshot": judged without it, an operation could reach a
+		// client that may not see it, or be skipped for one that may.
 		if (!this.store.getOperationScopeSnapshots || operations.length === 0) return new Map()
-		try {
-			return await this.store.getOperationScopeSnapshots(operations.map((op) => op.id))
-		} catch {
-			return new Map()
-		}
+		return this.store.getOperationScopeSnapshots(operations.map((op) => op.id))
 	}
 
 	/**
