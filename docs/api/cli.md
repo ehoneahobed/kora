@@ -618,7 +618,7 @@ linked to.
 ## cloud data
 
 ```bash
-kora cloud data [--json]
+kora cloud data [--tables] [--json]
 ```
 
 Shows where production's data came from and what each backup holds, for the Kora Cloud project this
@@ -635,6 +635,11 @@ folder is linked to. It only reads.
 - Each backup and import, with its tables, rows, size, operations and files. An `expired` one is
   only a record: its copy has been deleted.
 
+`--tables` lists each table's rows under each backup, which shows whether particular records are in
+it. The app's own tables come first. Those Kora's server keeps for itself, such as its operation
+log, are marked, so operations aren't taken for records. Backups made before Kora Cloud counted
+tables one by one have totals only, and so does a copy whose rows didn't match after restoring.
+
 `--json` prints one object and nothing else. Fields are only ever added, and `schemaVersion` changes
 if one ever has to change meaning. It never holds a download or upload link.
 
@@ -645,7 +650,7 @@ if one ever has to change meaning. It never holds a download or upload link.
 | `deployed`, `backupsAvailable` | Whether production has a version, and whether this Kora Cloud makes backups. |
 | `lastReplacement` | The newest of `replacements` whose `status` is `done`, or null. |
 | `replacements` | The last five attempts, newest first: `id`, `status`, `failure`, `createdAt`, `finishedAt`, `from` (`backupId`, `kind`, `createdAt`) and `replacedDataKeptUntil`. `from.kind` is `import`, `backup`, or null when that backup is no longer listed. Null when this Kora Cloud is too old to say. |
-| `backups` | The newest 60, newest first: `id`, `status`, `trigger`, `createdAt`, `startedAt`, `finishedAt`, `failure`, `database` (`tables`, `rows`, `bytes`), `operations`, `files` (`included`, `count`, `bytes`) and `additionalDatabases` (`id`, `status`, `database`). `database`, `operations` and `files` are null when there is nothing to report, as for a backup still running or a copy that failed. |
+| `backups` | The newest 60, newest first: `id`, `status`, `trigger`, `createdAt`, `startedAt`, `finishedAt`, `failure`, `database` (`tables`, `rows`, `bytes`, `tableRows`), `operations`, `files` (`included`, `count`, `bytes`) and `additionalDatabases` (`id`, `status`, `database`). `database`, `operations` and `files` are null when there is nothing to report, as for a backup still running or a copy that failed. `tableRows` lists `name` (`schema.table`), `rows` and `kora` (kept by Kora itself); it is null when it wasn't recorded and for all but the newest 10 backups, and can hold fewer than `tables`. |
 
 ---
 
