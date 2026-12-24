@@ -1613,7 +1613,12 @@ export class SyncEngine {
 			serverFrontier: this.serverFrontier,
 			blockedFailure: this.blockedFailure,
 		}
-		if (this.suspensionReason) return { ...base, status: 'auth-required' }
+		// 'auth-loading' is a wait, not a sign-out: the session is being restored, or the user is
+		// signed in and only a fresh token is missing because the server can't be reached. Asking
+		// them to sign in would be wrong, and impossible offline: it reads as the states below.
+		if (this.suspensionReason && this.suspensionReason !== 'auth-loading') {
+			return { ...base, status: 'auth-required' }
+		}
 		if (locked) return { ...base, status: 'encryption-locked' }
 		switch (this.state) {
 			case 'disconnected':

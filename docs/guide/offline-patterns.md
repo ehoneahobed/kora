@@ -236,8 +236,8 @@ function SyncIndicator() {
 | `'reconnecting'` | Connection lost; reconnecting with backoff |
 | `'syncing'` | Actively exchanging operations |
 | `'synced'` | All local operations acknowledged by the server |
-| `'offline'` | No connection to the sync server |
-| `'auth-required'` | Sync waits for a sign-in or a fresh credential |
+| `'offline'` | No connection to the sync server. Also a signed-in user whose access token ran out while the server can't be reached (`reason: 'auth-loading'`): sync resumes by itself |
+| `'auth-required'` | Sync waits for someone to sign in |
 | `'encryption-locked'` | Sync waits for `app.encryption.unlock()` (end-to-end encryption) |
 | `'clock-error'` | Device clock is too far ahead of the server to sync safely |
 | `'error'` | Connection failed (will retry automatically) |
