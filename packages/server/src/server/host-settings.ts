@@ -1,11 +1,17 @@
-import type { ProductionServerConfig } from './production-server'
+import type { ProductionOperationalAuth, ProductionServerConfig } from './production-server'
+import { InvalidServerConfigError } from './server-config-error'
 import type { TrustProxySetting } from './trust-proxy'
 
 /**
  * Fills what the app left out of its production server config from the settings a host sets
  * (Kora Cloud sets all of them; a self-hoster can set any): `KORA_TRUST_PROXY` and the
- * operational tokens `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN`. A value the
- * app passes always wins.
+ * operational tokens `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN`,
+ * `KORA_INSIGHTS_TOKEN`. A value the app passes always wins.
+ *
+ * With `operationalAuth: { mode: 'disabled' }` none of the host's tokens is read.
+ *
+ * @throws {InvalidServerConfigError} When `mode` is not a known value, or `'disabled'` comes with a
+ *   token or `allowPublic`
  */
 export function withHostSettings(
 	config: ProductionServerConfig,
@@ -19,12 +25,21 @@ export function withHostSettings(
 			? trustingSome(config.trustProxy)
 			: parseTrustProxy(env.KORA_TRUST_PROXY)
 	const auth = config.operationalAuth ?? {}
+	const { trustProxy: _appTrustProxy, ...rest } = config
+	if (operationalMode(auth) === 'disabled') {
+		return {
+			...rest,
+			...(trustProxy !== undefined ? { trustProxy } : {}),
+			operationalAuth: { mode: 'disabled' },
+		}
+	}
 	const pick = (own: string | undefined, name: string): string | undefined =>
 		own || env[name]?.trim() || undefined
 	const adminToken = pick(auth.adminToken, 'KORA_ADMIN_TOKEN')
 	const metricsToken = pick(auth.metricsToken, 'KORA_METRICS_TOKEN')
 	const backupToken = pick(auth.backupToken, 'KORA_BACKUP_TOKEN')
-	const { trustProxy: _appTrustProxy, ...rest } = config
+	// An empty string passed by the app turns the host's insights token off.
+	const insightsToken = auth.insightsToken ?? env.KORA_INSIGHTS_TOKEN
 	return {
 		...rest,
 		...(trustProxy !== undefined ? { trustProxy } : {}),
@@ -33,8 +48,40 @@ export function withHostSettings(
 			...(adminToken ? { adminToken } : {}),
 			...(metricsToken ? { metricsToken } : {}),
 			...(backupToken ? { backupToken } : {}),
+			...(insightsToken !== undefined ? { insightsToken } : {}),
 		},
 	}
+}
+
+const OPERATIONAL_TOKENS = ['adminToken', 'metricsToken', 'backupToken', 'insightsToken'] as const
+
+/**
+ * Checks `operationalAuth.mode`. `'disabled'` cannot be half on: a token beside it (even an empty
+ * one) or `allowPublic` (even `false`) means the app expects an endpoint that is not there.
+ */
+function operationalMode(auth: ProductionOperationalAuth): 'tokens' | 'disabled' {
+	const mode: unknown = auth.mode ?? 'tokens'
+	if (mode === 'tokens') return 'tokens'
+	if (mode !== 'disabled') {
+		throw new InvalidServerConfigError('operationalAuth.mode', mode, "'tokens' or 'disabled'")
+	}
+	for (const option of OPERATIONAL_TOKENS) {
+		if (auth[option] !== undefined) {
+			throw new InvalidServerConfigError(
+				`operationalAuth.${option}`,
+				'(a token)',
+				"left out when operationalAuth.mode is 'disabled'",
+			)
+		}
+	}
+	if (auth.allowPublic !== undefined) {
+		throw new InvalidServerConfigError(
+			'operationalAuth.allowPublic',
+			auth.allowPublic,
+			"left out when operationalAuth.mode is 'disabled'",
+		)
+	}
+	return 'disabled'
 }
 
 /** A trustProxy setting, or undefined when it trusts no proxy. */
