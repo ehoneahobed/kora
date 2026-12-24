@@ -4667,6 +4667,7 @@ export class ClientSession {
 					// resolved, and a resubmission is acknowledged without being handed to
 					// the validator again (RT-43). Another device's is not: this session's rights
 					// decided it, and its author must still be able to send it under its own.
+					this.heldResupply.delete(op.id)
 					if (foreign) this.ignoredResupply.add(op.id)
 					else await this.recordResolution(op, 'ignored', null, null)
 					acknowledgedThrough = op.sequenceNumber
