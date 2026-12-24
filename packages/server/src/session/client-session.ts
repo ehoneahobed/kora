@@ -207,6 +207,8 @@ const PRE_HANDSHAKE_QUEUED_MESSAGES = 16
 /** First wait before a failed delivery push is tried again; it doubles up to the maximum. */
 const DELIVERY_RETRY_MS = 250
 const DELIVERY_RETRY_MAX_MS = 10_000
+/** Failed pushes in a row from which one is logged as an error: it is no passing hiccup. */
+const DELIVERY_FAILURES_TO_ERROR = 4
 
 const DEFAULT_BATCH_SIZE = 100
 const DEFAULT_SCHEMA_VERSION = 1
@@ -941,6 +943,8 @@ export class ClientSession {
 	/** Pushes again after one failed: nothing else has to come for the client to catch up. */
 	private deliveryRetryTimer: ReturnType<typeof setTimeout> | null = null
 	private deliveryRetryDelayMs = DELIVERY_RETRY_MS
+	/** Delivery pushes that failed since one last worked. */
+	private deliveryFailures = 0
 	private smoothedRttMs: number | null = null
 	private rttVarianceMs = 0
 	/**
@@ -1340,6 +1344,7 @@ export class ClientSession {
 				)
 				this.deliveryFinalizeOwed = false
 				this.deliveryRetryDelayMs = DELIVERY_RETRY_MS
+				this.deliveryFailures = 0
 			} catch (error) {
 				if (error instanceof DeliveryStreamInterrupted) {
 					// The queued retransmission continues from the acknowledged position.
@@ -1357,9 +1362,10 @@ export class ClientSession {
 				// cursor for the next push. That one is scheduled here: a client that has every
 				// operation but not the end of its initial stream gets no other wake-up.
 				this.scheduleDeliveryRetry()
+				this.deliveryFailures += 1
 				this.logger?.log({
 					timestamp: Date.now(),
-					level: 'warn',
+					level: this.deliveryFailures < DELIVERY_FAILURES_TO_ERROR ? 'warn' : 'error',
 					event: 'session.delivery_push_failed',
 					sessionId: this.sessionId,
 					nodeId: this.clientNodeId ?? undefined,

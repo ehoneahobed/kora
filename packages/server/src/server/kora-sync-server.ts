@@ -446,7 +446,20 @@ export class KoraSyncServer {
 		}
 		this.metrics.setSchemaVersion(this.schemaVersion)
 		this.blobLimits = config.blobLimits ?? {}
-		this.blobAccess = new BlobAccessIndex(this.store, config.resolveBlobChunk ?? null)
+		this.blobAccess = new BlobAccessIndex(
+			this.store,
+			config.resolveBlobChunk ?? null,
+			undefined,
+			undefined,
+			(manifestHash, error) =>
+				this.logger.log({
+					timestamp: Date.now(),
+					level: 'error',
+					event: 'blob.manifest_unreadable',
+					error: error instanceof Error ? error.message : String(error),
+					details: { manifestHash },
+				}),
+		)
 		this.encryptionKeys = new EncryptionKeyService(this.store)
 		this.blobChunkRelay = new BlobChunkRelay(
 			config.resolveBlobChunk,

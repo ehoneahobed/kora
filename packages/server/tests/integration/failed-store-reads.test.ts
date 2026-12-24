@@ -181,9 +181,15 @@ describe('an upload judged while the store fails', () => {
 
 describe('a delivery decided while the store fails', () => {
 	test('a caught-up device gets the end of its download although nothing new comes', async () => {
+		const levels: string[] = []
 		// No delivery poll: nothing but the failed push itself can bring the next one.
 		const { store, server, login } = await createHarness(schema, null, {
 			deliveryPollIntervalMs: 0,
+			logger: {
+				log: (entry) => {
+					if (entry.event === 'session.delivery_push_failed') levels.push(entry.level)
+				},
+			},
 		})
 		await sendAndAwaitAck(await login('t', 'ann-1'), [project()])
 		const watermark = (await store.getMaxDeliverySequence?.()) ?? 0
@@ -194,8 +200,8 @@ describe('a delivery decided while the store fails', () => {
 			vi.spyOn(store, method as 'getOperationsAfterDelivery').mockImplementation((async (
 				...args: unknown[]
 			) => {
-				// Twice, so a retry that fails is retried too.
-				if (failed < 2 && new Error().stack?.includes('streamDelivery')) {
+				// More than once, so a retry that fails is retried too.
+				if (failed < 4 && new Error().stack?.includes('streamDelivery')) {
 					failed += 1
 					throw new Error('Connection terminated unexpectedly')
 				}
@@ -207,11 +213,13 @@ describe('a delivery decided while the store fails', () => {
 		} as Partial<SyncMessage>)
 		await vi.waitFor(
 			() => expect(lastWatermark(reader.messages)).toEqual([{ max: watermark, final: true }]),
-			{ timeout: 10_000 },
+			{ timeout: 15_000 },
 		)
-		expect(failed).toBe(2)
+		expect(failed).toBe(4)
+		// One that goes on failing is no passing hiccup.
+		expect(levels).toEqual(['warn', 'warn', 'warn', 'error'])
 		await server.stop()
-	})
+	}, 20_000)
 
 	test('a relay that cannot be judged sends a client without a delivery stream to reconnect', async () => {
 		const { store, login } = await createHarness(schema, auth)
@@ -263,5 +271,69 @@ describe('a delivery decided while the store fails', () => {
 		await server.whenIdle()
 		expect(deliveredOpIds(reader.messages)).toContain(rename.id)
 		await server.stop()
+	})
+})
+
+describe('a file whose manifest cannot be read', () => {
+	const files = defineSchema({
+		version: 1,
+		collections: { files: { fields: { owner: t.string(), doc: t.blob().optional() } } },
+	})
+	const perUser = new TokenAuthProvider({
+		validate: async (token) => ({ userId: token, scopes: { files: { owner: token } } }),
+	})
+	const manifestHash = 'b'.repeat(64)
+	const file = (node: string, seq: number, id: string, owner: string, manifest?: string) =>
+		makeOp(node, seq, {
+			collection: 'files',
+			recordId: id,
+			data: {
+				owner,
+				...(manifest
+					? {
+							doc: {
+								hash: 'a'.repeat(64),
+								size: 3,
+								mimeType: 'a/b',
+								filename: 'f',
+								manifestHash: manifest,
+							},
+						}
+					: {}),
+			},
+		})
+	const serverWithFileOf = async (owner: string) => {
+		const unreadable: unknown[] = []
+		const harness = await createHarness(files, perUser, {
+			resolveBlobChunk: async () => {
+				throw new Error('403')
+			},
+			logger: {
+				log: (entry) => {
+					if (entry.event === 'blob.manifest_unreadable') unreadable.push(entry.details)
+				},
+			},
+		})
+		await harness.store.applyRemoteOperation(file('other', 1, 'f1', owner, manifestHash))
+		const client = await harness.login('ann', 'ann-1')
+		client.send(
+			batch([file('ann-1', 1, 'f2', 'ann', 'c'.repeat(64)), file('ann-1', 2, 'f3', 'ann')]),
+		)
+		return { ...harness, client, unreadable }
+	}
+
+	test("of another user's does not hold up a device's uploads", async () => {
+		const { store, client, unreadable } = await serverWithFileOf('bob')
+		await vi.waitFor(async () => expect(await store.findRecord('files', 'f3')).not.toBeNull())
+		expect(rejections(client)).toHaveLength(1)
+		expect(errors(client)).toEqual([])
+		expect(unreadable).toEqual([])
+	})
+
+	test("of the device's own user has it send again, and the log names the manifest", async () => {
+		const { client, unreadable } = await serverWithFileOf('ann')
+		await vi.waitFor(() => expect(errors(client).map((e) => e.retriable)).toEqual([true]))
+		expect(rejections(client)).toEqual([])
+		expect(unreadable).toEqual([{ manifestHash }])
 	})
 })

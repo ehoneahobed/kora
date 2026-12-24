@@ -104,6 +104,7 @@ export class BlobAccessIndex {
 		private readonly resolveBlobChunk: ResolveBlobChunk | null,
 		private readonly ttlMs: number = DEFAULT_BLOB_ACCESS_CACHE_TTL_MS,
 		private readonly maxScopeSets: number = DEFAULT_MAX_SCOPE_SETS,
+		private readonly onUnreadableManifest?: (manifestHash: string, error: unknown) => void,
 	) {}
 
 	/**
@@ -147,11 +148,12 @@ export class BlobAccessIndex {
 		const entry = await this.scopeEntry(scopes)
 		if (await this.reachable(entry.direct, hash)) return true
 		if (entry.unread.length === 0) return false
-		const { unread, error } = await this.loadManifests(entry.unread)
+		const { unread, failure } = await this.loadManifests(entry.unread)
 		entry.unread = unread
 		if (await this.reachable(entry.direct, hash)) return true
-		if (unread.length > 0) throw error
-		return false
+		if (!failure) return false
+		this.onUnreadableManifest?.(failure.hash, failure.error)
+		throw failure.error
 	}
 
 	private async reachable(direct: ReadonlySet<string>, hash: string): Promise<boolean> {
@@ -211,12 +213,13 @@ export class BlobAccessIndex {
 		if (owners.includes(owner)) return true
 		if (await this.isReferenced(scopes, hash)) return true
 		if (owners.length > 0) return false
-		if (scopes !== undefined && (await this.isReferenced(undefined, hash))) return false
 		// With a central store a bare reference never claims a hash (RT-25): the writer
 		// must push the bytes first (the client's outbound preparer does), so a guessed
 		// hash cannot be pre-claimed to read content another tenant uploads later, and
-		// the answer is the same whether or not someone else holds the content.
+		// the answer is the same whether or not someone else holds the content. Nobody else's
+		// records are looked at: a file of theirs that cannot be read is not this writer's.
 		if (this.resolveBlobChunk) return false
+		if (scopes !== undefined && (await this.isReferenced(undefined, hash))) return false
 		return this.claim(hash, owner)
 	}
 
@@ -411,27 +414,28 @@ export class BlobAccessIndex {
 
 	/**
 	 * Read unknown manifests from the central store, verifying them against their hash.
-	 * Returns those whose read failed (not those the store does not hold), and the last error.
+	 * Stops at the first read that fails: when the store is down, the others would fail as well,
+	 * one timeout each. Returns what is left to read (not what the store does not hold), the
+	 * failed one last, so one broken manifest never keeps the others from being read next time.
 	 */
 	private async loadManifests(
 		manifestHashes: string[],
-	): Promise<{ unread: string[]; error?: unknown }> {
-		const failed: { unread: string[]; error?: unknown } = { unread: [] }
-		if (!this.resolveBlobChunk) return failed
-		for (const manifestHash of manifestHashes) {
+	): Promise<{ unread: string[]; failure?: { hash: string; error: unknown } }> {
+		if (!this.resolveBlobChunk) return { unread: [] }
+		for (const [index, manifestHash] of manifestHashes.entries()) {
 			if (this.manifestChunks.has(manifestHash)) continue
 			let bytes: Uint8Array | null = null
 			try {
 				bytes = await this.resolveBlobChunk(manifestHash)
 			} catch (error) {
-				failed.unread.push(manifestHash)
-				failed.error = error
+				const rest = manifestHashes.slice(index + 1).filter((hash) => hash !== manifestHash)
+				return { unread: [...rest, manifestHash], failure: { hash: manifestHash, error } }
 			}
 			if (bytes === null) continue
 			if ((await hashBlob(bytes)) !== manifestHash) continue
 			this.observeVerifiedBytes(manifestHash, bytes)
 		}
-		return failed
+		return { unread: [] }
 	}
 
 	private async ownersOf(hashes: string[]): Promise<Map<string, string[]>> {

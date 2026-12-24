@@ -83,6 +83,61 @@ describe('a manifest that cannot be read', () => {
 		expect(await index.authorizeReference(reference)).toBe(true)
 	})
 
+	test("another tenant's does not hold up a reference that is refused either way", async () => {
+		const { index, chunk } = await setup()
+		const unknown = await hashBlob(enc('never pushed'))
+		for (const hash of [unknown, chunk]) {
+			expect(await index.authorizeReference({ hash, scopes: bob, owner: 'bob' })).toBe(false)
+		}
+	})
+
+	test('reading stops at it, reports it, and still gets to the ones that can be read', async () => {
+		const store = new MemoryServerStore('s')
+		await store.setSchema(schema)
+		const refs: Array<{ manifestHash: string; manifest: Uint8Array; chunk: string }> = []
+		for (let i = 0; i < 5; i++) {
+			const chunk = await hashBlob(enc(`chunk ${i}`))
+			const manifest = enc(JSON.stringify({ blobHash: 'x', size: 1, chunkHashes: [chunk] }))
+			const manifestHash = await hashBlob(manifest)
+			refs.push({ manifestHash, manifest, chunk })
+			const doc = { hash: await hashBlob(enc(`blob ${i}`)), size: 1, manifestHash }
+			await store.applyRemoteOperation(op({ data: { owner: 'alice', doc } }))
+		}
+		const broken = refs[1]?.manifestHash
+		const reads: string[] = []
+		const resolve = async (hash: string) => {
+			reads.push(hash)
+			if (hash === broken) throw new Error('403')
+			return refs.find((ref) => ref.manifestHash === hash)?.manifest ?? null
+		}
+		const reported: string[] = []
+		const index = new BlobAccessIndex(store, resolve, 60_000, undefined, (hash) =>
+			reported.push(hash),
+		)
+		// The last one is behind the broken one: it is reached all the same.
+		expect(await index.isReferenced(alice, refs[4]?.chunk ?? '')).toBe(true)
+		reads.length = 0
+		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toThrow('403')
+		expect(reads).toEqual([broken])
+		expect(reported).toEqual([broken])
+	})
+
+	test('while nothing can be read, a question costs one read more than the first', async () => {
+		const store = new MemoryServerStore('s')
+		await store.setSchema(schema)
+		for (let i = 0; i < 20; i++) {
+			const hash = await hashBlob(enc(`manifest ${i}`))
+			const doc = { hash, size: 1, manifestHash: hash }
+			await store.applyRemoteOperation(op({ data: { owner: 'alice', doc } }))
+		}
+		const resolve = vi.fn(async () => {
+			throw new Error('blob store unreachable')
+		})
+		const index = new BlobAccessIndex(store, resolve, 60_000)
+		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toThrow('unreachable')
+		expect(resolve).toHaveBeenCalledTimes(2)
+	})
+
 	test('a writer that pushed the bytes is not held up by it', async () => {
 		const { index } = await setup()
 		const bytes = enc('mine')
