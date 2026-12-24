@@ -106,6 +106,7 @@ export type {
 	ProductionShellRequest,
 	ProductionServer,
 } from './server/production-server'
+export type { ResponseHeadersConfig } from './server/response-headers'
 export { SharedServerStateError, createSharedServer } from './server/shared-server'
 export type {
 	DrainResult,

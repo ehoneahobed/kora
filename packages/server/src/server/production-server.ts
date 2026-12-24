@@ -34,6 +34,7 @@ import { isOperationalPath, requestPathname, targetsOperational } from './operat
 import { tokensMatch } from './operational-token'
 import type { OperationsCommittedHandler } from './operations-committed'
 import { NOT_FOUND_ANSWER, answerNotFound, refuseUpgrade } from './plain-answers'
+import { type ResponseHeadersConfig, resolveResponseHeaders } from './response-headers'
 import type { ProductionHttpRouteContext } from './route-context'
 import { InvalidServerConfigError } from './server-config-error'
 import { type ShellMeta, applyShellMeta } from './shell-meta'
@@ -62,6 +63,25 @@ export interface ProductionServerConfig {
 	 * when every embedded resource explicitly opts in with CORP/CORS headers.
 	 */
 	crossOriginEmbedderPolicy?: 'credentialless' | 'require-corp' | 'unsafe-none'
+	/**
+	 * Headers added to every HTTP answer: static files, the app shell, routes and errors. What
+	 * a route sets itself wins. A header the server depends on (`Content-Type`, `Cache-Control`,
+	 * `Cross-Origin-*-Policy`, CORS, ...) is refused at creation.
+	 *
+	 * By default only pages of the same origin may frame the app: `X-Frame-Options: SAMEORIGIN`
+	 * and `Content-Security-Policy: frame-ancestors 'self'`. A `Content-Security-Policy` with
+	 * `frame-ancestors` replaces both; one without it keeps `X-Frame-Options`. An
+	 * `X-Frame-Options` of your own also replaces both, and `null` leaves both out.
+	 *
+	 * @example
+	 * ```typescript
+	 * responseHeaders: {
+	 *   'Content-Security-Policy': "frame-ancestors 'self' https://partner.example.com",
+	 *   'Strict-Transport-Security': 'max-age=31536000',
+	 * }
+	 * ```
+	 */
+	responseHeaders?: ResponseHeadersConfig
 	/**
 	 * Optional HTTP route handlers mounted before static file serving.
 	 *
@@ -461,6 +481,7 @@ export function createProductionRuntime(
 	}
 	const crossOriginEmbedderPolicy = config.crossOriginEmbedderPolicy ?? 'credentialless'
 	const originPolicy = createOriginPolicy(config.allowedOrigins)
+	const responseHeaders = resolveResponseHeaders(config.responseHeaders)
 
 	// Files go where the host says, unless the app wired blob handling itself.
 	const wiresBlobsItself =
@@ -839,6 +860,7 @@ export function createProductionRuntime(
 		res: import('node:http').ServerResponse,
 		result: ProductionHttpRouteResponse,
 	): void {
+		if (result.headers) responseHeaders.yieldTo(res, result.headers)
 		if (result.raw !== undefined) {
 			res.writeHead(result.status, {
 				'Content-Type': 'application/octet-stream',
@@ -1046,6 +1068,7 @@ export function createProductionRuntime(
 		req: import('node:http').IncomingMessage,
 		res: import('node:http').ServerResponse,
 	): Promise<void> {
+		responseHeaders.apply(res)
 		// COOP/COEP headers required for SharedArrayBuffer (OPFS persistence)
 		res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
 		res.setHeader('Cross-Origin-Embedder-Policy', crossOriginEmbedderPolicy)
