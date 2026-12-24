@@ -36,6 +36,7 @@ import type {
 	StoreTransactionResult,
 } from '../store/server-store'
 import { decisionStoreFor, runAsDecision } from '../store/server-store'
+import { readStoredRow } from '../store/stored-row'
 import type { KoraSyncServer } from './kora-sync-server'
 
 /**
@@ -241,27 +242,6 @@ function recordMatchesScope(
 	scope: ScopeMap,
 ): boolean {
 	return recordMatchesScopes(collection, record, scope)
-}
-
-/**
- * Read a record as stored, including a soft-deleted one, for authorization. Returns
- * null when it was never written (or the store cannot read the collection).
- */
-async function readStoredRecord(
-	store: ServerStore,
-	collection: string,
-	id: string,
-): Promise<MaterializedRecord | null> {
-	try {
-		const rows = await store.queryCollection(collection, {
-			where: { id },
-			includeDeleted: true,
-			limit: 1,
-		})
-		return rows[0] ?? null
-	} catch {
-		return null
-	}
 }
 
 /** Picks only the given keys from a record (used to capture previousData). */
@@ -514,7 +494,7 @@ export function createRouteContext(
 		// must be in scope, and so must the record after the write. A scoped route
 		// therefore cannot edit, delete, take over or same-id-overwrite a record that
 		// belongs to someone else.
-		const stored = scope ? await readStoredRecord(source, op.collection, op.recordId) : null
+		const stored = scope ? await readStoredRow(source, op.collection, op.recordId) : null
 		let decision = authorizeUplinkWrite(op, stored, scope)
 		// A scoped route may only point at parents and blob content inside its scope
 		// (RT-11, RT-13), exactly like a sync session.
@@ -523,7 +503,7 @@ export function createRouteContext(
 				op,
 				stored,
 				scope,
-				(collection, id) => readStoredRecord(source, collection, id),
+				(collection, id) => readStoredRow(source, collection, id),
 				source,
 			)
 		}
@@ -661,14 +641,14 @@ export function createRouteContext(
 						const stored = scope
 							? context.readStoredRow
 								? await context.readStoredRow(op.collection, op.recordId)
-								: await readStoredRecord(store, op.collection, op.recordId)
+								: await readStoredRow(store, op.collection, op.recordId)
 							: null
 						let decision = authorizeUplinkWrite(op, stored, scope)
 						if (decision.allowed) {
 							decision = await authorizeRouteReferences(op, stored, scope, (collection, id) =>
 								context.readStoredRow
 									? context.readStoredRow(collection, id)
-									: readStoredRecord(store, collection, id),
+									: readStoredRow(store, collection, id),
 							)
 						}
 						if (!decision.allowed) {

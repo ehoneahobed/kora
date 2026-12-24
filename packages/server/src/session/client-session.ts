@@ -171,6 +171,7 @@ import type {
 	StoredOperationKey,
 } from '../store/server-store'
 import { RELEASED_NODE_OWNER, SEQUENCE_CONFLICT_CODE } from '../store/server-store'
+import { readStoredRow } from '../store/stored-row'
 import { CLOSE_CODE_SERVICE_RESTART, type ServerTransport } from '../transport/server-transport'
 import type { AuthContext, AuthProvider, SessionRevocation } from '../types'
 import {
@@ -932,6 +933,8 @@ export class ClientSession {
 	private deliveryRewindRequested = false
 	/** A handshake stream was interrupted before its final batch: the next pass sends one. */
 	private deliveryFinalizeOwed = false
+	/** The initial stream failed before sending anything: the next push starts it over. */
+	private initialStreamOwed = false
 	private smoothedRttMs: number | null = null
 	private rttVarianceMs = 0
 	/**
@@ -1309,6 +1312,9 @@ export class ClientSession {
 			if (mode === 'continue') this.deliveryPushQueued = false
 			if (mode === 'rewind') this.deliveryRewindRequested = false
 			if (this.state !== 'streaming' || !this.transport.isConnected()) return
+			const initial = mode === 'initial' || this.initialStreamOwed
+			this.initialStreamOwed = false
+			const startedAt = this.lastSentDeliverySeq
 			try {
 				if (mode === 'rewind' && this.lastSentDeliverySeq > this.lastAckedDeliverySeq) {
 					this.lastSentDeliverySeq = this.lastAckedDeliverySeq
@@ -1318,15 +1324,21 @@ export class ClientSession {
 				}
 				await this.streamDelivery(
 					this.lastSentDeliverySeq,
-					mode === 'initial' || this.deliveryFinalizeOwed,
-					mode === 'initial',
+					initial || this.deliveryFinalizeOwed,
+					initial,
 				)
 				this.deliveryFinalizeOwed = false
 			} catch (error) {
 				if (error instanceof DeliveryStreamInterrupted) {
 					// The queued retransmission continues from the acknowledged position.
-					if (mode === 'initial') this.deliveryFinalizeOwed = true
+					if (initial) this.deliveryFinalizeOwed = true
 					return
+				}
+				if (initial) {
+					// The client still waits for the end of its initial stream. If nothing went
+					// out, the next push starts that stream over, with what only it sends.
+					this.deliveryFinalizeOwed = true
+					this.initialStreamOwed = this.lastSentDeliverySeq === startedAt
 				}
 				// A failed push (for example a transient store read error) must not reject the
 				// chain and stall every future push. What it did not send stays above the send
@@ -4317,7 +4329,7 @@ export class ClientSession {
 				lookupCredit = BATCH_LOOKUP_RATE_COST
 				// Identifiers a store cannot hold are refused in the loop, never looked up (RT-65).
 				const lookupable = operations.filter((op) => operationIdentifiersStorable(op))
-				stored = await this.findStoredOperations(lookupable)
+				stored = await this.lookupStoredOperations(lookupable)
 				resolved = await this.findResolutions(lookupable, stored)
 			} else {
 				this.rateLimitedOperations += operations.length
@@ -7153,19 +7165,27 @@ export class ClientSession {
 
 	/**
 	 * Where the store already holds each of `operations` (by id), in one store read.
-	 * Null when the store cannot answer by id (a custom store without
-	 * `findStoredOperations`, or the read failed): callers then fall back to a
-	 * per-operation (node, sequence) lookup and the store's own dedup at apply.
+	 * Empty when the store cannot answer by id (a custom store without
+	 * `findStoredOperations`): the upload then falls back to a per-operation (node,
+	 * sequence) lookup and the store's own dedup at apply. Throws when the read fails:
+	 * judged as new, a write the server holds could be refused and undone on its device.
 	 */
-	private async findStoredOperations(
+	private async lookupStoredOperations(
 		operations: Operation[],
 	): Promise<Map<string, StoredOperationKey>> {
 		if (!this.store.findStoredOperations) return new Map()
+		return this.store.findStoredOperations(operations.map((op) => op.id))
+	}
+
+	/** {@link lookupStoredOperations} for delivery, where an unknown sequence fails closed. */
+	private async findStoredOperations(
+		operations: Operation[],
+	): Promise<Map<string, StoredOperationKey>> {
 		try {
-			return await this.store.findStoredOperations(operations.map((op) => op.id))
+			return await this.lookupStoredOperations(operations)
 		} catch (error) {
 			console.warn(
-				`[kora] findStoredOperations failed; judging the batch without it: ${error instanceof Error ? error.message : String(error)}`,
+				`[kora] findStoredOperations failed; delivering without it: ${error instanceof Error ? error.message : String(error)}`,
 			)
 			return new Map()
 		}
@@ -7188,8 +7208,9 @@ export class ClientSession {
 
 	/**
 	 * The operation the store holds under `op`'s id (at the node and sequence the batch
-	 * lookup found), or null when it cannot be read (the upload is then judged like any
-	 * other: verified, validated, charged, and deduplicated by the store at apply).
+	 * lookup found), or null when it is not there (the upload is then judged like any
+	 * other: verified, validated, charged, and deduplicated by the store at apply). Throws
+	 * when the read fails: acknowledging a delete unread would leave its effects undone.
 	 */
 	private async loadStoredOperation(
 		op: Operation,
@@ -7197,19 +7218,12 @@ export class ClientSession {
 	): Promise<Operation | null> {
 		const known = batch.get(op.id)
 		if (!known) return null
-		try {
-			const range = await this.store.getOperationRange(
-				known.nodeId,
-				known.sequenceNumber,
-				known.sequenceNumber,
-			)
-			return range.find((candidate) => candidate.id === op.id) ?? null
-		} catch (error) {
-			console.warn(
-				`[kora] could not load stored operation ${op.id}; judging the upload as new: ${error instanceof Error ? error.message : String(error)}`,
-			)
-			return null
-		}
+		const range = await this.store.getOperationRange(
+			known.nodeId,
+			known.sequenceNumber,
+			known.sequenceNumber,
+		)
+		return range.find((candidate) => candidate.id === op.id) ?? null
 	}
 
 	/**
@@ -7256,7 +7270,8 @@ export class ClientSession {
 	/**
 	 * The recorded resolutions of the batch's own-node operations that the lookup did
 	 * not find stored (RT-43, RT-47). Asked only for this session's own node, so the
-	 * answer never reveals another device's (or tenant's) refusals.
+	 * answer never reveals another device's (or tenant's) refusals. Throws when the read
+	 * fails: judged again, a write the server took over out of band could be refused.
 	 */
 	private async findResolutions(
 		operations: Operation[],
@@ -7268,15 +7283,7 @@ export class ClientSession {
 			.filter((op) => op.nodeId === nodeId && op.timestamp.nodeId === nodeId && !stored.has(op.id))
 			.map((op) => op.id)
 		if (ids.length === 0) return new Map()
-		let found: Map<string, OperationResolution>
-		try {
-			found = await this.store.findOperationResolutions(nodeId, ids)
-		} catch (error) {
-			console.warn(
-				`[kora] findOperationResolutions failed; judging the batch without it: ${error instanceof Error ? error.message : String(error)}`,
-			)
-			return new Map()
-		}
+		const found = await this.store.findOperationResolutions(nodeId, ids)
 		// Only ids the lookup did NOT find stored are asked for, so a `stored-elsewhere`
 		// hit here is stale: it claims a stored copy the lookup has just disproved (the
 		// copy was lost by a restore, RT-51). Acking on it would drop the operation, so it
@@ -7391,16 +7398,12 @@ export class ClientSession {
 		const known = batch.get(op.id)
 		if (known) return known.nodeId === op.nodeId && known.sequenceNumber === op.sequenceNumber
 		if (this.store.findStoredOperations) return false
-		try {
-			const stored = await this.store.getOperationRange(
-				op.nodeId,
-				op.sequenceNumber,
-				op.sequenceNumber,
-			)
-			return stored.some((candidate) => candidate.id === op.id)
-		} catch {
-			return false
-		}
+		const stored = await this.store.getOperationRange(
+			op.nodeId,
+			op.sequenceNumber,
+			op.sequenceNumber,
+		)
+		return stored.some((candidate) => candidate.id === op.id)
 	}
 
 	/**
@@ -7671,7 +7674,9 @@ export class ClientSession {
 	 * Read a record's current field values from the materialized store for scope /
 	 * query-subset backfill. Includes soft-deleted rows so a relayed delete (whose op
 	 * carries no fields) is still judged against the record's actual scope. Returns
-	 * undefined when the record cannot be read (never materialized, or no schema).
+	 * undefined when there is no such record (never materialized, or no schema); throws when
+	 * the read fails, which says nothing about the record: an upload then ends the session
+	 * (the client sends it again) and a delivery stops before the operation.
 	 * `rows` are the rows one delivery pass prefetched for its own decisions.
 	 */
 	private async lookupRecordFields(
@@ -7681,16 +7686,7 @@ export class ClientSession {
 	): Promise<MaterializedRecord | undefined> {
 		const cached = rows?.get(recordCacheKey(collection, recordId))
 		if (cached !== undefined) return cached ?? undefined
-		try {
-			const rows = await this.store.queryCollection(collection, {
-				where: { id: recordId },
-				includeDeleted: true,
-				limit: 1,
-			})
-			return rows[0]
-		} catch {
-			return undefined
-		}
+		return (await readStoredRow(this.store, collection, recordId)) ?? undefined
 	}
 
 	/**
@@ -7786,7 +7782,22 @@ export class ClientSession {
 			return
 		}
 		this.yjsThrottleNotified = false
-		const stored = (await this.lookupRecordFields(msg.collection, msg.recordId)) ?? null
+		let stored: MaterializedRecord | null
+		try {
+			stored = (await this.lookupRecordFields(msg.collection, msg.recordId)) ?? null
+		} catch (error) {
+			// Dropped, as above: not worth the session, since the text also syncs as operations.
+			this.logger?.log({
+				timestamp: Date.now(),
+				level: 'warn',
+				event: 'session.yjs_update_undecided',
+				sessionId: this.sessionId,
+				nodeId: this.clientNodeId ?? undefined,
+				error: error instanceof Error ? error.message : String(error),
+				details: { collection: msg.collection, recordId: msg.recordId },
+			})
+			return
+		}
 		let decision = authorizeRecordWrite(msg.collection, msg.recordId, stored, this.uplinkScopes())
 		const access = this.store.getSchema()?.access
 		if (decision.allowed && access && this.accessRulesApply(msg.collection)) {

@@ -1,0 +1,220 @@
+/**
+ * A store read that fails is not an answer. While the server judges an upload, "the
+ * database did not answer" must never be read as "the record is not there" (which refuses
+ * the write for good, so the device undoes it); while it streams to a device, never as
+ * "not in this device's scope" (which moves the device past an operation it lacks).
+ */
+import { defineSchema, t } from '@korajs/core'
+import type { SyncMessage } from '@korajs/sync'
+import { describe, expect, test, vi } from 'vitest'
+import { TokenAuthProvider } from '../../src/auth/token-auth'
+import { createRouteContext } from '../../src/server/route-context'
+import type { MemoryServerStore } from '../../src/store/memory-server-store'
+import {
+	type TestClient,
+	batch,
+	createHarness,
+	deliveredOpIds,
+	makeOp,
+	sendAndAwaitAck,
+} from '../repro/rt-fixture'
+
+const schema = defineSchema({
+	version: 1,
+	collections: {
+		projects: { fields: { name: t.string(), userId: t.string() } },
+		comments: {
+			fields: { body: t.string(), userId: t.string(), projectId: t.string().optional() },
+		},
+	},
+	relations: {
+		commentProject: {
+			from: 'comments',
+			to: 'projects',
+			type: 'many-to-one',
+			field: 'projectId',
+			onDelete: 'cascade',
+		},
+	},
+})
+
+const scopes = { projects: { userId: 'ann' }, comments: { userId: 'ann' } }
+const auth = new TokenAuthProvider({ validate: async () => ({ userId: 'ann', scopes }) })
+
+const project = () =>
+	makeOp('ann-1', 1, {
+		collection: 'projects',
+		recordId: 'p1',
+		data: { name: 'Site', userId: 'ann' },
+	})
+const comment = (projectId = 'p1') =>
+	makeOp('ann-1', 2, {
+		collection: 'comments',
+		recordId: 'c1',
+		data: { body: 'hello', userId: 'ann', projectId },
+	})
+
+const rejections = (client: TestClient) =>
+	client.messages.flatMap((m) => (m.type === 'operation-rejected' ? [m] : []))
+const errors = (client: TestClient) =>
+	client.messages.flatMap((m) => (m.type === 'error' ? [m] : []))
+
+/** The next call of `method` whose arguments `matches` accepts fails; every other call works. */
+function failOnce(
+	store: MemoryServerStore,
+	method: 'queryCollection' | 'findStoredOperations' | 'findOperationResolutions',
+	matches: (...args: unknown[]) => boolean = () => true,
+): { failed: () => boolean } {
+	const original = (store[method] as (...args: unknown[]) => Promise<unknown>).bind(store)
+	let failed = false
+	vi.spyOn(store, method as 'queryCollection').mockImplementation((async (...args: unknown[]) => {
+		if (!failed && matches(...args)) {
+			failed = true
+			throw new Error('Connection terminated unexpectedly')
+		}
+		return original(...args)
+	}) as never)
+	return { failed: () => failed }
+}
+
+async function expectSentAgain(client: TestClient, failed: () => boolean): Promise<void> {
+	await vi.waitFor(() => expect(failed()).toBe(true))
+	await vi.waitFor(() => expect(client.client.isConnected()).toBe(false))
+	expect(rejections(client)).toEqual([])
+	expect(errors(client).map((e) => [e.code, e.retriable])).toEqual([['SYNC_ERROR', true]])
+	expect(client.messages.some((m) => m.type === 'acknowledgment')).toBe(false)
+}
+
+describe('an upload judged while the store fails', () => {
+	test('a reference that cannot be read ends the session, and the write lands when sent again', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		const parent = project()
+		await sendAndAwaitAck(await login('t', 'ann-1'), [parent])
+		const child = comment()
+		const client = await login('t', 'ann-1')
+		const { failed } = failOnce(store, 'queryCollection', (name) => name === 'projects')
+		client.send(batch([child]))
+		await expectSentAgain(client, failed)
+
+		const again = await login('t', 'ann-1')
+		await sendAndAwaitAck(again, [child])
+		expect(rejections(again)).toEqual([])
+		expect(await store.findRecord('comments', 'c1')).toMatchObject({ body: 'hello' })
+	})
+
+	test('a stored record that cannot be read is not taken as absent', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		await sendAndAwaitAck(await login('t', 'ann-1'), [project()])
+		const rename = makeOp('ann-1', 2, {
+			type: 'update',
+			collection: 'projects',
+			recordId: 'p1',
+			data: { name: 'New site' },
+			previousData: { name: 'Site' },
+		})
+		const client = await login('t', 'ann-1')
+		const { failed } = failOnce(store, 'queryCollection', (name) => name === 'projects')
+		client.send(batch([rename]))
+		await expectSentAgain(client, failed)
+
+		await sendAndAwaitAck(await login('t', 'ann-1'), [rename])
+		expect(await store.findRecord('projects', 'p1')).toMatchObject({ name: 'New site' })
+	})
+
+	test('an operation the server holds is not refused because the lookup failed', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		const parent = project()
+		await sendAndAwaitAck(await login('t', 'ann-1'), [parent])
+		// Another device echoes back what the server delivered to it.
+		const client = await login('t', 'ann-2')
+		const { failed } = failOnce(store, 'findStoredOperations')
+		client.send(batch([parent]))
+		await expectSentAgain(client, failed)
+
+		const again = await login('t', 'ann-2')
+		await sendAndAwaitAck(again, [parent])
+		expect(rejections(again)).toEqual([])
+	})
+
+	test('an earlier decision that cannot be read is not decided again', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		const client = await login('t', 'ann-1')
+		const { failed } = failOnce(store, 'findOperationResolutions')
+		client.send(batch([project()]))
+		await expectSentAgain(client, failed)
+	})
+
+	test('a reference that no store can hold is still refused for good, without ending the session', async () => {
+		const { store, login } = await createHarness(schema, auth)
+		const query = store.queryCollection.bind(store)
+		vi.spyOn(store, 'queryCollection').mockImplementation(async (name, options) => {
+			if (String(options?.where?.id).includes('\u0000')) throw new Error('invalid byte sequence')
+			return query(name, options)
+		})
+		const client = await login('t', 'ann-1')
+		await sendAndAwaitAck(client, [project(), comment('p\u0000')])
+		expect(rejections(client).map((r) => [r.code, r.retriable])).toEqual([
+			['SCOPE_VIOLATION', false],
+		])
+		expect(errors(client)).toEqual([])
+	})
+
+	test('a scoped route write fails instead of being answered as out of scope', async () => {
+		const { store, server, login } = await createHarness(schema, auth)
+		await sendAndAwaitAck(await login('t', 'ann-1'), [project()])
+		const kora = createRouteContext(server, store)
+		const write = () =>
+			kora.apply(
+				{
+					collection: 'comments',
+					type: 'insert',
+					recordId: 'c9',
+					data: { body: 'hi', userId: 'ann', projectId: 'p1' },
+				},
+				{ scope: scopes },
+			)
+		failOnce(store, 'queryCollection', (name) => name === 'projects')
+		await expect(write()).rejects.toThrow('Connection terminated')
+		expect(await write()).toMatchObject({ ok: true })
+	})
+})
+
+describe('a delivery decided while the store fails', () => {
+	const lastWatermark = (messages: SyncMessage[]) =>
+		messages.flatMap((m) =>
+			m.type === 'operation-batch' && m.maxDeliverySequence !== undefined
+				? [{ max: m.maxDeliverySequence, final: m.isFinal }]
+				: [],
+		)
+
+	test('the device is not moved past an operation whose record could not be read', async () => {
+		const { store, server, login } = await createHarness(schema, auth, {
+			deliveryPollIntervalMs: 20,
+		})
+		const writer = await login('t', 'ann-1')
+		await sendAndAwaitAck(writer, [project()])
+		// Judged per operation: no batched read and no snapshot to decide on.
+		Object.assign(store, { findRecordsByIds: undefined, getOperationsAfterDeliveryIn: undefined })
+		const read = store.getOperationsAfterDelivery.bind(store)
+		vi.spyOn(store, 'getOperationsAfterDelivery').mockImplementation(async (...args) =>
+			(await read(...args)).map((delivered) => ({ ...delivered, scopeSnapshot: null })),
+		)
+		// The handshake's own visibility probe reads nothing, so the stream meets the failure.
+		Object.assign(store, { getNodeIdsAfterDelivery: async () => [] })
+		const rename = makeOp('ann-1', 2, {
+			type: 'update',
+			collection: 'projects',
+			recordId: 'p1',
+			data: { name: 'New site' },
+			previousData: { name: 'Site' },
+		})
+		await sendAndAwaitAck(writer, [rename])
+		const { failed } = failOnce(store, 'queryCollection', (name) => name === 'projects')
+		const reader = await login('t', 'ann-2', { lastDeliverySequence: 0 } as Partial<SyncMessage>)
+		await vi.waitFor(() => expect(failed()).toBe(true))
+		await vi.waitFor(() => expect(lastWatermark(reader.messages).at(-1)?.final).toBe(true))
+		await server.whenIdle()
+		expect(deliveredOpIds(reader.messages)).toContain(rename.id)
+		await server.stop()
+	})
+})
