@@ -82,7 +82,9 @@ test.each<[string, Record<string, unknown>]>([
 	['--verbose import f.kora', { command: 'import', file: 'f.kora' }],
 	// A value stays with its flag.
 	['create --template= app', { command: 'create', name: 'app', template: '' }],
-	['create --yes off', { command: 'create', name: 'off', yes: true }],
+	['create off --yes', { command: 'create', name: 'off', yes: true }],
+	['-force migrate --apply', { command: 'migrate', apply: true }],
+	['deploy --app= --prod', { command: 'deploy', app: '', prod: true }],
 	// After a -- only words follow, unless a subcommand does.
 	['deploy -- --prod', { command: 'deploy', prod: false }],
 	['-- --verbose migrate --apply', { command: 'migrate', apply: true }],
@@ -139,6 +141,15 @@ test.each([
 	'-- --verbose upgrade --yes=no',
 	'create x --tailwind off',
 	'create --sync 0 x',
+	'create --tailwind off',
+	'create --yes n',
+	'migrate --apply nope',
+	// An empty variable in a script: kora deploy --prod "$PROD"
+	'deploy --prod ',
+	'migrate --apply ',
+	'backup restore --file x --merge ',
+	'upgrade --yes ',
+	'cloud repo disconnect --confirm ',
 ])('kora %s is refused', async (line) => {
 	await expect(read(line)).rejects.toThrow(/isn't clear|both/)
 })
@@ -171,8 +182,22 @@ test.each([
 	},
 )
 
+test.each([
+	'deploy rollback --tail 5 dpl_1',
+	'deploy rollback dpl_1 --tail 5',
+	'import --foo v f.kora',
+	'create --foo v my-app',
+	'create --confirm true my-app',
+	'migrate --foo v',
+])(
+	'kora %s is refused: the word may be the value of an option the command does not have',
+	async (line) => {
+		await expect(read(line)).rejects.toThrow(/Unknown option --(tail|foo|confirm)/)
+	},
+)
+
 test('an option that takes the command for its value leaves no command to run', async () => {
-	for (const line of ['--app deploy --prod=no', '--app deploy --prod'])
+	for (const line of ['--app deploy --prod=no', '--app deploy --prod', '--prod  deploy'])
 		expect((await read(line)).command).toBe('')
 	expect((await read('backup --url restore --merge')).command).toBe('backup')
 })

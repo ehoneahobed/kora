@@ -180,7 +180,10 @@ test('a folder that is not linked says to deploy first', async () => {
 test('only a plain --confirm is a yes, however else it is written', async () => {
 	const seen: boolean[] = []
 	const command = defineCommand({
-		args: { state: { type: 'positional', required: false }, confirm: { type: 'boolean' } },
+		args: {
+			state: { type: 'positional', valueHint: 'on|off', required: false },
+			confirm: { type: 'boolean' },
+		},
 		run: ({ args, rawArgs }) => {
 			seen.push(confirmed(rawArgs, args, 1))
 		},

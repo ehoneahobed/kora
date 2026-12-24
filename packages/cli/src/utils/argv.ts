@@ -20,7 +20,7 @@ type Options = Map<string, Option>
  *
  * So the words come first, then the flags, each with its value joined to it.
  *
- * A yes/no flag that isn't clear is refused here, before anything runs.
+ * A yes/no flag that isn't clear, or a word that may belong to a flag, is refused before anything runs.
  */
 export async function readArgs<T extends ArgsDef = ArgsDef>(
 	main: CommandDef<T>,
@@ -28,6 +28,8 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 ): Promise<string[]> {
 	const { path, command, options, rest } = await findCommand(main as CommandDef, argv)
 	const places = Object.values(await argsOf(command)).filter((arg) => arg.type === 'positional')
+	// Words the command itself asks for, which look like an answer: `auto-deploy on|off`.
+	const ownWords = places.flatMap((place) => place.valueHint?.split('|') ?? [])
 	const end = rest.indexOf('--')
 	const typed = end === -1 ? rest : rest.slice(0, end)
 	const onlyWords = end === -1 ? [] : rest.slice(end)
@@ -46,6 +48,10 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 		const flag = parseFlag(arg, options)
 		if (!flag) {
 			flags.push(arg)
+			if (next !== undefined && !next.startsWith('-') && !arg.includes('='))
+				doubtful ??= new CliError(
+					`Unknown option ${arg}. Leave it out, or see what there is with --help.`,
+				)
 			continue
 		}
 		const { option, value, saysNo, others } = flag
@@ -60,9 +66,9 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 			if (next === 'true' || next === 'false') {
 				answer = next
 				index += 1
-			} else if (/^(no|yes)$/i.test(next)) {
+			} else if (ANSWER.test(next) && !ownWords.includes(next)) {
 				throw unclear(`${arg} ${next}`, option)
-			} else if (LOOSE_ANSWER.test(next)) {
+			} else if (!next.startsWith('-')) {
 				doubtful ??= unclear(`${arg} ${next}`, option)
 			}
 		}
@@ -81,8 +87,15 @@ export async function readArgs<T extends ArgsDef = ArgsDef>(
 			flags.push(yes ? `--${name}` : `--no-${name}`)
 		}
 	}
-	// `off` after a flag is the command's own word only while the command has room for its words.
-	if (doubtful && words.length + Math.max(0, onlyWords.length - 1) > places.length) throw doubtful
+	// A word after a flag is the command's own only while the command has room for its words. (citty
+	// itself reports a word that names no subcommand.)
+	const hasSubCommands = Object.keys(await subCommandsOf(command)).length > 0
+	if (
+		doubtful &&
+		!hasSubCommands &&
+		words.length + Math.max(0, onlyWords.length - 1) > places.length
+	)
+		throw doubtful
 	return [...path, ...words, ...flags, ...onlyWords]
 }
 
@@ -100,8 +113,8 @@ function withValue(flag: string, value: string | undefined): string[] {
 	return value === '' ? [flag, ''] : [`${flag}=${value}`]
 }
 
-/** Words that look like an answer, but may be an argument of a command that takes one (`off`). */
-const LOOSE_ANSWER = /^(on|off|y|n|0|1|true|false)$/i
+/** What someone may write as an answer, an unset variable (`--prod "$PROD"`) included. */
+const ANSWER = /^(|yes|no|on|off|y|n|0|1|true|false)$/i
 
 function unclear(typed: string, { name }: Option): CliError {
 	return new CliError(
@@ -119,7 +132,7 @@ interface Flag {
 }
 
 /** Reads one argument as a flag of these options, or null when it isn't one they know. */
-function parseFlag(arg: string, options: Options): Flag | null {
+function parseFlag(arg: string, options: Options, refuse = true): Flag | null {
 	const [, dashes, name = '', value] = /^(--?)([^-=][^=]*)(?:=(.*))?$/s.exec(arg) ?? []
 	if (!dashes) return null
 	if (dashes === '--') {
@@ -135,7 +148,7 @@ function parseFlag(arg: string, options: Options): Flag | null {
 	const known = letters.filter((option) => option !== undefined)
 	// `-wno` is a no to someone, and `-w -n -o` to citty.
 	if (known.length < letters.length) {
-		if (first.yesNo) throw unclear(arg, first)
+		if (first.yesNo && refuse) throw unclear(arg, first)
 		return null
 	}
 	const option = known.pop() ?? first
@@ -203,7 +216,7 @@ async function takesValue(
 	if (arg.includes('=') || next.startsWith('-')) return false
 	// The flag may belong to a command further on, which isn't named yet.
 	const matches = [known, ...(await optionsBelow(command))].flatMap((options) => {
-		const flag = parseFlag(arg, options)
+		const flag = parseFlag(arg, options, false)
 		return flag ? [flag.option] : []
 	})
 	if (matches.length === 0) return false

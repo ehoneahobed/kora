@@ -241,7 +241,12 @@ const repoCommand = defineCommand({
 				description: 'Turn deploying on every push to the production branch on or off',
 			},
 			args: {
-				state: { type: 'positional', description: 'on or off', required: false },
+				state: {
+					type: 'positional',
+					description: 'on or off',
+					valueHint: 'on|off',
+					required: false,
+				},
 				...confirmArg,
 			},
 			async run({ args, rawArgs }) {

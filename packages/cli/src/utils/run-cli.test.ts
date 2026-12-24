@@ -79,7 +79,7 @@ describe('a yes/no flag is only ever a clear yes or no', () => {
 					prod: { type: 'boolean', alias: 'p', default: false },
 					'dry-run': { type: 'boolean', default: false },
 					platform: { type: 'string' },
-					state: { type: 'positional', required: false },
+					state: { type: 'positional', valueHint: 'on|off', required: false },
 				},
 				run: ({ args }) => {
 					ran.push({ prod: args.prod, dry: args['dry-run'], platform: args.platform })
