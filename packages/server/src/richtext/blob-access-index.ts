@@ -1,4 +1,4 @@
-import { hashBlob, isBlobRef } from '@korajs/core'
+import { KoraError, hashBlob, isBlobRef } from '@korajs/core'
 import {
 	type ScopeMap,
 	recordMatchesScopes,
@@ -13,9 +13,27 @@ export const DEFAULT_BLOB_ACCESS_CACHE_TTL_MS = 5_000
 const DEFAULT_MAX_SCOPE_SETS = 10_000
 /** Most chunk lists remembered from manifests. */
 const MAX_KNOWN_MANIFESTS = 10_000
+/** Most manifests remembered as unreadable. */
+const MAX_FAILED_MANIFESTS = 10_000
 /** Most blob owners remembered when the store cannot persist them. */
 const MAX_MEMORY_BLOB_OWNERS = 100_000
 const HEX_HASH = /^[0-9a-f]{64}$/
+
+/**
+ * A manifest a decision depends on could not be read, so nothing is decided. The message says
+ * only that: it can reach a device, and what the blob store reported (`cause`) names servers,
+ * buckets and paths.
+ */
+export class BlobManifestUnreadableError extends KoraError {
+	constructor(cause: unknown) {
+		super(
+			"A file's manifest could not be read from the blob store. Try again; the server's log names the manifest.",
+			'BLOB_MANIFEST_UNREADABLE',
+		)
+		this.name = 'BlobManifestUnreadableError'
+		;(this as { cause?: unknown }).cause = cause
+	}
+}
 
 interface ScopeEntry {
 	/** Blob and manifest hashes referenced by live records in the scope. */
@@ -92,6 +110,11 @@ export class BlobAccessIndex {
 	>()
 	/** manifestHash -> chunk hashes it lists (only from bytes verified against the hash). */
 	private readonly manifestChunks = new Map<string, string[]>()
+	/**
+	 * Manifests whose last read failed, longest ago first. They are read after the others, in
+	 * this order, whichever scope asks: a few that stay unreadable never hide a readable one.
+	 */
+	private readonly failedManifests = new Set<string>()
 	/** chunkHash -> manifests listing it. */
 	private readonly chunkManifests = new Map<string, Set<string>>()
 	/** Ownership fallback for stores without blob-owner persistence. */
@@ -153,7 +176,7 @@ export class BlobAccessIndex {
 		if (await this.reachable(entry.direct, hash)) return true
 		if (!failure) return false
 		this.onUnreadableManifest?.(failure.hash, failure.error)
-		throw failure.error
+		throw new BlobManifestUnreadableError(failure.error)
 	}
 
 	private async reachable(direct: ReadonlySet<string>, hash: string): Promise<boolean> {
@@ -415,27 +438,41 @@ export class BlobAccessIndex {
 	/**
 	 * Read unknown manifests from the central store, verifying them against their hash.
 	 * Stops at the first read that fails: when the store is down, the others would fail as well,
-	 * one timeout each. Returns what is left to read (not what the store does not hold), the
-	 * failed one last, so one broken manifest never keeps the others from being read next time.
+	 * one timeout each. Those that failed before are read last (see `failedManifests`). Returns
+	 * what is left to read (not what the store does not hold).
 	 */
 	private async loadManifests(
 		manifestHashes: string[],
 	): Promise<{ unread: string[]; failure?: { hash: string; error: unknown } }> {
 		if (!this.resolveBlobChunk) return { unread: [] }
-		for (const [index, manifestHash] of manifestHashes.entries()) {
-			if (this.manifestChunks.has(manifestHash)) continue
+		const wanted = new Set(manifestHashes.filter((hash) => !this.manifestChunks.has(hash)))
+		const order = [
+			...[...wanted].filter((hash) => !this.failedManifests.has(hash)),
+			...[...this.failedManifests].filter((hash) => wanted.has(hash)),
+		]
+		for (const [index, manifestHash] of order.entries()) {
 			let bytes: Uint8Array | null = null
 			try {
 				bytes = await this.resolveBlobChunk(manifestHash)
 			} catch (error) {
-				const rest = manifestHashes.slice(index + 1).filter((hash) => hash !== manifestHash)
-				return { unread: [...rest, manifestHash], failure: { hash: manifestHash, error } }
+				this.rememberFailed(manifestHash)
+				return { unread: order.slice(index), failure: { hash: manifestHash, error } }
 			}
+			this.failedManifests.delete(manifestHash)
 			if (bytes === null) continue
 			if ((await hashBlob(bytes)) !== manifestHash) continue
 			this.observeVerifiedBytes(manifestHash, bytes)
 		}
 		return { unread: [] }
+	}
+
+	/** Behind the others that failed; past the cap, the one that failed longest ago is forgotten. */
+	private rememberFailed(manifestHash: string): void {
+		this.failedManifests.delete(manifestHash)
+		this.failedManifests.add(manifestHash)
+		if (this.failedManifests.size <= MAX_FAILED_MANIFESTS) return
+		const oldest = this.failedManifests.values().next().value
+		if (oldest !== undefined) this.failedManifests.delete(oldest)
 	}
 
 	private async ownersOf(hashes: string[]): Promise<Map<string, string[]>> {

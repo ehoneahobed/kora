@@ -74,7 +74,16 @@ describe('a manifest that cannot be read', () => {
 	test('its chunks are neither allowed nor refused, and are known once it can be', async () => {
 		const { index, chunk, manifestHash, recover } = await setup()
 		const reference = { hash: chunk, scopes: alice, owner: 'alice' }
-		await expect(index.authorizeReference(reference)).rejects.toThrow('blob store unreachable')
+		// What the blob store said is for the operator: the error itself may reach a device.
+		const failure = await index.authorizeReference(reference).then(
+			() => null,
+			(error: unknown) => error,
+		)
+		expect(failure).toMatchObject({
+			code: 'BLOB_MANIFEST_UNREADABLE',
+			cause: { message: 'blob store unreachable' },
+		})
+		expect(String(failure)).not.toContain('unreachable')
 		// What does not depend on it is answered.
 		expect(await index.isReferenced(alice, manifestHash)).toBe(true)
 		expect(await index.isReferenced(bob, chunk)).toBe(false)
@@ -117,10 +126,44 @@ describe('a manifest that cannot be read', () => {
 		// The last one is behind the broken one: it is reached all the same.
 		expect(await index.isReferenced(alice, refs[4]?.chunk ?? '')).toBe(true)
 		reads.length = 0
-		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toThrow('403')
+		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toMatchObject({
+			cause: { message: '403' },
+		})
 		expect(reads).toEqual([broken])
 		expect(reported).toEqual([broken])
 	})
+
+	test.each([2, 5])(
+		'%i that stay unreadable do not hide a readable one from a busy scope',
+		async (n) => {
+			const { chunkHashes, manifest, manifestHash, blobHash } = await chunked()
+			const store = new MemoryServerStore('s')
+			await store.setSchema(schema)
+			for (let i = 0; i < n; i++) {
+				const hash = await hashBlob(enc(`broken ${i}`))
+				const doc = { hash, size: 1, manifestHash: hash }
+				await store.applyRemoteOperation(op({ data: { owner: 'alice', doc } }))
+			}
+			const doc = { hash: blobHash, size: 16, manifestHash }
+			await store.applyRemoteOperation(op({ recordId: 'z', data: { owner: 'alice', doc } }))
+			const index = new BlobAccessIndex(store, async (hash) => {
+				if (hash === manifestHash) return manifest
+				throw new Error('403')
+			})
+			const ask = () =>
+				index.isReferenced(alice, chunkHashes[0] ?? '').then(
+					(answer) => answer,
+					() => 'try again',
+				)
+			// A write between the questions has the scope's set built anew each time.
+			const answers: unknown[] = []
+			for (let i = 0; i < n; i++) {
+				answers.push(await ask())
+				index.invalidate(['files'])
+			}
+			expect(answers.at(-1)).toBe(true)
+		},
+	)
 
 	test('while nothing can be read, a question costs one read more than the first', async () => {
 		const store = new MemoryServerStore('s')
@@ -134,7 +177,9 @@ describe('a manifest that cannot be read', () => {
 			throw new Error('blob store unreachable')
 		})
 		const index = new BlobAccessIndex(store, resolve, 60_000)
-		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toThrow('unreachable')
+		await expect(index.isReferenced(alice, 'a'.repeat(64))).rejects.toMatchObject({
+			cause: { message: 'blob store unreachable' },
+		})
 		expect(resolve).toHaveBeenCalledTimes(2)
 	})
 

@@ -4,7 +4,8 @@
  * the write for good, so the device undoes it); while it streams to a device, never as
  * "not in this device's scope" (which moves the device past an operation it lacks).
  */
-import { defineSchema, t } from '@korajs/core'
+import { KoraError, defineSchema, t } from '@korajs/core'
+import { createS3BlobBackend } from '@korajs/store/blob-object'
 import type { SyncMessage } from '@korajs/sync'
 import { describe, expect, test, vi } from 'vitest'
 import { TokenAuthProvider } from '../../src/auth/token-auth'
@@ -179,6 +180,17 @@ describe('an upload judged while the store fails', () => {
 	})
 })
 
+test("an error of Kora's own from the server's insides is not passed on to the device", async () => {
+	const { store, login } = await createHarness(schema, auth)
+	const client = await login('t', 'ann-1')
+	vi.spyOn(store, 'queryCollection').mockRejectedValue(
+		new KoraError('Could not reach db.internal.test:5432/app', 'SERVER_STORE_UNAVAILABLE'),
+	)
+	client.send(batch([comment()]))
+	await vi.waitFor(() => expect(errors(client).map((e) => e.retriable)).toEqual([true]))
+	expect(JSON.stringify(errors(client))).not.toContain('db.internal.test')
+})
+
 describe('a delivery decided while the store fails', () => {
 	test('a caught-up device gets the end of its download although nothing new comes', async () => {
 		const levels: string[] = []
@@ -321,6 +333,34 @@ describe('a file whose manifest cannot be read', () => {
 		)
 		return { ...harness, client, unreadable }
 	}
+
+	test('the device is not told where the files are kept; the log is', async () => {
+		const backend = createS3BlobBackend({
+			bucket: 'private-bucket',
+			endpoint: 'https://files.internal.test:9000',
+			accessKeyId: 'a',
+			secretAccessKey: 'b',
+			fetch: async () => new Response('', { status: 403 }),
+			sleep: async () => undefined,
+		})
+		const logged: string[] = []
+		const { store, login } = await createHarness(files, perUser, {
+			resolveBlobChunk: (hash) => backend.get(`${hash.slice(0, 2)}/${hash}`),
+			logger: { log: (entry) => logged.push(JSON.stringify(entry)) },
+		})
+		await store.applyRemoteOperation(file('other', 1, 'f1', 'ann', manifestHash))
+		const client = await login('ann', 'ann-1')
+		const before = client.messages.length
+		client.send(batch([file('ann-1', 1, 'f2', 'ann', 'c'.repeat(64))]))
+		await vi.waitFor(() =>
+			expect(errors(client).map((e) => [e.code, e.retriable])).toEqual([['SYNC_ERROR', true]]),
+		)
+		const told = JSON.stringify(client.messages.slice(before))
+		for (const secret of ['files.internal.test', 'private-bucket', manifestHash]) {
+			expect(told).not.toContain(secret)
+			expect(logged.join()).toContain(secret)
+		}
+	})
 
 	test("of another user's does not hold up a device's uploads", async () => {
 		const { store, client, unreadable } = await serverWithFileOf('bob')

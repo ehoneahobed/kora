@@ -3033,6 +3033,7 @@ export class ClientSession {
 
 	private handleMessageFailure(error: unknown): void {
 		const reason = error instanceof Error ? error.message : 'Message handling failed'
+		const cause = error instanceof Error ? error.cause : undefined
 		this.logger?.log({
 			timestamp: Date.now(),
 			level: 'error',
@@ -3043,14 +3044,14 @@ export class ClientSession {
 			details: {
 				state: this.state,
 				errorName: error instanceof Error ? error.name : typeof error,
+				...(cause === undefined
+					? {}
+					: { cause: cause instanceof Error ? cause.message : String(cause) }),
 			},
 		})
-		// Kora's own messages are written for the app. Anything else (a database error with its SQL and
-		// values) stays in the server's log.
-		const told =
-			error instanceof KoraError
-				? reason
-				: "The server failed to handle a message; see the server's log."
+		// Never the error's own words, Kora's included: they can name servers, buckets, SQL and
+		// values. What a device can act on is answered where it is found, with a code of its own.
+		const told = "The server failed to handle a message; see the server's log."
 		this.sendError('SYNC_ERROR', told, true)
 		this.close(told)
 	}
