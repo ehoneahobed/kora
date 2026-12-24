@@ -129,17 +129,50 @@ export interface CloudBackup {
 	id: string
 	status: 'queued' | 'running' | 'verified' | 'failed' | 'expired'
 	trigger: string
+	createdAt: string
+	startedAt: string | null
+	finishedAt: string | null
 	failure: string | null
 	report: {
 		database: { bytes: number; tables: number; rows: number } | null
 		kora: { operations: number } | null
-		files: { count: number; bytes: number } | null
+		/** `included` is false for an app whose files are on a volume, which a backup can't copy. */
+		files: { included?: boolean; count: number; bytes: number } | null
 		checks: Array<{ name: string; ok: boolean; detail: string }>
+		/** Absent without any, and from backups older than extra databases. */
+		additionalDatabases?: Array<{
+			id: string
+			status: string
+			database: { bytes: number; tables: number; rows: number } | null
+		}>
 	} | null
 	/** An import waiting for its upload: where to send the file, until when. Owners only. */
 	upload?: { url: string; expiresAt: string; method: string } | null
 	/** An import only: how many operations whose ids aren't their content hashes the owner accepted. */
 	acceptUnverified?: number
+}
+
+/** Replacing production's data with a backup's or an import's. */
+export interface CloudReplacement {
+	id: string
+	backupId: string
+	backupCreatedAt: string
+	status: 'queued' | 'backing_up' | 'restoring' | 'switching' | 'done' | 'failed'
+	failure: string | null
+	createdAt: string
+	finishedAt: string | null
+	/** When the data it replaced is deleted, for a finished one that still keeps it. */
+	retireAfter: string | null
+}
+
+export interface CloudProjectBackups {
+	/** Whether this Kora Cloud makes backups at all. */
+	available: boolean
+	deployed: boolean
+	/** Newest first. */
+	backups: CloudBackup[]
+	/** The last five, newest first. Absent from an older Kora Cloud. */
+	replacements?: CloudReplacement[]
 }
 
 export class KoraCloudClient {
@@ -283,12 +316,15 @@ export class KoraCloudClient {
 	}
 
 	public async backups(projectId: string): Promise<CloudBackup[]> {
-		return (
-			await this.request<{ backups: CloudBackup[] }>(
-				'GET',
-				`/v1/projects/${encodeURIComponent(projectId)}/backups`,
-			)
-		).backups
+		return (await this.projectBackups(projectId)).backups
+	}
+
+	/** Production's backups and imports, and the last times its data was replaced from one. */
+	public async projectBackups(projectId: string): Promise<CloudProjectBackups> {
+		return await this.request<CloudProjectBackups>(
+			'GET',
+			`/v1/projects/${encodeURIComponent(projectId)}/backups`,
+		)
 	}
 
 	private async request<T>(
