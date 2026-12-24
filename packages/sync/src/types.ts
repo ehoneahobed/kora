@@ -361,10 +361,11 @@ export interface UnrecoveredOperation {
 	readonly recordId: string
 	/**
 	 * `server-authored`: the server wrote it, and a device can never upload one of those.
+	 * `author-only`: another device wrote it, and the server takes it back only from there.
 	 * `out-of-scope`: this device may read it but not write it.
 	 * `encrypted`: another device's sealed operation, whose id the server can't check.
 	 */
-	readonly reason: 'server-authored' | 'out-of-scope' | 'encrypted'
+	readonly reason: 'server-authored' | 'author-only' | 'out-of-scope' | 'encrypted'
 }
 
 /** What a device sent back after the server's history was replaced. */

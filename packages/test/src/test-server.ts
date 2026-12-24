@@ -44,7 +44,7 @@ export interface TestServerOptions<S extends ServerStore = MemoryServerStore> {
 	/** Names the history the store holds: pass a new value with a store restored from a backup. */
 	historyEpoch?: string
 	/** See `KoraSyncServerConfig.acceptResuppliedHistory`. */
-	acceptResuppliedHistory?: boolean
+	acceptResuppliedHistory?: { until: Date }
 }
 
 export class TestServer<S extends ServerStore = MemoryServerStore> {

@@ -105,6 +105,11 @@ export function withheldDeliveryKey(nodeId: string, collection: string, recordId
 	return `delivery_withheld:${JSON.stringify([nodeId, collection, recordId])}`
 }
 
+/** `kora_server_meta` key of what {@link ServerStore.reserveNodeForAuthor} remembers. */
+export function authorThroughKey(nodeId: string): string {
+	return `author_through:${nodeId}`
+}
+
 /** The prefix every {@link withheldDeliveryKey} of device `nodeId` starts with. */
 export function withheldDeliveryPrefix(nodeId: string): string {
 	return `delivery_withheld:${JSON.stringify([nodeId]).slice(0, -1)},`
@@ -799,13 +804,22 @@ export interface ServerStore extends SyncStore {
 	getStoreInsights?(now: number): Promise<StoreInsights>
 	claimNode?(nodeId: string, userId: string): Promise<boolean>
 	/**
-	 * Atomically mark a node with neither a claim nor history as released (owner `''`), so that
-	 * its author can still claim it ({@link claimNode}) once it has history. Does nothing to any
-	 * other node. Called before another device sends back an operation of it that a replaced
-	 * history lost. A custom store that claims nodes and declares a `historyEpoch` needs it:
-	 * otherwise such an author is refused (`NODE_ID_CLAIMED`) until an admin releases its node.
+	 * Called before an operation of `nodeId` that a replaced history lost is stored from another
+	 * device. Optional for custom stores; `acceptResuppliedHistory` needs it and the two below.
+	 *
+	 * - Atomically marks a node with neither a claim nor history as released (owner `''`), so
+	 *   that its author can still claim it ({@link claimNode}) once it has history.
+	 * - Durably remembers the node's highest stored sequence, unless one is remembered already:
+	 *   the author itself had sent its operations through there. Returns the remembered one.
 	 */
-	reserveNodeForAuthor?(nodeId: string): Promise<void>
+	reserveNodeForAuthor?(nodeId: string): Promise<number>
+	/** What {@link reserveNodeForAuthor} remembers for a node, or null. */
+	getAuthorThrough?(nodeId: string): Promise<number | null>
+	/**
+	 * The author has now sent its operations through `sequence` itself: raise what is
+	 * remembered, if anything, and forget it once nothing above is stored.
+	 */
+	advanceAuthorThrough?(nodeId: string, sequence: number): Promise<void>
 	/**
 	 * Atomically claim a node id that has no real owner for `userId` (F1): a node
 	 * with operation history but no claim (written before node claims existed, by a

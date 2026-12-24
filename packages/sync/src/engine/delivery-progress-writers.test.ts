@@ -138,6 +138,7 @@ const EXPECTED: Record<string, number> = {
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function awarenessStatesToWire': 2,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function keyServiceReply': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ function wireToAwarenessStates': 2,
+	'dynamic-member-access @ packages/sync/src/engine/history-recovery.ts @ function findLostOperations': 1,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchInOneTransaction': 4,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchPerOperation': 3,
 	'dynamic-member-access @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.askMissingHistory': 2,

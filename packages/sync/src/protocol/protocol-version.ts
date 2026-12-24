@@ -52,3 +52,15 @@ export const REBASE_REQUIRED = 'REBASE_REQUIRED'
  * content the server can't check against its id (it is sealed end to end).
  */
 export const HISTORY_NOT_VERIFIABLE = 'HISTORY_NOT_VERIFIABLE'
+
+/**
+ * Rejection code: another device's operation was sent back, but the server does not take it
+ * right now (its `acceptResuppliedHistory` ended, or the session did not offer it). Retriable.
+ */
+export const HISTORY_NOT_ACCEPTED = 'HISTORY_NOT_ACCEPTED'
+
+/**
+ * Rejection code: another device's operation, sent back after a history epoch change, is
+ * numbered too far above what that device had sent itself. Only that device can send it.
+ */
+export const IMPLAUSIBLE_SEQUENCE = 'IMPLAUSIBLE_SEQUENCE'

@@ -48,7 +48,9 @@ import type {
 import { SyncEncryptor, decodeBlobChunkBytes } from '@korajs/sync'
 import {
 	type DeltaCursor,
+	HISTORY_NOT_ACCEPTED,
 	HISTORY_NOT_VERIFIABLE,
+	IMPLAUSIBLE_SEQUENCE,
 	INVALID_OPERATION_ID,
 	LEGACY_SYNC_PROTOCOL_VERSION,
 	MAX_PROBE_OPERATION_IDS,
@@ -733,9 +735,18 @@ export interface ClientSessionOptions {
 	encryption?: { required: boolean; allowPlaintextMigration?: boolean }
 	/** See `KoraSyncServerConfig.historyEpoch`. */
 	historyEpoch?: string
-	/** See `KoraSyncServerConfig.acceptResuppliedHistory`. Defaults to true. */
-	acceptResuppliedHistory?: boolean
+	/** See `KoraSyncServerConfig.acceptResuppliedHistory`, in ms since the epoch. Default: never. */
+	acceptResuppliedUntil?: number
 }
+
+/** Most operations of other devices one session may be awaited to send back at a time. */
+const MAX_AWAITED_RESUPPLY = 100_000
+
+/**
+ * How far above the last operation its author sent another device's may be numbered: more than
+ * a device writes between two backups, and nowhere near using up its sequence numbers.
+ */
+const MAX_RESUPPLIED_SEQUENCE_GAP = 1_000_000
 
 /** A side effect of an applied delete whose server copy waits for the author's own (RT-69). */
 interface DeferredSideEffect {
@@ -977,7 +988,22 @@ export class ClientSession {
 		| null
 	private readonly appHeartbeatIntervalMs: number
 	private readonly historyEpoch: string | null
-	private readonly acceptResuppliedHistory: boolean
+	private readonly acceptResuppliedUntil: number
+	/** Whether the client was told that other devices' operations are taken back. */
+	private offeredResupply = false
+	/**
+	 * Other devices' operations this session offered and was told are missing: the only ones it
+	 * may send back. The oldest are forgotten first (`MAX_AWAITED_RESUPPLY`); the client offers
+	 * what was not taken again.
+	 */
+	private readonly awaitedResupply = new Set<string>()
+	/** Those the validator ignored, for this session only: their author is judged on its own. */
+	private readonly ignoredResupply = new Set<string>()
+	/**
+	 * Through where this device itself had sent its operations when others began to send some
+	 * back, while that is what the handshake reported. Null when the stored maximum was.
+	 */
+	private authorThrough: number | null = null
 	/**
 	 * Where the client stands with {@link historyEpoch}: it does not follow epochs (or none is
 	 * declared), it is in step, or it must confirm that it rebased before it uploads.
@@ -1190,7 +1216,7 @@ export class ClientSession {
 		this.rateLimiterFor = options.rateLimiterFor ?? null
 		this.appHeartbeatIntervalMs = options.appHeartbeatIntervalMs ?? 0
 		this.historyEpoch = options.historyEpoch ?? null
-		this.acceptResuppliedHistory = options.acceptResuppliedHistory ?? true
+		this.acceptResuppliedUntil = options.acceptResuppliedUntil ?? 0
 	}
 
 	/**
@@ -2764,6 +2790,11 @@ export class ClientSession {
 		}
 	}
 
+	/** Whether other devices' operations are taken back right now. */
+	private resupplyOpen(): boolean {
+		return Date.now() < this.acceptResuppliedUntil
+	}
+
 	/**
 	 * Which of the operations a client offers after a history epoch change this server lacks:
 	 * neither stored nor already decided on (ignored or refused).
@@ -2800,10 +2831,26 @@ export class ClientSession {
 			for (const id of absent) {
 				// `stored-elsewhere` names a stored copy that is not there: lost with the rest.
 				const outcome = decided?.get(id)?.outcome
-				if (outcome === undefined || outcome === 'stored-elsewhere') missing.push(id)
+				if (outcome !== undefined && outcome !== 'stored-elsewhere') continue
+				if (nodeId !== this.clientNodeId) {
+					if (this.ignoredResupply.has(id)) continue
+					this.awaitResupply(id)
+				}
+				missing.push(id)
 			}
 		}
 		if (!this.isClosed()) answer(missing)
+	}
+
+	private awaitResupply(operationId: string): void {
+		if (!this.offeredResupply) return
+		this.awaitedResupply.delete(operationId)
+		this.awaitedResupply.add(operationId)
+		if (this.awaitedResupply.size <= MAX_AWAITED_RESUPPLY) return
+		for (const oldest of this.awaitedResupply) {
+			this.awaitedResupply.delete(oldest)
+			break
+		}
 	}
 
 	/** Who holds a refused node id, as `NODE_ID_CLAIMED` reports it (F9). */
@@ -3448,12 +3495,22 @@ export class ClientSession {
 		// refused, or stored under another number; RT-43), so an operation the server
 		// decided without storing is never read as lost and re-submitted at every
 		// reconnect. It names only the client's own node, so it discloses nothing (RT-7).
+		// While other devices send its lost operations back, the highest one stored says nothing
+		// about those below it: the device is told how far it had sent them itself, and sends the
+		// rest. Unless its own log is behind the stored one: then it must learn the numbers taken.
+		const storedThrough = serverVector.get(msg.nodeId) ?? 0
+		const heldByClient = wireToVersionVector(msg.versionVector).get(msg.nodeId) ?? 0
+		this.authorThrough =
+			heldByClient >= storedThrough
+				? ((await this.store.getAuthorThrough?.(msg.nodeId)) ?? null)
+				: null
 		visibleServerVector.set(
 			msg.nodeId,
-			Math.max(serverVector.get(msg.nodeId) ?? 0, await this.resolvedThrough(msg.nodeId)),
+			this.authorThrough ?? Math.max(storedThrough, await this.resolvedThrough(msg.nodeId)),
 		)
 		const heartbeat = msg.supportsHeartbeat === true && this.appHeartbeatIntervalMs > 0
 		const operationProbe = await this.answerOperationProbe(msg.probeOperationIds)
+		this.offeredResupply = this.historyState !== 'not-followed' && this.resupplyOpen()
 
 		// Send handshake response with the visible version vector and accepted scope
 		const response: SyncMessage = {
@@ -3499,6 +3556,7 @@ export class ClientSession {
 			...(this.historyEpoch !== null && msg.supportsHistoryEpoch === true
 				? { historyEpoch: this.historyEpoch }
 				: {}),
+			...(this.offeredResupply ? { acceptsResuppliedHistory: true } : {}),
 		}
 		this.issuedNodeToken = null
 		// Closed during the reads above: nothing is sent, and the session stays closed
@@ -4184,9 +4242,10 @@ export class ClientSession {
 			)
 			return
 		}
-		// Operations of any device, sent back because the replaced history lost them.
+		// Operations of any device, sent back because the replaced history lost them. Only while
+		// the operator takes them back, and only those this session was told are missing.
 		const resupplied =
-			msg.resupply === true && this.historyState === 'followed' && this.acceptResuppliedHistory
+			msg.resupply === true && this.historyState === 'followed' && this.offeredResupply
 		// Per-field versions and fold state are server-authored only (scope-entry
 		// operations, RT-27, W7). A device never sends them; one that does would forge
 		// field precedence on its peers, so they are dropped before anything else sees
@@ -4339,6 +4398,24 @@ export class ClientSession {
 			// that device skip uploading its real writes. The ack does not advance over a
 			// foreign op: its sequence number is not in this client's sequence space.
 			const foreign = op.nodeId !== this.clientNodeId
+			if (
+				foreign &&
+				resupplied &&
+				op.timestamp.nodeId === op.nodeId &&
+				!(this.resupplyOpen() && this.awaitedResupply.has(op.id))
+			) {
+				// Not final: the client offers it again, now or in its next session.
+				this.sendOperationRejected(
+					op,
+					HISTORY_NOT_ACCEPTED,
+					this.resupplyOpen()
+						? `Operation "${op.id}" is another device's and was not offered to this server first.`
+						: `Operation "${op.id}" is another device's, and this server no longer takes those back.`,
+					true,
+				)
+				rejectedOperations += 1
+				continue
+			}
 			if ((foreign && !resupplied) || op.timestamp.nodeId !== op.nodeId) {
 				// A client may echo back another device's operation that the server itself
 				// delivered (its delta is computed against the handshake-time vector). That
@@ -4443,6 +4520,28 @@ export class ClientSession {
 				continue
 			}
 
+			if (foreign) {
+				// Remembers how far the author itself had sent its operations, and keeps its node
+				// claimable: it may never have connected since the restore, and history without an
+				// owner can't be claimed (RT-5).
+				const authorThrough = (await this.store.reserveNodeForAuthor?.(op.nodeId)) ?? 0
+				if (
+					!Number.isSafeInteger(op.sequenceNumber) ||
+					op.sequenceNumber < 1 ||
+					op.sequenceNumber > authorThrough + MAX_RESUPPLIED_SEQUENCE_GAP
+				) {
+					// Stored, it would use up the author's sequence numbers: the author continues
+					// above the highest one the server holds.
+					await this.refuseTerminally(
+						op,
+						IMPLAUSIBLE_SEQUENCE,
+						`Operation "${op.id}" has sequence number ${String(op.sequenceNumber)}, too far above ${String(authorThrough)}, the last one its own device sent. Only that device can send it.`,
+					)
+					rejectedOperations += 1
+					continue
+				}
+			}
+
 			// Transforms at fold time (RT-84): the operation is stored exactly as uploaded
 			// (plus the hash version the server verified, and a beta.12 clear made explicit,
 			// both identical under its id), never as a transformed rewrite under its id.
@@ -4501,8 +4600,10 @@ export class ClientSession {
 					// raw op and do not reject. The batch ack lets the client drop it.
 					// Recorded first, durably: the handshake then counts its sequence as
 					// resolved, and a resubmission is acknowledged without being handed to
-					// the validator again (RT-43).
-					await this.recordResolution(op, 'ignored', null, null, resupplied)
+					// the validator again (RT-43). Another device's is not: this session's rights
+					// decided it, and its author must still be able to send it under its own.
+					if (foreign) this.ignoredResupply.add(op.id)
+					else await this.recordResolution(op, 'ignored', null, null)
 					acknowledgedThrough = op.sequenceNumber
 					continue
 				}
@@ -4538,9 +4639,6 @@ export class ClientSession {
 				? this.grantedIntervals.map((interval) => interval.group)
 				: []
 			let grantGoneDuringWrite = false
-			// The author may never have connected since the restore, so its node may have no owner
-			// here. History without one can't be claimed (RT-5): keep it claimable.
-			if (foreign) await this.store.reserveNodeForAuthor?.(op.nodeId)
 			// Everything this apply commits lands in `applied` as it commits (the primary, then
 			// its side effects and corrections), so a later step that throws cannot leave a
 			// committed operation unrelayed and unreported.
@@ -4678,6 +4776,17 @@ export class ClientSession {
 				duplicateOperations,
 				rejectedOperations,
 			})
+		}
+
+		// This device's own upload, in sequence order: what others sent back below it is settled.
+		if (
+			this.authorThrough !== null &&
+			msg.resupply !== true &&
+			acknowledgedThrough > this.authorThrough &&
+			this.clientNodeId !== null
+		) {
+			this.authorThrough = acknowledgedThrough
+			await this.store.advanceAuthorThrough?.(this.clientNodeId, acknowledgedThrough)
 		}
 
 		// Send acknowledgment
@@ -7141,10 +7250,8 @@ export class ClientSession {
 		outcome: OperationResolutionOutcome,
 		code: string | null,
 		message: string | null,
-		anyNode = false,
 	): Promise<void> {
-		if (!this.store.recordOperationResolution) return
-		if (op.nodeId !== this.clientNodeId && !anyNode) return
+		if (!this.store.recordOperationResolution || op.nodeId !== this.clientNodeId) return
 		await this.store.recordOperationResolution({
 			operationId: op.id,
 			nodeId: op.nodeId,

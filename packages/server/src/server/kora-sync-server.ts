@@ -265,7 +265,7 @@ export class KoraSyncServer {
 	private readonly anonymousClaimTtlMs: number | undefined
 	private readonly maxOpsPerBatch: number | undefined
 	private readonly historyEpoch: string | undefined
-	private readonly acceptResuppliedHistory: boolean | undefined
+	private readonly acceptResuppliedUntil: number | undefined
 	private readonly maxScopePredicateValues: number | undefined
 	private readonly maxSyncQueries: number | undefined
 	private readonly maxQueuedMessages: number | undefined
@@ -544,7 +544,7 @@ export class KoraSyncServer {
 			)
 		}
 		this.historyEpoch = config.historyEpoch
-		this.acceptResuppliedHistory = config.acceptResuppliedHistory
+		this.acceptResuppliedUntil = resupplyDeadline(config)
 		if (
 			config.maxScopePredicateValues !== undefined &&
 			(!Number.isInteger(config.maxScopePredicateValues) || config.maxScopePredicateValues < 1)
@@ -1906,8 +1906,8 @@ export class KoraSyncServer {
 				: {}),
 			...(this.maxOpsPerBatch !== undefined ? { maxOpsPerBatch: this.maxOpsPerBatch } : {}),
 			...(this.historyEpoch !== undefined ? { historyEpoch: this.historyEpoch } : {}),
-			...(this.acceptResuppliedHistory !== undefined
-				? { acceptResuppliedHistory: this.acceptResuppliedHistory }
+			...(this.acceptResuppliedUntil !== undefined
+				? { acceptResuppliedUntil: this.acceptResuppliedUntil }
 				: {}),
 			...(this.maxScopePredicateValues !== undefined
 				? { maxScopePredicateValues: this.maxScopePredicateValues }
@@ -2567,4 +2567,25 @@ function normalizeHttpBody(body: string | Uint8Array, contentType?: string): str
 	}
 
 	return body
+}
+
+/** When `acceptResuppliedHistory` ends, in ms. An endless or unsupported one is refused. */
+function resupplyDeadline(config: KoraSyncServerConfig): number | undefined {
+	const accept: unknown = config.acceptResuppliedHistory
+	if (accept === undefined) return undefined
+	const until =
+		typeof accept === 'object' && accept !== null && 'until' in accept ? accept.until : undefined
+	if (!(until instanceof Date) || Number.isNaN(until.getTime())) {
+		throw new SyncError(
+			'acceptResuppliedHistory must be { until: Date }: a time by which your devices have reconnected after the restore. Leave it out to take back only what each device wrote itself.',
+			{ acceptResuppliedHistory: accept },
+		)
+	}
+	const { store } = config
+	if (!store.reserveNodeForAuthor || !store.getAuthorThrough || !store.advanceAuthorThrough) {
+		throw new SyncError(
+			'acceptResuppliedHistory needs a store with reserveNodeForAuthor, getAuthorThrough and advanceAuthorThrough.',
+		)
+	}
+	return until.getTime()
 }

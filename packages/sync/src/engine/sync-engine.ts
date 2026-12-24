@@ -3131,7 +3131,11 @@ export class SyncEngine {
 		// What a replaced server lost goes first: this device's writes may build on it.
 		const upload =
 			isHistoryEpoch(msg.historyEpoch) && this.historyEpoch?.recovering
-				? this.sendLostHistory(responseEpoch, this.historyEpoch.recovering.ownThrough)
+				? this.sendLostHistory(
+						responseEpoch,
+						this.historyEpoch.recovering.ownThrough,
+						msg.acceptsResuppliedHistory === true,
+					)
 				: this.sendDelta()
 		void upload.catch((error) => {
 			// Recovery can fail after its session ended: that says nothing about the next one.
@@ -3204,6 +3208,7 @@ export class SyncEngine {
 	private async sendLostHistory(
 		session: number,
 		ownThrough: Readonly<Record<string, number>>,
+		acceptsOthers: boolean,
 	): Promise<void> {
 		const epoch = this.historyEpoch?.epoch ?? ''
 		const compacted = await this.compactedAndLost()
@@ -3212,9 +3217,13 @@ export class SyncEngine {
 			ownThrough: this.ownThroughOfLocalNodes(ownThrough),
 			sessionNodeId: this.currentNodeId(),
 			authoritativeNodeIds: new Set(this.authoritativeNodeIds ?? []),
+			acceptsOthers,
 			encrypted: this.encryptionConfigured(),
 			batchSize: this.batchSize,
-			readRange: (nodeId, from, to) => this.store.getOperationRange(nodeId, from, to),
+			readAfter: (nodeId, after, through, limit) =>
+				this.store.getOperationsAfter
+					? this.store.getOperationsAfter(nodeId, after, through, limit)
+					: this.store.getOperationRange(nodeId, after + 1, through),
 			findRefused: (ids) => this.findTerminalRejections(ids),
 			mayUpload: (op) => this.operationAllowedForUpload(op),
 			askMissing: (operations) => this.askMissingHistory(session, operations),

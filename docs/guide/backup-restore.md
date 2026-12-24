@@ -247,7 +247,7 @@ that the server was restored when the log happens to hold the same operation at 
 so it can miss a write made after the restore. And the server gets back only what its author sends
 again: writes of a device that is gone for good stay on the devices that had received them.
 
-Declaring a history epoch closes both. It is any string that names the history the database holds:
+Declaring a history epoch closes the first, and lets you close the second. It is any string that names the history the database holds:
 
 ```typescript
 import { createProductionServer, createSqliteServerStore } from '@korajs/server'
@@ -268,9 +268,9 @@ A device that last synced under another epoch, whatever its position looks like:
 
 1. keeps everything it holds, unsent writes included, and stays usable;
 2. receives the whole history again from the start;
-3. asks the server which of the operations it had stored are missing, and sends those back under
-   their original ids and authors, oldest first. That includes operations it had received from other
-   devices, so one device that returns is enough;
+3. asks the server which of the operations it had stored are missing, and sends its own back under
+   their original ids, oldest first, and other devices' too if you
+   [allow that](#take-back-other-devices-writes);
 4. then sends its own unsent writes.
 
 Until a device has confirmed the new epoch the server refuses its uploads (`REBASE_REQUIRED`). If
@@ -285,12 +285,44 @@ could not send:
 | `reason` | Why |
 |----------|-----|
 | `server-authored` | The server wrote it (`getKoraContext()`, a derived effect). No device may upload one: run the job again. |
+| `author-only` | Another device wrote it, and the server is not [taking back other devices' writes](#take-back-other-devices-writes). Its author sends it back when it reconnects. |
 | `out-of-scope` | The device may read it but not write it. A device that may write it sends it back. |
 | `encrypted` | Another device's operation under end-to-end encryption. The server can't check it, so only its author can send it back. |
 
 `compactedNodeIds` names devices whose lost operations this device had already compacted out of its
 log: their records are intact here but can't be sent back. Compaction pauses while a recovery is
 under way.
+
+#### Take back other devices' writes
+
+Every device holds the writes it received from others. To recover those of devices that are lost,
+or slow to return, let the others send them back for a limited time after the restore:
+
+```typescript
+import { createProductionServer, createSqliteServerStore } from '@korajs/server'
+
+createProductionServer({
+  store: createSqliteServerStore({ filename: './server.db' }),
+  syncOptions: {
+    historyEpoch: 'restored-2026-12-24',
+    // A time by which your devices have reconnected.
+    acceptResuppliedHistory: { until: new Date('2026-12-31T00:00:00Z') },
+  },
+})
+```
+
+This is off by default, and always ends, because nothing proves who wrote a returned operation. The
+server checks that its content matches its id, that the session offered it and that it is missing,
+and judges it by the rights of the session that sends it. Even so, until that time a signed-in user
+could store a write of their own under another device's node id. It can't stop that device from
+writing: one numbered more than 1,000,000 above what the device had sent itself is refused
+(`IMPLAUSIBLE_SEQUENCE`).
+
+- Set it together with the new epoch. A device recovers once per epoch, so to allow it later, change
+  the epoch again.
+- A write one session may not send back (its rights, or `validateOperation`) is not held against its
+  author, which is judged on its own when it returns. So `validateOperation` can see such a write
+  once for each device.
 
 Good to know:
 
@@ -299,12 +331,12 @@ Good to know:
   always did, with the gaps above.
 - Lost operations count against `maxOpsPerMinute`. A device with more than that sends the rest when
   the budget refills, before it sends newer writes.
-- The server checks that a returned operation's content matches its id, but nothing proves who wrote
-  it: while an epoch is declared, a signed-in user could store a write of their own under another
-  device's node id. Set `acceptResuppliedHistory: false` to take back only a device's own operations.
-- A custom server store that claims nodes needs `reserveNodeForAuthor`. Without it, a device that
-  enrolled after the backup is refused (`NODE_ID_CLAIMED`) once another device sent its writes back,
-  until an admin releases its node.
+- A device from before history epochs is told how far it had sent its writes itself, not what others
+  sent back, so it still sends the rest. The database remembers this; a file from
+  `kora backup create` does not. If you take one while other devices are sending writes back and
+  later restore it, such a device may leave out writes numbered below one of those.
+- `acceptResuppliedHistory` needs a store with `reserveNodeForAuthor`, `getAuthorThrough` and
+  `advanceAuthorThrough`. The built-in stores have them.
 
 ## Restore a Whole App on Your Own Machine
 

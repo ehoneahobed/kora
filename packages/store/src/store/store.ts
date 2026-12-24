@@ -3300,6 +3300,31 @@ export class Store implements OperationLog {
 	}
 
 	/**
+	 * A node's next operations with `afterSeq < sequence <= toSeq`, in sequence order: the first
+	 * `limit`, and any other that shares the last one's sequence (legacy pairs), so the next
+	 * page can start above it. Costs what it returns, whatever gaps the sequence numbers have.
+	 */
+	async getOperationsAfter(
+		nodeId: string,
+		afterSeq: number,
+		toSeq: number,
+		limit: number,
+	): Promise<Operation[]> {
+		this.ensureOpen()
+		const found: Operation[] = []
+		for (const collectionName of Object.keys(this.schema.collections)) {
+			const rows = await this.adapter.query<OperationRow>(
+				`SELECT * FROM ${quoteIdent(`_kora_ops_${collectionName}`)} WHERE node_id = ? AND sequence_number > ? AND sequence_number <= ? ORDER BY sequence_number ASC LIMIT ?`,
+				[nodeId, afterSeq, toSeq, limit],
+			)
+			for (const row of rows) found.push(deserializeOperationWithCollection(row, collectionName))
+		}
+		found.sort((a, b) => a.sequenceNumber - b.sequenceNumber)
+		const last = found[limit - 1]
+		return last ? found.filter((op) => op.sequenceNumber <= last.sequenceNumber) : found
+	}
+
+	/**
 	 * Load every operation from the local append-only log across all collections.
 	 * Used by sync delta computation, backup export, and time-travel replay.
 	 */

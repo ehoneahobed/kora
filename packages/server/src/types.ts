@@ -320,13 +320,17 @@ export interface KoraSyncServerConfig {
 	 */
 	historyEpoch?: string
 	/**
-	 * With a `historyEpoch`: whether a device may send back operations another device wrote.
-	 * Each is judged by the sending session's scopes, access rules and `validateOperation`, and
-	 * its content must match its id, but nothing proves who wrote it: a signed-in user could
-	 * store a write of their own under another device's node id. Set to false when that matters
-	 * more than recovering the writes of devices that never return. Defaults to true.
+	 * With a `historyEpoch`: until when a device may send back operations another device wrote.
+	 * Set it together with the new epoch after a restore, to a time by which your devices have
+	 * reconnected. Unset, the default, each device sends back only its own.
+	 *
+	 * Each operation is judged by the sending session's scopes, access rules and
+	 * `validateOperation`, and its content must match its id, but nothing proves who wrote it:
+	 * until then a signed-in user could store a write of their own under another device's node
+	 * id. That is why it always ends. Needs a store with `reserveNodeForAuthor`,
+	 * `getAuthorThrough` and `advanceAuthorThrough`, as the built-in ones have.
 	 */
-	acceptResuppliedHistory?: boolean
+	acceptResuppliedHistory?: { until: Date }
 	/**
 	 * Most values one `$in` scope predicate may hold, in either direction. A grant
 	 * with more is refused at handshake with `SCOPE_PREDICATE_LIMIT`, so an auth

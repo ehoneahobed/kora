@@ -189,6 +189,18 @@ export interface SyncStore {
 	getOperationRange(nodeId: string, fromSeq: number, toSeq: number): Promise<Operation[]>
 
 	/**
+	 * Optional: the node's next operations with `afterSeq < sequence <= toSeq`, in sequence
+	 * order: the first `limit`, and any other that shares the last one's sequence. Without it a
+	 * long log is read in one piece (`getOperationRange`) when a server lost its history.
+	 */
+	getOperationsAfter?(
+		nodeId: string,
+		afterSeq: number,
+		toSeq: number,
+		limit: number,
+	): Promise<Operation[]>
+
+	/**
 	 * Optional: by node id, the sequence up to which this store folded operations into its
 	 * records and dropped them from the log (compaction).
 	 */

@@ -30,10 +30,16 @@ export interface HistoryRecoveryPort {
 	readonly sessionNodeId: string
 	/** Explicit server node ids; `kora:server:` ones are known by their prefix. */
 	readonly authoritativeNodeIds: ReadonlySet<string>
+	/** Whether the server takes back operations this session's node did not write. */
+	readonly acceptsOthers: boolean
 	/** Other devices' operations can't be sent back: the server can't check a sealed id. */
 	readonly encrypted: boolean
 	readonly batchSize: number
-	readRange(nodeId: string, from: number, to: number): Promise<Operation[]>
+	/**
+	 * The node's next operations above a sequence and up to another, in sequence order: about
+	 * `limit`, every one of the last sequence included. Empty when there are none.
+	 */
+	readAfter(nodeId: string, after: number, through: number, limit: number): Promise<Operation[]>
 	/** Of these ids, the ones the server refused for good before. */
 	findRefused(operationIds: string[]): Promise<Set<string>>
 	/** Whether this device may upload the operation. */
@@ -123,15 +129,21 @@ async function findLostOperations(port: HistoryRecoveryPort): Promise<{
 		// Scope entries and the like are made for one device and never stored on the server.
 		if (nodeId.startsWith(RESERVED_NODE_PREFIX) && !writtenByServer(port, nodeId)) continue
 		const through = Math.min(localThrough, port.ownThrough.get(nodeId) ?? localThrough)
-		for (let from = 1; from <= through; from += MAX_HISTORY_OFFER_IDS) {
-			const to = Math.min(through, from + MAX_HISTORY_OFFER_IDS - 1)
-			const range = await port.readRange(nodeId, from, to)
-			const refusedBefore = await port.findRefused(range.map((op) => op.id))
-			waiting.push(...range.filter((op) => !refusedBefore.has(op.id)))
+		// From one operation in the log to the next: sequence numbers may have any gap.
+		let after = 0
+		while (after < through) {
+			const page = await port.readAfter(nodeId, after, through, MAX_HISTORY_OFFER_IDS)
+			const last = page[page.length - 1]
+			if (last === undefined) break
+			after = last.sequenceNumber
+			const refusedBefore = await port.findRefused(page.map((op) => op.id))
+			waiting.push(...page.filter((op) => !refusedBefore.has(op.id)))
 			while (waiting.length >= MAX_HISTORY_OFFER_IDS) {
 				missing.push(...(await askInChunks(port, waiting.slice(0, MAX_HISTORY_OFFER_IDS))))
 				waiting = waiting.slice(MAX_HISTORY_OFFER_IDS)
 			}
+			// A long log must not hold up the app while it is read.
+			await new Promise<void>((resolve) => setTimeout(resolve, 0))
 		}
 	}
 	missing.push(...(await askInChunks(port, waiting)))
@@ -155,6 +167,7 @@ async function whyNotSent(
 	op: Operation,
 ): Promise<UnrecoveredOperation['reason'] | null> {
 	if (writtenByServer(port, op.nodeId)) return 'server-authored'
+	if (!port.acceptsOthers && op.nodeId !== port.sessionNodeId) return 'author-only'
 	if (port.encrypted && op.nodeId !== port.sessionNodeId) return 'encrypted'
 	return (await port.mayUpload(op)) ? null : 'out-of-scope'
 }

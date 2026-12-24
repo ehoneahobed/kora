@@ -275,7 +275,7 @@ export type KoraEvent =
 				nodeId: string
 				collection: string
 				recordId: string
-				reason: 'server-authored' | 'out-of-scope' | 'encrypted'
+				reason: 'server-authored' | 'author-only' | 'out-of-scope' | 'encrypted'
 			}>
 			unrecoveredCount: number
 			/** Nodes with lost operations this device had already compacted away. */

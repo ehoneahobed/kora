@@ -347,6 +347,12 @@ export interface HandshakeResponseMessage {
 	 * declares none, and from older servers. Carried over protobuf by the residual field (49).
 	 */
 	historyEpoch?: string
+	/**
+	 * With `historyEpoch`: the server takes back lost operations that other devices wrote
+	 * (`KoraSyncServerConfig.acceptResuppliedHistory`). Absent, a client sends back only its
+	 * own node's. Carried over protobuf by the residual field (49).
+	 */
+	acceptsResuppliedHistory?: boolean
 }
 
 /**
@@ -416,7 +422,8 @@ export interface OperationBatchMessage {
 	/**
 	 * Client to server: these operations were stored before the server's history was
 	 * replaced, and the replacement lost them (see {@link HistoryOfferMessage}). They may be
-	 * other devices' operations, each under its author's node id. Only sent to a server that
+	 * other devices' operations, each under its author's node id, if the server set
+	 * `acceptsResuppliedHistory` and answered that it lacks them. Only sent to a server that
 	 * named a `historyEpoch`. Carried over protobuf by the residual field (49).
 	 */
 	resupply?: boolean

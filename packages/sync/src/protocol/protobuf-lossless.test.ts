@@ -179,6 +179,7 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 			authoritativeNodeIds: fc.array(id, { maxLength: 3 }),
 			revokedAuthoritativeNodeIds: fc.array(id, { maxLength: 3 }),
 			historyEpoch: id,
+			acceptsResuppliedHistory: fc.boolean(),
 		},
 		{
 			requiredKeys: ['type', 'messageId', 'nodeId', 'versionVector', 'schemaVersion', 'accepted'],

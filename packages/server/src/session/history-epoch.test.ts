@@ -8,6 +8,7 @@ import { MAX_HISTORY_EPOCH_LENGTH, type SyncMessage } from '@korajs/sync'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { KoraSyncServer } from '../server/kora-sync-server'
 import { MemoryServerStore } from '../store/memory-server-store'
+import type { ServerStore } from '../store/server-store'
 import { createServerTransportPair } from '../transport/memory-server-transport'
 import type { KoraSyncServerConfig } from '../types'
 
@@ -189,6 +190,131 @@ describe('history epoch in a session', () => {
 		})
 		client.send({ type: 'history-offer', messageId: 'offer', offered: { gone: ['x'] } })
 		expect(await waitFor('error')).toMatchObject({ code: 'REBASE_REQUIRED' })
+	})
+
+	test('tells a client that follows epochs whether operations of other devices are taken back', async () => {
+		const until = (ms: number) => ({ until: new Date(Date.now() + ms) })
+		const cases: Array<[Partial<KoraSyncServerConfig>, Record<string, unknown>, unknown]> = [
+			[
+				{ historyEpoch: 'e2', acceptResuppliedHistory: until(60_000) },
+				{ supportsHistoryEpoch: true },
+				true,
+			],
+			[
+				{ historyEpoch: 'e2', acceptResuppliedHistory: until(-1) },
+				{ supportsHistoryEpoch: true },
+				undefined,
+			],
+			[{ historyEpoch: 'e2' }, { supportsHistoryEpoch: true }, undefined],
+			[{ historyEpoch: 'e2', acceptResuppliedHistory: until(60_000) }, {}, undefined],
+			[{ acceptResuppliedHistory: until(60_000) }, { supportsHistoryEpoch: true }, undefined],
+		]
+		for (const [config, handshake, told] of cases) {
+			const { response } = await connect(config, handshake)
+			expect(response.acceptsResuppliedHistory).toBe(told)
+			await server?.stop()
+		}
+	})
+
+	test('a device is told how far it had sent its own operations, or the numbers taken if its log is behind', async () => {
+		const ops = await operations('device', 5)
+		const stored = new MemoryServerStore()
+		await stored.setSchema(schema)
+		await stored.applyRemoteOperation(ops[0] as Operation)
+		await stored.reserveNodeForAuthor('device')
+		await stored.applyRemoteOperation(ops[4] as Operation)
+		const reported = async (own: number) => {
+			const { response } = await connect(
+				{ historyEpoch: 'e2', store: stored },
+				{ versionVector: { device: own } },
+			)
+			await server?.stop()
+			return (response.versionVector as Record<string, number>).device
+		}
+		expect(await reported(5)).toBe(1)
+		expect(await reported(3)).toBe(5)
+	})
+
+	test.each([
+		['a server node', 'kora:server:main'],
+		['this server', 'the-server'],
+	])('never takes back a write in the name of %s', async (_name, nodeId) => {
+		const store = new MemoryServerStore('the-server')
+		await store.setSchema(schema)
+		const { client, follow, messages, waitFor } = await connect({
+			store,
+			historyEpoch: 'e2',
+			acceptResuppliedHistory: { until: new Date(Date.now() + 60_000) },
+		})
+		follow()
+		const [forged] = await operations(nodeId, 1)
+		client.send({
+			type: 'history-offer',
+			messageId: 'offer',
+			offered: { [nodeId]: [forged?.id ?? ''] },
+		})
+		await waitFor('history-answer')
+		client.send({
+			type: 'operation-batch',
+			messageId: 'back',
+			operations: [forged],
+			isFinal: false,
+			batchIndex: 0,
+			resupply: true,
+		} as unknown as SyncMessage)
+		await vi.waitFor(() =>
+			expect(messages.find((m) => m.type === 'operation-rejected')).toMatchObject({
+				code: 'INVALID_NODE_ID',
+				retriable: false,
+			}),
+		)
+		expect(await store.getOperationRange(nodeId, 1, 1)).toEqual([])
+	})
+
+	test('puts off what is sent back after the time ran out', async () => {
+		const deadline = Date.now() + 60_000
+		const { client, follow, messages, waitFor } = await connect({
+			historyEpoch: 'e2',
+			acceptResuppliedHistory: { until: new Date(deadline) },
+		})
+		follow()
+		const [lost] = await operations('gone', 1)
+		client.send({ type: 'history-offer', messageId: 'offer', offered: { gone: [lost?.id ?? ''] } })
+		await waitFor('history-answer')
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline)
+		try {
+			client.send({
+				type: 'operation-batch',
+				messageId: 'back',
+				operations: [lost],
+				isFinal: false,
+				batchIndex: 0,
+				resupply: true,
+			} as unknown as SyncMessage)
+			await vi.waitFor(() =>
+				expect(messages.find((m) => m.type === 'operation-rejected')).toMatchObject({
+					code: 'HISTORY_NOT_ACCEPTED',
+					retriable: true,
+				}),
+			)
+		} finally {
+			clock.mockRestore()
+		}
+	})
+
+	test('refuses to take operations back without an end, or into a store that cannot', () => {
+		const create = (accept: unknown, store: ServerStore = new MemoryServerStore()) =>
+			new KoraSyncServer({
+				store,
+				historyEpoch: 'e2',
+				acceptResuppliedHistory: accept as { until: Date },
+			})
+		for (const accept of [true, {}, { until: new Date('nonsense') }, { until: '2030-01-01' }]) {
+			expect(() => create(accept)).toThrow(/until: Date/)
+		}
+		const custom: ServerStore = new MemoryServerStore()
+		custom.getAuthorThrough = undefined
+		expect(() => create({ until: new Date() }, custom)).toThrow(/getAuthorThrough/)
 	})
 
 	test('refuses an unusable epoch when the server is created', () => {

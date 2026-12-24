@@ -221,6 +221,8 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 | `BATCH_TOO_LARGE` | A batch exceeded `maxOpsPerBatch` (1000 by default). | The client splits batches; upgrade old clients. |
 | `REBASE_REQUIRED` | The server's history was replaced (`historyEpoch`) and the device uploaded before confirming the new one (retriable). | None; the device reconnects and rebases. |
 | `HISTORY_NOT_VERIFIABLE` | A device sent back another device's end-to-end encrypted operation after a history epoch change; the server can't check it. | None; its author sends it back. |
+| `HISTORY_NOT_ACCEPTED` | A device sent back another device's operation after `acceptResuppliedHistory` ended, or without offering it first (retriable). | None; its author sends it back. To take more back, set a later time with a new `historyEpoch`. |
+| `IMPLAUSIBLE_SEQUENCE` | A device sent back another device's operation numbered more than 1,000,000 above the last one that device had sent itself. Stored, it could use up that device's sequence numbers. | None if the operation is genuine; its author sends it back. |
 | `PROTOCOL_VERSION_UNSUPPORTED` | The client speaks sync protocol 1 (Kora 1.0.0-beta.12 or earlier), which servers refuse from 1.0.0-beta.15. | Update the app. |
 | schema mismatch (`reason` starts with `SCHEMA_MISMATCH_PREFIX`) | The client's schema version is outside `supportedSchemaVersions`. | See `SCHEMA_MISMATCH_BLOCKED`. |
 

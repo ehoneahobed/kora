@@ -33,13 +33,18 @@ function scene(log: Operation[], overrides: Partial<HistoryRecoveryPort> = {}) {
 		ownThrough: new Map(),
 		sessionNodeId: 'me',
 		authoritativeNodeIds: new Set(),
+		acceptsOthers: true,
 		encrypted: false,
 		batchSize: 100,
-		readRange: async (nodeId, from, to) =>
-			log.filter(
-				(entry) =>
-					entry.nodeId === nodeId && entry.sequenceNumber >= from && entry.sequenceNumber <= to,
-			),
+		readAfter: async (nodeId, after, through, limit) =>
+			log
+				.filter(
+					(entry) =>
+						entry.nodeId === nodeId &&
+						entry.sequenceNumber > after &&
+						entry.sequenceNumber <= through,
+				)
+				.slice(0, limit),
 		findRefused: async () => new Set(),
 		mayUpload: async () => true,
 		askMissing: async (operations) => {
@@ -93,6 +98,50 @@ describe('recoverLostHistory', () => {
 		expect(Math.max(...offers)).toBeLessThanOrEqual(MAX_HISTORY_OFFER_IDS)
 		expect(offers).toHaveLength(6)
 		expect(Math.max(...sent.map((batch) => batch.length))).toBe(100)
+	})
+
+	test('steps over any gap in the sequence numbers', async () => {
+		const log = [op('odd', 1), op('odd', 2 ** 40), op('odd', Number.MAX_SAFE_INTEGER)]
+		let reads = 0
+		const { port, sent } = scene(log)
+		const outcome = await recoverLostHistory({
+			...port,
+			readAfter: (...page) => {
+				reads += 1
+				return port.readAfter(...page)
+			},
+		})
+		expect(sent).toEqual([log.map((entry) => entry.id)])
+		expect(outcome.resupplied).toBe(3)
+		expect(reads).toBe(1)
+	})
+
+	test('lets the app run between the pages of a long log', async () => {
+		const { port } = scene(Array.from({ length: 1100 }, (_, i) => op('long', i + 1)))
+		let ticks = 0
+		const timer = setInterval(() => {
+			ticks += 1
+		}, 0)
+		await recoverLostHistory(port)
+		clearInterval(timer)
+		expect(ticks).toBeGreaterThanOrEqual(2)
+	})
+
+	test("sends only its own node's writes to a server that takes no others back", async () => {
+		const { port, sent } = scene([op('me', 1), op('my-other', 1), op('peer', 1)], {
+			acceptsOthers: false,
+			ownThrough: new Map([
+				['me', 1],
+				['my-other', 1],
+			]),
+		})
+		const outcome = await recoverLostHistory(port)
+		expect(sent).toEqual([['me-1']])
+		expect(outcome.unrecovered.map((entry) => [entry.nodeId, entry.reason])).toEqual([
+			['my-other', 'author-only'],
+			['peer', 'author-only'],
+		])
+		expect(outcome.ownMissingFrom).toEqual(new Map([['my-other', 1]]))
 	})
 
 	test('stops when the server keeps putting operations off, and says where this device must resume', async () => {

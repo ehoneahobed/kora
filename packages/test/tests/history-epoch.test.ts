@@ -1,7 +1,14 @@
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type KoraEvent, type Operation, defineSchema, t } from '@korajs/core'
+import {
+	HybridLogicalClock,
+	type KoraEvent,
+	type Operation,
+	createOperation,
+	defineSchema,
+	t,
+} from '@korajs/core'
 import { createSqliteServerStore } from '@korajs/server'
 import type { ServerStore, ServerTransport } from '@korajs/server'
 import { createServerTransportPair } from '@korajs/server/internal'
@@ -33,6 +40,8 @@ let dir: string
 let file: string
 let epoch: string | undefined
 let options: Partial<TestServerOptions<ServerStore>>
+/** Whether the operator takes other devices' operations back, as after a restore. */
+let takeBack: boolean
 let server: TestServer<ServerStore> | null
 const devices: TestDevice[] = []
 
@@ -41,6 +50,7 @@ beforeEach(() => {
 	file = join(dir, 'server.db')
 	epoch = 'epoch-1'
 	options = {}
+	takeBack = true
 	server = null
 })
 
@@ -60,6 +70,7 @@ async function start(): Promise<void> {
 		...options,
 		store: createSqliteServerStore({ filename: file, nodeId: 'server-node' }),
 		...(epoch !== undefined ? { historyEpoch: epoch } : {}),
+		...(takeBack ? { acceptResuppliedHistory: { until: new Date(Date.now() + 60_000) } } : {}),
 	})
 	await server.ready
 }
@@ -87,7 +98,7 @@ async function restore(name: string, newEpoch: string): Promise<void> {
 }
 
 /** Changes what a device puts on the wire; `null` drops the message. */
-type Tamper = (message: SyncMessage) => SyncMessage | null
+type Tamper = (message: SyncMessage, send: (message: SyncMessage) => void) => SyncMessage | null
 
 async function device(
 	name: string,
@@ -105,7 +116,7 @@ async function device(
 			if (tamper) {
 				const send = client.send.bind(client)
 				client.send = (message) => {
-					const changed = tamper(message)
+					const changed = tamper(message, send)
 					if (changed) send(changed)
 				}
 			}
@@ -404,13 +415,44 @@ describe('a server whose history was replaced', () => {
 		expect(await serverTitles()).toEqual(['lost'])
 	})
 
-	test("a validator's `ignore` settles a lost write once", async () => {
+	test("a validator's `ignore` of a returned write is not held against its author", async () => {
 		await start()
-		const [gone, reader] = [await device('gone'), await device('reader')]
+		const [author, reader] = [
+			await device('author', { user: 'ama' }),
+			await device('reader', { user: 'kofi' }),
+		]
+		const judged: Array<string | undefined> = []
+		options = {
+			auth: true,
+			validateOperation: async (_op, { auth }) => {
+				judged.push(auth?.userId)
+				return { action: auth?.userId === 'kofi' ? 'ignore' : 'accept' }
+			},
+		}
+		await stop()
+		await start()
 		await backup('one')
-		await add(gone, 'handled elsewhere')
-		await gone.sync()
+		await add(author, 'lost')
+		await author.sync()
 		await reader.sync()
+		await restore('one', 'epoch-2')
+		judged.length = 0
+		const events = historyEvents(reader)
+		await reader.sync()
+		expect(completed(events)).toBeDefined()
+		expect(await serverTitles()).toEqual([])
+		await author.sync()
+		expect(await serverTitles()).toEqual(['lost'])
+		// Once for each device: neither is asked to judge the same write twice.
+		expect(judged).toEqual(['kofi', 'ama'])
+	})
+
+	test("the author's own `ignore` settles a lost write once", async () => {
+		await start()
+		const author = await device('author')
+		await backup('one')
+		await add(author, 'handled elsewhere')
+		await author.sync()
 		let judged = 0
 		options = {
 			validateOperation: async () => {
@@ -419,10 +461,11 @@ describe('a server whose history was replaced', () => {
 			},
 		}
 		await restore('one', 'epoch-2')
-		const events = historyEvents(reader)
-		await reader.sync()
+		const events = historyEvents(author)
+		await author.sync()
 		expect(completed(events)).toBeDefined()
-		await gone.sync()
+		await author.disconnect()
+		await author.sync()
 		expect(judged).toBe(1)
 	})
 })
@@ -584,63 +627,143 @@ describe('what the server enforces', () => {
 		expect(await serverTitles()).toEqual(['kept', 'unsent'])
 	})
 
-	/** `peer` tries to store a write under another device's node, as `flags` says. */
-	async function forge(flags: { resupply?: true }): Promise<string[]> {
-		const victim = await device('victim')
-		await add(victim, 'real')
-		const [stolen] = await victim.store.getOperationRange(victim.getNodeId(), 1, 1)
-		if (!stolen) throw new Error('The victim wrote nothing')
+	/** A write `peer` makes up under another device's node, with a valid id. */
+	async function forgery(nodeId: string, sequenceNumber: number, title: string) {
+		const forged = await createOperation(
+			{
+				nodeId,
+				type: 'insert',
+				collection: 'sales',
+				recordId: `forged-${title}`,
+				data: { title, note: '' },
+				previousData: null,
+				sequenceNumber,
+				causalDeps: [],
+				schemaVersion: 1,
+			},
+			new HybridLogicalClock(nodeId),
+		)
+		return JSON.parse(JSON.stringify(forged)) as Operation
+	}
+
+	/** A signed-in device that sends `forged` instead of its own write, offering it first if told. */
+	async function attack(
+		forged: Operation,
+		how: { offer?: boolean; resupply?: boolean; epoch?: string } = {},
+	): Promise<string[]> {
 		const codes: string[] = []
-		const peer = await device('peer', {
-			tamper: (message) =>
-				message.type === 'operation-batch' && message.operations.length > 0
-					? {
-							...message,
-							...flags,
-							operations: message.operations.map((op) => ({
-								...op,
-								...(JSON.parse(JSON.stringify(stolen)) as Operation),
-								...(flags.resupply && altered ? { data: { title: 'forged' } } : {}),
-							})),
-						}
-					: message,
+		const peer: TestDevice = await device(`peer-${devices.length}`, {
+			user: 'kofi',
+			tamper: (message, send) => {
+				if (message.type !== 'operation-batch' || message.operations.length === 0) return message
+				if (how.offer) {
+					send({
+						type: 'history-offer',
+						messageId: 'made-up',
+						offered: { [forged.nodeId]: [forged.id] },
+					})
+				}
+				return {
+					...message,
+					...(how.resupply === false ? {} : { resupply: true }),
+					operations: [forged as never],
+				}
+			},
 		})
 		peer.emitter.on('sync:operation-rejected', (event) => {
 			codes.push(event.code)
 		})
 		await add(peer, 'mine')
 		await peer.sync({ timeoutMs: 1000 }).catch(() => undefined)
+		await peer.disconnect()
 		return codes
 	}
-	let altered = false
 
-	test("another device's write is refused unless it is resupplied", async () => {
+	async function victimWith(title: string): Promise<TestDevice> {
+		options = { auth: true }
 		await start()
-		expect(await forge({})).toContain('NODE_ID_MISMATCH')
-		expect(await serverTitles()).toEqual([])
+		const victim = await device('victim', { user: 'ama' })
+		await add(victim, title)
+		await victim.sync()
+		await victim.disconnect()
+		return victim
+	}
+
+	/** The victim still sells: two writes, and both reach the server. */
+	async function sellsOn(victim: TestDevice): Promise<void> {
+		await victim.sync()
+		await victim.disconnect()
+		await add(victim, 'after 1')
+		await victim.sync()
+		await add(victim, 'after 2')
+		await victim.sync()
+		expect(await serverTitles()).toEqual(expect.arrayContaining(['after 1', 'after 2', 'real']))
+	}
+
+	test.each([2, 50, Number.MAX_SAFE_INTEGER])(
+		"without a restore nobody stores a write under another device's node (sequence %d)",
+		async (sequence) => {
+			takeBack = false
+			const victim = await victimWith('real')
+			const forged = await forgery(victim.getNodeId(), sequence, 'forged')
+			expect(await attack(forged)).toContain('NODE_ID_MISMATCH')
+			expect(await attack(forged, { offer: true })).toContain('NODE_ID_MISMATCH')
+			expect(await serverTitles()).toEqual(['real'])
+			await sellsOn(victim)
+		},
+	)
+
+	test('while writes are taken back, one the server was not asked about is refused', async () => {
+		const victim = await victimWith('real')
+		const forged = await forgery(victim.getNodeId(), 2, 'forged')
+		expect(await attack(forged)).toContain('HISTORY_NOT_ACCEPTED')
+		expect(await attack(forged, { offer: true, resupply: false })).toContain('NODE_ID_MISMATCH')
+		expect(await serverTitles()).toEqual(['real'])
 	})
 
-	test('a resupplied write whose content does not match its id is refused', async () => {
-		altered = true
-		await start()
-		expect(await forge({ resupply: true })).toContain('INVALID_OPERATION_ID')
-		altered = false
-		expect(await serverTitles()).toEqual([])
+	test("a returned write can't use up its author's sequence numbers", async () => {
+		const victim = await victimWith('real')
+		for (const sequence of [Number.MAX_SAFE_INTEGER, 1_000_002]) {
+			const forged = await forgery(victim.getNodeId(), sequence, 'forged')
+			expect(await attack(forged, { offer: true })).toContain('IMPLAUSIBLE_SEQUENCE')
+		}
+		expect(await serverTitles()).toEqual(['real'])
+		await sellsOn(victim)
+	})
+
+	test('a device goes on selling even when a made-up write took its next number', async () => {
+		const victim = await victimWith('real')
+		await add(victim, 'unsent')
+		await attack(await forgery(victim.getNodeId(), 2, 'forged'), { offer: true })
+		expect(await serverTitles()).toEqual(['forged', 'real'])
+		await sellsOn(victim)
+		expect(await serverTitles()).toContain('unsent')
+		expect(await victim.getRejectedOperations()).toEqual([])
+	})
+
+	test('a returned write whose content does not match its id is refused', async () => {
+		const victim = await victimWith('real')
+		const forged = await forgery(victim.getNodeId(), 2, 'forged')
+		expect(
+			await attack({ ...forged, data: { title: 'altered', note: '' } }, { offer: true }),
+		).toContain('INVALID_OPERATION_ID')
+		expect(await serverTitles()).toEqual(['real'])
 	})
 
 	test('a server without an epoch ignores the resupply flag', async () => {
 		epoch = undefined
-		await start()
-		expect(await forge({ resupply: true })).toContain('NODE_ID_MISMATCH')
-		expect(await serverTitles()).toEqual([])
+		const victim = await victimWith('real')
+		const forged = await forgery(victim.getNodeId(), 2, 'forged')
+		expect(await attack(forged, { offer: true })).toContain('NODE_ID_MISMATCH')
+		expect(await serverTitles()).toEqual(['real'])
 	})
 
-	test("acceptResuppliedHistory: false takes back only a device's own writes", async () => {
-		options = { acceptResuppliedHistory: false }
+	test("unless the operator says so, a device sends back only its own writes and names the others'", async () => {
+		takeBack = false
 		await start()
 		const [gone, reader] = [await device('gone'), await device('reader')]
 		await backup('one')
-		await add(gone, 'lost with its device')
+		await add(gone, 'by another device')
 		await gone.sync()
 		await reader.sync()
 		await add(reader, 'own')
@@ -649,8 +772,45 @@ describe('what the server enforces', () => {
 		const events = historyEvents(reader)
 		await reader.sync()
 		expect(await serverTitles()).toEqual(['own'])
+		expect(completed(events)).toMatchObject({
+			resupplied: 1,
+			refused: 0,
+			unrecovered: [{ nodeId: gone.getNodeId(), reason: 'author-only' }],
+		})
+		expect(await reader.getRejectedOperations()).toEqual([])
+
+		// The operator decides otherwise later: a new epoch asks every device again.
+		takeBack = true
+		await stop()
+		epoch = 'epoch-3'
+		await start()
+		await reader.sync()
+		expect(await serverTitles()).toEqual(['by another device', 'own'])
+	})
+
+	test('one device with a huge sequence number does not stop the others from recovering', async () => {
+		await start()
+		const odd = await device('odd', {
+			tamper: (message) =>
+				message.type === 'operation-batch' && message.operations.length > 0
+					? { ...message, operations: [huge as never] }
+					: message,
+		})
+		const huge = await forgery(odd.getNodeId(), Number.MAX_SAFE_INTEGER, 'odd')
+		const other = await device('other')
+		await backup('one')
+		await add(other, 'lost')
+		await other.sync()
+		await add(odd, 'x')
+		await odd.sync({ timeoutMs: 1000 }).catch(() => undefined)
+		await odd.disconnect()
+		await other.sync()
+		expect(await titles(other)).toEqual(['lost', 'odd'])
+		await restore('one', 'epoch-2')
+		const events = historyEvents(other)
+		await other.sync()
 		expect(completed(events)).toMatchObject({ resupplied: 1, refused: 1 })
-		expect(await reader.getRejectedOperations()).toMatchObject([{ code: 'NODE_ID_MISMATCH' }])
+		expect(await serverTitles()).toEqual(['lost'])
 	})
 })
 
@@ -677,6 +837,55 @@ describe('older clients and servers', () => {
 		expect(await titles(current)).toEqual(['kept', 'lost'])
 		expect(events).toEqual([])
 	})
+
+	test.each([
+		['an older', true],
+		['a current', false],
+	])(
+		'%s author still sends everything after a scoped peer sent some of it back first',
+		async (_name, isOlder) => {
+			options = {
+				auth: {
+					authenticate: async (token) =>
+						token === 'owner'
+							? { userId: 'owner' }
+							: { userId: token, scopes: { sales: { note: 'shop 1' } } },
+				},
+			}
+			await start()
+			const author = await device('author', {
+				user: 'owner',
+				...(isOlder ? { tamper: older } : {}),
+			})
+			const peer = await device('peer', { user: 'peer' })
+			await author.collection('sales').insert({ title: 'kept', note: 'shop 2' })
+			await author.sync()
+			await backup('one')
+			await author.collection('sales').insert({ title: 'lost in 2', note: 'shop 2' })
+			await author.collection('sales').insert({ title: 'lost in 1', note: 'shop 1' })
+			await author.sync()
+			await peer.sync()
+			await restore('one', 'epoch-2')
+			await peer.sync()
+			expect(await serverTitles()).toEqual(['kept', 'lost in 1'])
+			// What the server remembers about the author survives its restart.
+			await stop()
+			await start()
+			await author.sync()
+			expect(await serverTitles()).toEqual(['kept', 'lost in 1', 'lost in 2'])
+			expect(await running().store.getAuthorThrough?.(author.getNodeId())).toBeNull()
+			const behind: string[] = []
+			author.emitter.on('sync:local-node', (event) => {
+				behind.push(event.action)
+			})
+			await author.disconnect()
+			await add(author, 'later')
+			await author.sync()
+			expect(behind).toEqual([])
+			expect(await serverTitles()).toEqual(['kept', 'later', 'lost in 1', 'lost in 2'])
+			expect(await author.getRejectedOperations()).toEqual([])
+		},
+	)
 
 	test('a server without an epoch leaves the client as it was, and what it last followed stands', async () => {
 		await start()

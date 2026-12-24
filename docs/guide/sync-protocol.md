@@ -204,6 +204,7 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 | `handshake-response` | `revokedAuthoritativeNodeIds` | Explicit ids the deployment revoked (permanent): clients drop them for good and re-fold. |
 | `handshake` | `supportsHistoryEpoch`, `historyEpoch` | The client follows [history epochs](#history-epoch), and the one it last rebased onto. |
 | `handshake-response` | `historyEpoch` | Names the history the server holds. Sent only to a client that follows epochs, when the server declares one. |
+| `handshake-response` | `acceptsResuppliedHistory` | With `historyEpoch`: the server also takes back lost operations of other nodes. Absent, the client sends back only its own node's. |
 | `handshake` | `probeOperationIds` | At most 500 operation ids of a node the client's database retired (below): which does the server store? |
 | `handshake-response` | `operationProbe` | `{ stored }`: the asked ids the server stores. Absent when nothing was asked, the question was malformed or oversized, or the server predates it. |
 
@@ -261,7 +262,8 @@ epochs reports another value, or none:
    in all. Of its own nodes it offers what the earlier history had acknowledged, of others all it
    holds. The server answers each with a `history-answer` (`offerId`, `missing`): the ids it neither
    stores nor has decided on. With `retryAfterMs` the offer was over the rate limit and is repeated.
-4. The client sends the missing operations in `operation-batch` messages with `resupply: true`, in
+4. The client sends the missing operations (other nodes' only if the handshake response set
+   `acceptsResuppliedHistory`) in `operation-batch` messages with `resupply: true`, in
    timestamp order, waits for each acknowledgment, and offers them again until none is missing. Only
    in such a batch does the server accept operations of another node. A refusal of one of those is
    not remembered, so its author can still upload it.
