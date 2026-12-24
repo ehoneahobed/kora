@@ -638,7 +638,7 @@ folder is linked to. It only reads.
 `--tables` lists each table's rows under each backup, which shows whether particular records are in
 it. The app's own tables come first. Those Kora's server keeps for itself, such as its operation
 log, are marked, so operations aren't taken for records. Backups made before Kora Cloud counted
-tables one by one have totals only.
+tables one by one have totals only, and so does a copy whose rows didn't match after restoring.
 
 `--json` prints one object and nothing else. Fields are only ever added, and `schemaVersion` changes
 if one ever has to change meaning. It never holds a download or upload link.
