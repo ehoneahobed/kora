@@ -484,7 +484,7 @@ export interface HttpSyncRequest {
  */
 export interface HttpSyncResponse {
 	/** HTTP status code */
-	status: 200 | 202 | 204 | 304 | 400 | 401 | 403 | 404 | 405 | 410
+	status: 200 | 202 | 204 | 304 | 400 | 401 | 403 | 404 | 405 | 410 | 503
 	/** Optional raw response payload */
 	body?: string | Uint8Array
 	/** Optional response headers */

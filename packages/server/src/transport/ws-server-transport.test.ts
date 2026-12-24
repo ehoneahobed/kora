@@ -54,6 +54,15 @@ describe('WsServerTransport', () => {
 		expect(JSON.parse(sent as string)).toEqual(handshakeMsg)
 	})
 
+	test('a close reason longer than a close frame holds is cut, on a character boundary', () => {
+		const ws = createMockWs()
+		new WsServerTransport(ws).close(1000, `Failed query: ${'é'.repeat(200)}`)
+
+		const reason = (ws.close as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as string
+		expect(Buffer.byteLength(reason)).toBeLessThanOrEqual(123)
+		expect(reason).toMatch(/^Failed query: é+$/)
+	})
+
 	test('send throws when WebSocket is not open', () => {
 		const ws = createMockWs(WS_CLOSED)
 		const transport = new WsServerTransport(ws)

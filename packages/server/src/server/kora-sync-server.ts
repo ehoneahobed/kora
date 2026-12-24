@@ -43,7 +43,7 @@ import {
 import type { FullResyncTarget, MaterializedRecord, ServerStore } from '../store/server-store'
 import type { StoreInsights } from '../store/store-insights'
 import { HttpServerTransport } from '../transport/http-server-transport'
-import type { ServerTransport } from '../transport/server-transport'
+import { CLOSE_CODE_SERVICE_RESTART, type ServerTransport } from '../transport/server-transport'
 import {
 	DEFAULT_WS_HEARTBEAT_INTERVAL_MS,
 	DEFAULT_WS_MAX_BUFFERED_BYTES,
@@ -337,6 +337,8 @@ export class KoraSyncServer {
 	 * listeners never reach this one) still ends the session here (RT-18).
 	 */
 	private deviceActivityTimer: ReturnType<typeof setInterval> | null = null
+	/** Set once {@link drain} was called: what new work is refused with. */
+	private refusal: { readonly code: string; readonly message: string } | null = null
 	private readonly sessionRevalidationIntervalMs: number
 	private sessionRevalidationTimer: ReturnType<typeof setInterval> | null = null
 	private lastSessionRevalidationAtMs = 0
@@ -847,6 +849,7 @@ export class KoraSyncServer {
 	}
 
 	private ensureBackgroundTimersStarted(): void {
+		if (this.refusal) return
 		if (this.relayRetransmitIntervalMs > 0 && !this.relayRetransmitTimer) {
 			this.relayRetransmitTimer = setInterval(() => {
 				this.retransmitPendingRelays(this.relayRetransmitIntervalMs)
@@ -892,7 +895,7 @@ export class KoraSyncServer {
 			!(this.auth instanceof NoAuthProvider)
 		) {
 			this.sessionRevalidationTimer = setInterval(() => {
-				void this.revalidateSessions()
+				this.revalidateSessionsInBackground()
 			}, this.sessionRevalidationIntervalMs)
 			this.sessionRevalidationTimer.unref?.()
 		}
@@ -985,10 +988,23 @@ export class KoraSyncServer {
 			return terminated
 		})()
 		this.sessionRevalidationInFlight = run
-		void run.finally(() => {
+		const settled = (): void => {
 			if (this.sessionRevalidationInFlight === run) this.sessionRevalidationInFlight = null
-		})
+		}
+		run.then(settled, settled)
 		return run
+	}
+
+	/** A pass nobody awaits (a timer): a failure is logged, never an unhandled rejection. */
+	private revalidateSessionsInBackground(): void {
+		this.revalidateSessions().catch((error: unknown) => {
+			this.logger.log({
+				timestamp: Date.now(),
+				level: 'warn',
+				event: 'session.revalidation_failed',
+				details: { error: error instanceof Error ? error.message : String(error) },
+			})
+		})
 	}
 
 	/**
@@ -1059,7 +1075,7 @@ export class KoraSyncServer {
 		if (this.sessionRevalidationIntervalMs <= 0) return
 		if (this.auth === null || this.auth instanceof NoAuthProvider) return
 		if (now - this.lastSessionRevalidationAtMs < this.sessionRevalidationIntervalMs) return
-		void this.revalidateSessions()
+		this.revalidateSessionsInBackground()
 	}
 
 	/**
@@ -1490,18 +1506,7 @@ export class KoraSyncServer {
 		})
 	}
 
-	/**
-	 * Stop the server. Closes all sessions and the WebSocket server.
-	 */
-	async stop(): Promise<void> {
-		this.logger.log({
-			timestamp: Date.now(),
-			level: 'info',
-			event: 'server.stopping',
-			details: { connectedClients: this.sessions.size },
-		})
-
-		// Stop the relay retransmit tick and drop buffered orphaned relays.
+	private clearBackgroundTimers(): void {
 		if (this.relayRetransmitTimer) {
 			clearInterval(this.relayRetransmitTimer)
 			this.relayRetransmitTimer = null
@@ -1522,6 +1527,65 @@ export class KoraSyncServer {
 			clearInterval(this.deviceActivityTimer)
 			this.deviceActivityTimer = null
 		}
+	}
+
+	/**
+	 * Stop taking work and let the work under way finish, before {@link stop}.
+	 *
+	 * From this call on, new connections and further messages on open ones are refused. Each
+	 * session finishes the messages it had already received (their acknowledgments are sent),
+	 * then gets a retriable error and is closed with 1012 ("service restart"), so its client
+	 * keeps its unsent changes and reconnects with backoff. A session still busy when the time
+	 * is up is closed all the same: what it had not acknowledged, its client sends again.
+	 *
+	 * @param options - How long to wait, and the error code and message clients are given
+	 * @returns How many received messages were still not handled when the time was up
+	 *
+	 * @example
+	 * ```typescript
+	 * const { remaining } = await server.drain({ timeoutMs: 15_000 })
+	 * await server.stop()
+	 * ```
+	 */
+	async drain(options: SyncDrainOptions): Promise<{ readonly remaining: number }> {
+		this.refusal ??= {
+			code: options.code ?? 'SERVER_DRAINING',
+			message: options.message ?? 'The server is stopping. Your changes are kept; reconnecting.',
+		}
+		const { code, message } = this.refusal
+		this.clearBackgroundTimers()
+		const deadline = wait(options.timeoutMs)
+		const unhandled = await Promise.all(
+			[...this.sessions.values()].map(async (session) => {
+				await Promise.race([session.finishReceived(), deadline.elapsed])
+				const left = session.getQueuedMessageCount()
+				session.endForDrain(code, message)
+				return left
+			}),
+		)
+		deadline.cancel()
+		const remaining = unhandled.reduce((sum, count) => sum + count, 0)
+		this.logger.log({
+			timestamp: Date.now(),
+			level: remaining > 0 ? 'warn' : 'info',
+			event: 'server.drained',
+			details: { sessions: unhandled.length, remaining },
+		})
+		return { remaining }
+	}
+
+	/**
+	 * Stop the server. Closes all sessions and the WebSocket server.
+	 */
+	async stop(): Promise<void> {
+		this.logger.log({
+			timestamp: Date.now(),
+			level: 'info',
+			event: 'server.stopping',
+			details: { connectedClients: this.sessions.size },
+		})
+
+		this.clearBackgroundTimers()
 		await Promise.all(
 			[...this.sessions.values()].map((session) => this.recordDeviceActivity(session)),
 		)
@@ -1579,11 +1643,18 @@ export class KoraSyncServer {
 	 *
 	 * Responses: 202 (POST accepted), 200/204/304 (GET), 400 (malformed), 401
 	 * (credential missing or invalid), 403 (credential of another principal), 404
-	 * (unknown or expired session), 405 (method), 410 (session closed).
+	 * (unknown or expired session), 405 (method), 410 (session closed), 503 (draining).
 	 */
 	async handleHttpRequest(request: HttpSyncRequest): Promise<HttpSyncResponse> {
 		if (request.method !== 'GET' && request.method !== 'POST') {
 			return { status: 405, headers: { allow: 'GET, POST' } }
+		}
+		if (this.refusal) {
+			return {
+				status: 503,
+				body: JSON.stringify({ error: this.refusal.message, code: this.refusal.code }),
+				headers: { 'content-type': 'application/json', 'retry-after': '5' },
+			}
 		}
 		this.expireIdleHttpSessions()
 
@@ -1698,6 +1769,18 @@ export class KoraSyncServer {
 	 * @returns The session ID
 	 */
 	handleConnection(transport: ServerTransport): string {
+		if (this.refusal) {
+			const { code, message } = this.refusal
+			transport.send({
+				type: 'error',
+				messageId: generateUUIDv7(),
+				code,
+				message,
+				retriable: true,
+			})
+			transport.close(CLOSE_CODE_SERVICE_RESTART, message)
+			throw new SyncError('The server is draining and takes no new connections', { code })
+		}
 		this.ensureRevocationSubscribed()
 		// Check max connections
 		if (this.maxConnections > 0 && this.sessions.size >= this.maxConnections) {
@@ -2464,6 +2547,25 @@ export class KoraSyncServer {
 		this.httpSessionIdBySession.set(sessionId, entry.id)
 		return entry
 	}
+}
+
+/** Options for {@link KoraSyncServer.drain}. */
+export interface SyncDrainOptions {
+	/** The longest to wait for messages already received, in milliseconds. */
+	readonly timeoutMs: number
+	/** The error code refused clients are given. Defaults to `SERVER_DRAINING`. */
+	readonly code?: string
+	/** The message beside the code. */
+	readonly message?: string
+}
+
+/** A timer to race against: `elapsed` resolves after `ms`; `cancel` drops it. */
+function wait(ms: number): { readonly elapsed: Promise<void>; cancel(): void } {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const elapsed = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, ms)
+	})
+	return { elapsed, cancel: () => clearTimeout(timer) }
 }
 
 /** The identity an HTTP session is bound to (RT-2). */

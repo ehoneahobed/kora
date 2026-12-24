@@ -413,14 +413,30 @@ export interface ProductionRuntime {
 		socket: import('node:stream').Duplex,
 		head: Buffer,
 	): void
+	/**
+	 * Refuse new sync work with `refusal`, let the messages already received finish, end every
+	 * session and wait for its socket to close. Resolves with the messages still unhandled.
+	 */
+	drain(timeoutMs: number, refusal: { code: string; message: string }): Promise<number>
 	/** Stops the sweep and the sync server, and ends the dashboard feeds. */
 	stop(): Promise<void>
+	/** Cut the sync sockets whose client never answered the close. After `stop`. */
+	terminateSockets(): void
 	routeBodiesInFlight(): number
 	routeBodyDeadlineFor(contentLength: number): number
 }
 
-/** @internal See {@link ProductionRuntime}. */
-export function createProductionRuntime(appConfig: ProductionServerConfig): ProductionRuntime {
+/** How long a drain waits for clients to answer the close of their socket. */
+const SOCKET_CLOSE_WAIT_MS = 1_000
+
+/**
+ * @internal See {@link ProductionRuntime}.
+ * @param name - Names this runtime in what is logged outside its logger, when there are several
+ */
+export function createProductionRuntime(
+	appConfig: ProductionServerConfig,
+	name?: string,
+): ProductionRuntime {
 	// KORA_TRUST_PROXY and the operational tokens the host sets fill what the app left out.
 	const config = withHostSettings(appConfig)
 	const staticDir = config.staticDir ?? './dist'
@@ -1011,7 +1027,10 @@ export function createProductionRuntime(appConfig: ProductionServerConfig): Prod
 			// a buggy custom httpRoute handler, anything unexpected) must
 			// only fail that one response, never take the whole process
 			// down with it.
-			console.error('[kora] Unhandled error in HTTP request handler:', error)
+			console.error(
+				`[kora] Unhandled error in HTTP request handler${name === undefined ? '' : ` of ${name}`}:`,
+				error,
+			)
 			if (!res.headersSent) {
 				res.writeHead(500, { 'Content-Type': 'application/json' })
 				res.end(JSON.stringify({ error: 'Internal server error' }))
@@ -1454,6 +1473,26 @@ export function createProductionRuntime(appConfig: ProductionServerConfig): Prod
 		}
 	}
 
+	async function drain(
+		timeoutMs: number,
+		refusal: { code: string; message: string },
+	): Promise<number> {
+		const { remaining } = await syncServer.drain({ timeoutMs, ...refusal })
+		const open = [...(wss?.clients ?? [])]
+		if (open.length > 0) {
+			// The close frames are sent; a client that is really there answers at once.
+			let timer: ReturnType<typeof setTimeout> | undefined
+			await Promise.race([
+				Promise.all(open.map((ws) => new Promise<void>((resolve) => ws.once('close', resolve)))),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, Math.min(timeoutMs, SOCKET_CLOSE_WAIT_MS))
+				}),
+			])
+			clearTimeout(timer)
+		}
+		return remaining
+	}
+
 	async function stop(): Promise<void> {
 		if (blobSweepStart) clearTimeout(blobSweepStart)
 		if (blobSweep) clearInterval(blobSweep)
@@ -1470,7 +1509,11 @@ export function createProductionRuntime(appConfig: ProductionServerConfig): Prod
 		prepare,
 		answer,
 		upgrade,
+		drain,
 		stop,
+		terminateSockets: () => {
+			for (const ws of wss?.clients ?? []) ws.terminate()
+		},
 		routeBodiesInFlight: () => routeBodiesInFlight,
 		routeBodyDeadlineFor,
 	}
