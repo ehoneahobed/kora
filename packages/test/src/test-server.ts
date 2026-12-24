@@ -41,6 +41,10 @@ export interface TestServerOptions<S extends ServerStore = MemoryServerStore> {
 	auth?: true | AuthProvider
 	/** How often expired memberships are swept, in ms. `0` turns the timer off, for tests that call it themselves. */
 	accessSweepIntervalMs?: number
+	/** Names the history the store holds: pass a new value with a store restored from a backup. */
+	historyEpoch?: string
+	/** See `KoraSyncServerConfig.acceptResuppliedHistory`. */
+	acceptResuppliedHistory?: boolean
 }
 
 export class TestServer<S extends ServerStore = MemoryServerStore> {
@@ -68,6 +72,10 @@ export class TestServer<S extends ServerStore = MemoryServerStore> {
 			...(blob ? blob.callbacks : {}),
 			...(options?.validateOperation ? { validateOperation: options.validateOperation } : {}),
 			...(options?.encryption ? { encryption: options.encryption } : {}),
+			...(options?.historyEpoch !== undefined ? { historyEpoch: options.historyEpoch } : {}),
+			...(options?.acceptResuppliedHistory !== undefined
+				? { acceptResuppliedHistory: options.acceptResuppliedHistory }
+				: {}),
 			...(options?.accessSweepIntervalMs !== undefined
 				? { accessSweepIntervalMs: options.accessSweepIntervalMs }
 				: {}),

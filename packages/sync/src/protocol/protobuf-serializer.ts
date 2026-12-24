@@ -463,6 +463,10 @@ function toProtoEnvelope(message: SyncMessage): ProtoEnvelope {
 		case 'device-status':
 			// Its counts travel in the extension field (49) and are validated on decode.
 			return { type: message.type, messageId: message.messageId }
+		case 'history-offer':
+		case 'history-answer':
+			// Their bodies travel in the extension field (49) and are validated on decode.
+			return { type: message.type, messageId: message.messageId }
 		case 'encryption-key-request':
 		case 'encryption-key-put':
 		case 'encryption-key-response':
@@ -636,6 +640,11 @@ function fromProtoEnvelope(envelope: ProtoEnvelope): SyncMessage {
 				heldOperations: 0,
 				localDurability: 'durable',
 			}
+		// Skeletons the extension completes, as above.
+		case 'history-offer':
+			return { type: 'history-offer', messageId: envelope.messageId, offered: {} }
+		case 'history-answer':
+			return { type: 'history-answer', messageId: envelope.messageId, offerId: '', missing: [] }
 		case 'awareness-update':
 			// The body travels in the extension field (49); these are its empty defaults.
 			return { type: 'awareness-update', messageId: envelope.messageId, clientId: 0, states: {} }

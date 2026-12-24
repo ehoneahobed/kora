@@ -1677,6 +1677,12 @@ export class MemoryServerStore implements ServerStore {
 		return owner === userId
 	}
 
+	async reserveNodeForAuthor(nodeId: string): Promise<void> {
+		this.assertOpen()
+		if (this.nodeOwners.has(nodeId) || (this.versionVector.get(nodeId) ?? 0) > 0) return
+		this.nodeOwners.set(nodeId, RELEASED_NODE_OWNER)
+	}
+
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {
 		this.assertOpen()
 		if (userId === RELEASED_NODE_OWNER) return false

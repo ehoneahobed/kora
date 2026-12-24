@@ -35,6 +35,7 @@ import type {
 	EncryptionKeyPutMessage,
 	EncryptionKeyRequestMessage,
 	HandshakeMessage,
+	HistoryOfferMessage,
 	MessageSerializer,
 	OperationBatchMessage,
 	OperationProbeAnswer,
@@ -47,6 +48,7 @@ import type {
 import { SyncEncryptor, decodeBlobChunkBytes } from '@korajs/sync'
 import {
 	type DeltaCursor,
+	HISTORY_NOT_VERIFIABLE,
 	INVALID_OPERATION_ID,
 	LEGACY_SYNC_PROTOCOL_VERSION,
 	MAX_PROBE_OPERATION_IDS,
@@ -54,6 +56,7 @@ import {
 	PLAINTEXT_REJECTED,
 	PROTOCOL_VERSION_UNSUPPORTED,
 	ProtobufMessageSerializer,
+	REBASE_REQUIRED,
 	SCHEMA_MISMATCH_PREFIX,
 	SYNC_PROTOCOL_VERSION,
 	type SyncQuerySubset,
@@ -728,6 +731,10 @@ export interface ClientSessionOptions {
 	 * (envelope operations always opaquely).
 	 */
 	encryption?: { required: boolean; allowPlaintextMigration?: boolean }
+	/** See `KoraSyncServerConfig.historyEpoch`. */
+	historyEpoch?: string
+	/** See `KoraSyncServerConfig.acceptResuppliedHistory`. Defaults to true. */
+	acceptResuppliedHistory?: boolean
 }
 
 /** A side effect of an applied delete whose server copy waits for the author's own (RT-69). */
@@ -969,6 +976,13 @@ export class ClientSession {
 		| ((nodeId: string, principal: string | null) => IngestRateLimiter)
 		| null
 	private readonly appHeartbeatIntervalMs: number
+	private readonly historyEpoch: string | null
+	private readonly acceptResuppliedHistory: boolean
+	/**
+	 * Where the client stands with {@link historyEpoch}: it does not follow epochs (or none is
+	 * declared), it is in step, or it must confirm that it rebased before it uploads.
+	 */
+	private historyState: 'not-followed' | 'followed' | 'rebase-required' = 'not-followed'
 	private appHeartbeatTimer: ReturnType<typeof setInterval> | null = null
 	/** Last time anything was sent to the client (a heartbeat is skipped when recent). */
 	private lastClientSendAtMs = 0
@@ -1175,6 +1189,8 @@ export class ClientSession {
 		this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
 		this.rateLimiterFor = options.rateLimiterFor ?? null
 		this.appHeartbeatIntervalMs = options.appHeartbeatIntervalMs ?? 0
+		this.historyEpoch = options.historyEpoch ?? null
+		this.acceptResuppliedHistory = options.acceptResuppliedHistory ?? true
 	}
 
 	/**
@@ -2356,6 +2372,9 @@ export class ClientSession {
 				if (typeof message.nodeToken === 'string') {
 					await this.confirmNodeClaim(message.nodeToken)
 				}
+				if (this.historyEpoch !== null && message.historyEpoch === this.historyEpoch) {
+					this.historyState = 'followed'
+				}
 				const ackedDelivery = deliveryWatermarkField(message.deliverySequence)
 				if (ackedDelivery !== null) {
 					// Advance the confirmed watermark (a retransmission rewinds to it). It never
@@ -2366,6 +2385,12 @@ export class ClientSession {
 				}
 				break
 			}
+			case 'history-offer':
+				await this.answerHistoryOffer(message)
+				break
+			case 'history-answer':
+				// Server -> client only.
+				break
 			case 'error':
 			case 'heartbeat':
 				// A client liveness probe needs no answer: receiving it is the point.
@@ -2737,6 +2762,48 @@ export class ClientSession {
 			})
 			return null
 		}
+	}
+
+	/**
+	 * Which of the operations a client offers after a history epoch change this server lacks:
+	 * neither stored nor already decided on (ignored or refused).
+	 */
+	private async answerHistoryOffer(offer: HistoryOfferMessage): Promise<void> {
+		const answer = (missing: string[], retryAfterMs?: number): void => {
+			this.sendToClient({
+				type: 'history-answer',
+				messageId: generateUUIDv7(),
+				offerId: offer.messageId,
+				missing,
+				...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+			})
+		}
+		if (this.historyState !== 'followed') {
+			this.sendError(REBASE_REQUIRED, 'Rebase onto the history of this server first.', true)
+			return
+		}
+		if (!this.rateLimiter.allow(BATCH_LOOKUP_RATE_COST)) {
+			answer([], this.rateLimiter.retryAfterMs())
+			return
+		}
+		const offered = Object.entries(offer.offered)
+			.filter(([nodeId]) => isStorableIdentifier(nodeId))
+			.map(([nodeId, ids]) => [nodeId, ids.filter((id) => isStorableIdentifier(id))] as const)
+		const stored = await this.store.findStoredOperations?.([
+			...new Set(offered.flatMap(([, ids]) => ids)),
+		])
+		const missing: string[] = []
+		for (const [nodeId, ids] of offered) {
+			const absent = ids.filter((id) => !stored?.has(id))
+			const decided =
+				absent.length > 0 ? await this.store.findOperationResolutions?.(nodeId, absent) : undefined
+			for (const id of absent) {
+				// `stored-elsewhere` names a stored copy that is not there: lost with the rest.
+				const outcome = decided?.get(id)?.outcome
+				if (outcome === undefined || outcome === 'stored-elsewhere') missing.push(id)
+			}
+		}
+		if (!this.isClosed()) answer(missing)
 	}
 
 	/** Who holds a refused node id, as `NODE_ID_CLAIMED` reports it (F9). */
@@ -3175,6 +3242,28 @@ export class ClientSession {
 			clientDeliveryAnchor = resumable ? deliveryAnchorField(msg.acceptedScopeAnchor) : null
 		}
 
+		// The client was in step with another history than the one this server holds now: no
+		// position it reports means anything here, whether or not it looks plausible. It gets
+		// everything from the start, and may not upload until it confirms that it rebased.
+		const rebases =
+			this.historyEpoch !== null &&
+			msg.supportsHistoryEpoch === true &&
+			msg.historyEpoch !== this.historyEpoch
+		if (this.historyEpoch !== null && msg.supportsHistoryEpoch === true) {
+			this.historyState = rebases ? 'rebase-required' : 'followed'
+		}
+		if (rebases) {
+			this.resumeDeltaCursor = null
+			if (this.clientDeliveryWatermark !== null) this.clientDeliveryWatermark = 0
+			this.logger?.log({
+				timestamp: Date.now(),
+				level: 'info',
+				event: 'session.history_rebase',
+				sessionId: this.sessionId,
+				nodeId: msg.nodeId,
+			})
+		}
+
 		// Only read the server's delivery frontier when the client actually uses the
 		// watermark. If the client's reported watermark exceeds that frontier, the server's
 		// log was rolled back (for example a backup restore reset the sequence), so resync
@@ -3315,7 +3404,7 @@ export class ClientSession {
 		// The version vector as committed in the store, shared by every server instance
 		// (SRV-4), not this instance's cache.
 		const serverVector = await this.readServerVector()
-		const clientVector = wireToVersionVector(msg.versionVector)
+		const clientVector = rebases ? new Map() : wireToVersionVector(msg.versionVector)
 		// A client that reports a delivery watermark gets the gap-free delivery stream,
 		// streamed after the response (SRV-5: never collected whole). An older client gets
 		// the version-vector delta, collected before answering. Both hold only in-scope
@@ -3407,6 +3496,9 @@ export class ClientSession {
 			authoritativeNodeIds: this.advertisedAuthoritativeNodeIds(),
 			...this.advertisedRevocations(),
 			...(operationProbe ? { operationProbe } : {}),
+			...(this.historyEpoch !== null && msg.supportsHistoryEpoch === true
+				? { historyEpoch: this.historyEpoch }
+				: {}),
 		}
 		this.issuedNodeToken = null
 		// Closed during the reads above: nothing is sent, and the session stays closed
@@ -4084,6 +4176,17 @@ export class ClientSession {
 			)
 			return
 		}
+		if (this.historyState === 'rebase-required' && msg.operations.length > 0) {
+			this.sendError(
+				REBASE_REQUIRED,
+				'The history on this server was replaced. Rebase onto it before uploading.',
+				true,
+			)
+			return
+		}
+		// Operations of any device, sent back because the replaced history lost them.
+		const resupplied =
+			msg.resupply === true && this.historyState === 'followed' && this.acceptResuppliedHistory
 		// Per-field versions and fold state are server-authored only (scope-entry
 		// operations, RT-27, W7). A device never sends them; one that does would forge
 		// field precedence on its peers, so they are dropped before anything else sees
@@ -4132,7 +4235,7 @@ export class ClientSession {
 
 		// The author's own cascades / set-nulls of a delete in this batch (RT-69): the
 		// server does not derive a second copy of an effect the author uploads itself.
-		const authoredCopies = this.indexAuthoredSideEffectCopies(operations)
+		const authoredCopies = this.indexAuthoredSideEffectCopies(operations, resupplied)
 		const deferredEffects: DeferredSideEffect[] = []
 		const storedInBatch = new Set<string>()
 
@@ -4235,7 +4338,8 @@ export class ClientSession {
 			// would let one peer advance another device's version-vector entry and make
 			// that device skip uploading its real writes. The ack does not advance over a
 			// foreign op: its sequence number is not in this client's sequence space.
-			if (op.nodeId !== this.clientNodeId || op.timestamp.nodeId !== op.nodeId) {
+			const foreign = op.nodeId !== this.clientNodeId
+			if ((foreign && !resupplied) || op.timestamp.nodeId !== op.nodeId) {
 				// A client may echo back another device's operation that the server itself
 				// delivered (its delta is computed against the handshake-time vector). That
 				// op is already stored under its id, so accepting it as a duplicate writes
@@ -4270,6 +4374,19 @@ export class ClientSession {
 				storedInBatch.add(op.id)
 				duplicateOperations += 1
 				acknowledgedThrough = op.sequenceNumber
+				continue
+			}
+
+			// What another device sent back is judged exactly as if this session had written it,
+			// and its content must match its id: that is all that vouches for it. A refusal is
+			// not remembered, so the author can still send it under its own rights.
+			if (foreign && isSealed(op)) {
+				await this.refuseTerminally(
+					op,
+					HISTORY_NOT_VERIFIABLE,
+					`Operation "${op.id}" is another device's sealed operation, which the server can't check. Only the device that wrote it can send it back.`,
+				)
+				rejectedOperations += 1
 				continue
 			}
 
@@ -4385,7 +4502,7 @@ export class ClientSession {
 					// Recorded first, durably: the handshake then counts its sequence as
 					// resolved, and a resubmission is acknowledged without being handed to
 					// the validator again (RT-43).
-					await this.recordResolution(op, 'ignored', null, null)
+					await this.recordResolution(op, 'ignored', null, null, resupplied)
 					acknowledgedThrough = op.sequenceNumber
 					continue
 				}
@@ -4421,6 +4538,9 @@ export class ClientSession {
 				? this.grantedIntervals.map((interval) => interval.group)
 				: []
 			let grantGoneDuringWrite = false
+			// The author may never have connected since the restore, so its node may have no owner
+			// here. History without one can't be claimed (RT-5): keep it claimable.
+			if (foreign) await this.store.reserveNodeForAuthor?.(op.nodeId)
 			// Everything this apply commits lands in `applied` as it commits (the primary, then
 			// its side effects and corrections), so a later step that throws cannot leave a
 			// committed operation unrelayed and unreported.
@@ -4577,11 +4697,14 @@ export class ClientSession {
 	 * author's own copies of its cascades and set-nulls (RT-69). Indexed by the delete's
 	 * id, in the server's schema (field names as the server derives effects).
 	 */
-	private indexAuthoredSideEffectCopies(operations: Operation[]): Map<string, Operation[]> {
+	private indexAuthoredSideEffectCopies(
+		operations: Operation[],
+		resupplied: boolean,
+	): Map<string, Operation[]> {
 		const copies = new Map<string, Operation[]>()
 		const deletes = new Set<string>()
 		for (const op of operations) {
-			if (op.nodeId !== this.clientNodeId) continue
+			if (op.nodeId !== this.clientNodeId && !resupplied) continue
 			const parents = op.causalDeps.filter((dep) => deletes.has(dep))
 			if (parents.length > 0) {
 				const view = this.schemaView(op)
@@ -7018,8 +7141,10 @@ export class ClientSession {
 		outcome: OperationResolutionOutcome,
 		code: string | null,
 		message: string | null,
+		anyNode = false,
 	): Promise<void> {
-		if (!this.store.recordOperationResolution || op.nodeId !== this.clientNodeId) return
+		if (!this.store.recordOperationResolution) return
+		if (op.nodeId !== this.clientNodeId && !anyNode) return
 		await this.store.recordOperationResolution({
 			operationId: op.id,
 			nodeId: op.nodeId,
@@ -7852,6 +7977,15 @@ function endUnit(unit: DeliverableOperation[]): void {
 /** A reported delivery anchor, or null when absent or not an operation id. */
 function deliveryAnchorField(value: unknown): string | null {
 	return typeof value === 'string' && value.length > 0 && value.length <= 200 ? value : null
+}
+
+/** Whether an operation's content is encrypted end to end, in either protocol's form. */
+function isSealed(op: Operation): boolean {
+	return (
+		op.encrypted !== undefined ||
+		SyncEncryptor.isEncryptedPayload(op.data) ||
+		SyncEncryptor.isEncryptedPayload(op.previousData)
+	)
 }
 
 /**

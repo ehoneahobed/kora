@@ -161,6 +161,18 @@ export interface HandshakeMessage {
 	 * residual field (49).
 	 */
 	probeOperationIds?: string[]
+	/**
+	 * Capability: this client follows history epochs. It rebases when
+	 * `HandshakeResponseMessage.historyEpoch` is not the one it reported, and confirms the
+	 * new one (`AcknowledgmentMessage.historyEpoch`) before it uploads anything. Old servers
+	 * ignore it. Carried over protobuf by the residual field (49).
+	 */
+	supportsHistoryEpoch?: boolean
+	/**
+	 * The history epoch this client last rebased onto. Absent when it never followed one.
+	 * Carried over protobuf by the residual field (49).
+	 */
+	historyEpoch?: string
 }
 
 /** Most operation ids one handshake may ask about (`HandshakeMessage.probeOperationIds`). */
@@ -328,6 +340,13 @@ export interface HandshakeResponseMessage {
 	 * field (49).
 	 */
 	operationProbe?: OperationProbeAnswer
+	/**
+	 * Names the history the server holds (`KoraSyncServerConfig.historyEpoch`). It changes
+	 * when the server's database is replaced by another copy of itself, such as an older
+	 * backup. Sent only to a client that set `supportsHistoryEpoch`; absent when the server
+	 * declares none, and from older servers. Carried over protobuf by the residual field (49).
+	 */
+	historyEpoch?: string
 }
 
 /**
@@ -394,6 +413,13 @@ export interface OperationBatchMessage {
 	 * Carried over protobuf by the residual field (49).
 	 */
 	operationSequences?: number[]
+	/**
+	 * Client to server: these operations were stored before the server's history was
+	 * replaced, and the replacement lost them (see {@link HistoryOfferMessage}). They may be
+	 * other devices' operations, each under its author's node id. Only sent to a server that
+	 * named a `historyEpoch`. Carried over protobuf by the residual field (49).
+	 */
+	resupply?: boolean
 }
 
 export interface ScopeRetraction {
@@ -436,6 +462,42 @@ export interface AcknowledgmentMessage {
 	 * the node id permanent. Sent with `acknowledgedMessageId` set to the response id.
 	 */
 	nodeToken?: string
+	/**
+	 * The history epoch of a handshake response, echoed once the client has durably rebased
+	 * onto it. Until then the server refuses its uploads (`REBASE_REQUIRED`). Carried over
+	 * protobuf by the residual field (49).
+	 */
+	historyEpoch?: string
+}
+
+/** Most operation ids one {@link HistoryOfferMessage} may name. */
+export const MAX_HISTORY_OFFER_IDS = 500
+
+/** Longest history epoch, in characters. */
+export const MAX_HISTORY_EPOCH_LENGTH = 256
+
+/**
+ * After a history epoch change: ids of operations this client holds that the server once
+ * stored. Answered by a {@link HistoryAnswerMessage}. Only sent to a server that named a
+ * `historyEpoch`.
+ */
+export interface HistoryOfferMessage {
+	type: 'history-offer'
+	messageId: string
+	/** Operation ids by the node that wrote them, at most {@link MAX_HISTORY_OFFER_IDS} in all. */
+	offered: Record<string, string[]>
+}
+
+/** The server's answer to a {@link HistoryOfferMessage}. */
+export interface HistoryAnswerMessage {
+	type: 'history-answer'
+	messageId: string
+	/** The offer's `messageId`. */
+	offerId: string
+	/** The offered ids the server neither stores nor has already decided on. */
+	missing: string[]
+	/** Set when the offer was not looked at: ask again after this many milliseconds. */
+	retryAfterMs?: number
 }
 
 /**
@@ -604,6 +666,8 @@ export type SyncMessage =
 	| HeartbeatMessage
 	| EncryptionKeyMessage
 	| DeviceStatusMessage
+	| HistoryOfferMessage
+	| HistoryAnswerMessage
 
 // --- Type Guards ---
 
@@ -641,6 +705,10 @@ export function isSyncMessage(value: unknown): value is SyncMessage {
 			return true
 		case 'device-status':
 			return isDeviceStatusMessage(value)
+		case 'history-offer':
+			return isHistoryOfferMessage(value)
+		case 'history-answer':
+			return isHistoryAnswerMessage(value)
 		case 'encryption-key-request':
 		case 'encryption-key-put':
 		case 'encryption-key-response':
@@ -648,6 +716,46 @@ export function isSyncMessage(value: unknown): value is SyncMessage {
 		default:
 			return false
 	}
+}
+
+function isOperationIdList(value: unknown): value is string[] {
+	return (
+		Array.isArray(value) &&
+		value.length <= MAX_HISTORY_OFFER_IDS &&
+		value.every((id) => typeof id === 'string')
+	)
+}
+
+/**
+ * Check if a value is a HistoryOfferMessage.
+ */
+export function isHistoryOfferMessage(value: unknown): value is HistoryOfferMessage {
+	if (typeof value !== 'object' || value === null) return false
+	const msg = value as Record<string, unknown>
+	return (
+		msg.type === 'history-offer' &&
+		typeof msg.messageId === 'string' &&
+		typeof msg.offered === 'object' &&
+		msg.offered !== null &&
+		!Array.isArray(msg.offered) &&
+		Object.values(msg.offered).every(isOperationIdList) &&
+		Object.values(msg.offered as Record<string, string[]>).flat().length <= MAX_HISTORY_OFFER_IDS
+	)
+}
+
+/**
+ * Check if a value is a HistoryAnswerMessage.
+ */
+export function isHistoryAnswerMessage(value: unknown): value is HistoryAnswerMessage {
+	if (typeof value !== 'object' || value === null) return false
+	const msg = value as Record<string, unknown>
+	return (
+		msg.type === 'history-answer' &&
+		typeof msg.messageId === 'string' &&
+		typeof msg.offerId === 'string' &&
+		isOperationIdList(msg.missing) &&
+		(msg.retryAfterMs === undefined || typeof msg.retryAfterMs === 'number')
+	)
 }
 
 /**

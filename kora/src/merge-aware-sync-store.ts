@@ -42,6 +42,10 @@ export class MergeAwareSyncStore implements SyncStore {
 		return this.store.getOperationRange(nodeId, fromSeq, toSeq)
 	}
 
+	getCompactedThrough(): Promise<VersionVector> {
+		return this.store.getCompactedThrough()
+	}
+
 	/**
 	 * Read a record's current field values (including a soft-deleted row) so the sync
 	 * engine can backfill scope / query-subset fields a partial update or delete does

@@ -210,6 +210,11 @@ function timelineLabel(event: KoraEvent): string {
 			return `local node ${event.nodeId} ${event.action}`
 		case 'sync:clock-rebase':
 			return `clock rebase ${event.rebasedCount} ops (${Math.round(event.maxSkewMs / 1000)}s ahead)`
+		case 'sync:history-rebase':
+			if (event.phase === 'started') return 'server history replaced: rebasing'
+			return event.phase === 'completed'
+				? `lost history sent back: ${event.resupplied} ops (${event.refused} refused, ${event.unrecoveredCount} not recoverable)`
+				: `lost history postponed: ${event.postponed} ops`
 		case 'sync:schema-mismatch':
 			return `schema mismatch client ${event.clientSchemaVersion} server ${event.serverSchemaVersion}`
 		case 'sync:forged-duplicate':

@@ -3817,6 +3817,17 @@ export class PostgresServerStore implements ServerStore {
 		return rows[0]?.user_id === userId
 	}
 
+	async reserveNodeForAuthor(nodeId: string): Promise<void> {
+		this.assertOpen()
+		await this.ready
+		await this.db.execute(
+			sql`INSERT INTO node_claims (node_id, user_id, claimed_at)
+				SELECT ${nodeId}, ${RELEASED_NODE_OWNER}, ${Date.now()}
+				WHERE NOT EXISTS (SELECT 1 FROM operations WHERE node_id = ${nodeId})
+				ON CONFLICT (node_id) DO NOTHING`,
+		)
+	}
+
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {
 		this.assertOpen()
 		await this.ready

@@ -3199,6 +3199,16 @@ export class SqliteServerStore implements ServerStore {
 		})
 	}
 
+	async reserveNodeForAuthor(nodeId: string): Promise<void> {
+		return this.track(async () => {
+			this.db.run(
+				sql`INSERT OR IGNORE INTO node_claims (node_id, user_id, claimed_at)
+					SELECT ${nodeId}, ${RELEASED_NODE_OWNER}, ${Date.now()}
+					WHERE NOT EXISTS (SELECT 1 FROM operations WHERE node_id = ${nodeId})`,
+			)
+		})
+	}
+
 	async claimUnownedNode(nodeId: string, userId: string): Promise<boolean> {
 		return this.track(async () => {
 			if (userId === RELEASED_NODE_OWNER) return false

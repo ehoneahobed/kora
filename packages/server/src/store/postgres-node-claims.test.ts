@@ -80,4 +80,15 @@ describe.skipIf(!PG_URL)('Postgres node claims (RT-5)', () => {
 		)
 		expect(results.filter(Boolean)).toHaveLength(1)
 	})
+
+	test('reserving a node keeps it claimable once another device sent its history back', async () => {
+		await store.reserveNodeForAuthor('late')
+		await store.applyRemoteOperation(op('late'))
+		expect(await store.claimNode('late', 'alice')).toBe(true)
+		await store.reserveNodeForAuthor('late')
+		expect(await store.claimNode('late', 'mallory')).toBe(false)
+		await store.applyRemoteOperation(op('legacy'))
+		await store.reserveNodeForAuthor('legacy')
+		expect(await store.claimNode('legacy', 'mallory')).toBe(false)
+	})
 })

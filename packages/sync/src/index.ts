@@ -8,6 +8,9 @@ export type {
 	RejectedOperation,
 	RejectedOperationStorage,
 	DeliveryAnchorRecord,
+	HistoryEpochRecord,
+	HistoryRecoveryReport,
+	UnrecoveredOperation,
 	SyncStatePersistence,
 	SyncAuthRequest,
 	BulkReplicationConfig,
@@ -84,6 +87,8 @@ export type {
 	HandshakeMessage,
 	DeviceStatusMessage,
 	HeartbeatMessage,
+	HistoryAnswerMessage,
+	HistoryOfferMessage,
 	HandshakeResponseMessage,
 	OperationBatchMessage,
 	OperationProbeAnswer,
@@ -93,7 +98,11 @@ export type {
 	WireFormat,
 } from './protocol/messages'
 
-export { MAX_PROBE_OPERATION_IDS } from './protocol/messages'
+export {
+	MAX_HISTORY_EPOCH_LENGTH,
+	MAX_HISTORY_OFFER_IDS,
+	MAX_PROBE_OPERATION_IDS,
+} from './protocol/messages'
 
 export {
 	isClientSchemaVersionSupported,
@@ -103,10 +112,12 @@ export {
 
 export {
 	declaredProtocolVersion,
+	HISTORY_NOT_VERIFIABLE,
 	INVALID_OPERATION_ID,
 	LEGACY_SYNC_PROTOCOL_VERSION,
 	PLAINTEXT_REJECTED,
 	PROTOCOL_VERSION_UNSUPPORTED,
+	REBASE_REQUIRED,
 	SYNC_PROTOCOL_VERSION,
 } from './protocol/protocol-version'
 

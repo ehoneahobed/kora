@@ -40,3 +40,15 @@ export function declaredProtocolVersion(declared: unknown): number {
 		? declared
 		: LEGACY_SYNC_PROTOCOL_VERSION
 }
+
+/**
+ * Error code: the server's history was replaced and this session has not confirmed that it
+ * rebased onto the new one, so its upload was not looked at. Retriable.
+ */
+export const REBASE_REQUIRED = 'REBASE_REQUIRED'
+
+/**
+ * Rejection code: another device's operation, sent back after a history epoch change, whose
+ * content the server can't check against its id (it is sealed end to end).
+ */
+export const HISTORY_NOT_VERIFIABLE = 'HISTORY_NOT_VERIFIABLE'

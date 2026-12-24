@@ -3,6 +3,7 @@ import type { BlobRef, KoraEventEmitter, Operation, OperationTransform } from '@
 import { KoraError, SyncError, generateUUIDv7, isBlobRef } from '@korajs/core'
 import { SimpleEventEmitter } from '@korajs/core/internal'
 import type { AwarenessUpdateMessage, MessageSerializer, YjsDocUpdateMessage } from '@korajs/sync'
+import { MAX_HISTORY_EPOCH_LENGTH } from '@korajs/sync'
 import {
 	HTTP_SYNC_SESSION_HEADER,
 	JsonMessageSerializer,
@@ -263,6 +264,8 @@ export class KoraSyncServer {
 	private readonly committedHooks: OperationsCommittedHooks
 	private readonly anonymousClaimTtlMs: number | undefined
 	private readonly maxOpsPerBatch: number | undefined
+	private readonly historyEpoch: string | undefined
+	private readonly acceptResuppliedHistory: boolean | undefined
 	private readonly maxScopePredicateValues: number | undefined
 	private readonly maxSyncQueries: number | undefined
 	private readonly maxQueuedMessages: number | undefined
@@ -529,6 +532,19 @@ export class KoraSyncServer {
 			})
 		}
 		this.maxOpsPerBatch = config.maxOpsPerBatch
+		if (
+			config.historyEpoch !== undefined &&
+			(typeof config.historyEpoch !== 'string' ||
+				config.historyEpoch.length === 0 ||
+				config.historyEpoch.length > MAX_HISTORY_EPOCH_LENGTH)
+		) {
+			throw new SyncError(
+				`historyEpoch must be a string of 1 to ${String(MAX_HISTORY_EPOCH_LENGTH)} characters`,
+				{ historyEpoch: config.historyEpoch },
+			)
+		}
+		this.historyEpoch = config.historyEpoch
+		this.acceptResuppliedHistory = config.acceptResuppliedHistory
 		if (
 			config.maxScopePredicateValues !== undefined &&
 			(!Number.isInteger(config.maxScopePredicateValues) || config.maxScopePredicateValues < 1)
@@ -1889,6 +1905,10 @@ export class KoraSyncServer {
 				? { maxBlobRequestsPerMinute: this.blobLimits.maxRequestsPerMinute }
 				: {}),
 			...(this.maxOpsPerBatch !== undefined ? { maxOpsPerBatch: this.maxOpsPerBatch } : {}),
+			...(this.historyEpoch !== undefined ? { historyEpoch: this.historyEpoch } : {}),
+			...(this.acceptResuppliedHistory !== undefined
+				? { acceptResuppliedHistory: this.acceptResuppliedHistory }
+				: {}),
 			...(this.maxScopePredicateValues !== undefined
 				? { maxScopePredicateValues: this.maxScopePredicateValues }
 				: {}),

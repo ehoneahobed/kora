@@ -799,6 +799,14 @@ export interface ServerStore extends SyncStore {
 	getStoreInsights?(now: number): Promise<StoreInsights>
 	claimNode?(nodeId: string, userId: string): Promise<boolean>
 	/**
+	 * Atomically mark a node with neither a claim nor history as released (owner `''`), so that
+	 * its author can still claim it ({@link claimNode}) once it has history. Does nothing to any
+	 * other node. Called before another device sends back an operation of it that a replaced
+	 * history lost. A custom store that claims nodes and declares a `historyEpoch` needs it:
+	 * otherwise such an author is refused (`NODE_ID_CLAIMED`) until an admin releases its node.
+	 */
+	reserveNodeForAuthor?(nodeId: string): Promise<void>
+	/**
 	 * Atomically claim a node id that has no real owner for `userId` (F1): a node
 	 * with operation history but no claim (written before node claims existed, by a
 	 * beta.12 or older server) or one an admin released (owner `''`). A node another

@@ -52,6 +52,7 @@ import type {
 	BlobChunkRequestMessage,
 	BlobChunkResponseMessage,
 	HandshakeResponseMessage,
+	HistoryAnswerMessage,
 	OperationBatchMessage,
 	OperationRejectedMessage,
 	ScopeRetraction,
@@ -59,7 +60,7 @@ import type {
 	WireFormat,
 	YjsDocUpdateMessage,
 } from '../protocol/messages'
-import { MAX_PROBE_OPERATION_IDS } from '../protocol/messages'
+import { MAX_HISTORY_EPOCH_LENGTH, MAX_PROBE_OPERATION_IDS } from '../protocol/messages'
 import { SYNC_PROTOCOL_VERSION, declaredProtocolVersion } from '../protocol/protocol-version'
 import { isSchemaMismatchReject } from '../protocol/schema-version'
 import {
@@ -77,7 +78,7 @@ import {
 import { operationMatchesScope } from '../scopes/scope-filter'
 import { scopeViewKey } from '../scopes/scope-view-key'
 import type { SyncTransport } from '../transport/transport'
-import type { DeliveryAnchorRecord, DeltaCursor } from '../types'
+import type { DeliveryAnchorRecord, DeltaCursor, HistoryEpochRecord } from '../types'
 import {
 	type AdoptionScheduleInfo,
 	type HeldNodeInfo,
@@ -95,6 +96,7 @@ import {
 	type SyncStatusInfo,
 } from '../types'
 import { DeliveryPosition } from './delivery-position'
+import { recoverLostHistory } from './history-recovery'
 import { HoldingEmitter } from './holding-emitter'
 import { MemoryQueueStorage } from './memory-queue-storage'
 import type { OutboundBatch } from './outbound-queue'
@@ -108,6 +110,12 @@ import type {
 import { type InboundVerification, verifyInboundOperation } from './verify-inbound'
 
 const DEFAULT_BATCH_SIZE = 100
+
+/** Longest wait before a throttled history offer is sent again. */
+const MAX_OFFER_RETRY_MS = 60_000
+
+/** Most operations a history recovery report names; the rest are only counted. */
+const MAX_REPORTED_UNRECOVERED = 500
 
 /**
  * Smallest server frontier (delivery sequences) whose initial stream is applied into a
@@ -262,6 +270,7 @@ const SESSION_BOUND_MESSAGES: ReadonlySet<SyncMessage['type']> = new Set([
 	'operation-batch',
 	'acknowledgment',
 	'awareness-update',
+	'history-answer',
 ])
 
 const VALID_TRANSITIONS: Record<SyncState, SyncState[]> = {
@@ -594,6 +603,19 @@ export class SyncEngine {
 	 * while it matches the view's watermark, so a lost or stale one is never sent.
 	 */
 	private deliveryAnchors = new Map<string, DeliveryAnchorRecord>()
+	/** The server history this device last rebased onto, and whether it still owes it operations. */
+	private historyEpoch: HistoryEpochRecord | null = null
+	/** Answers this session awaits from the server while it sends lost history back, by message id. */
+	private readonly historyReplies = new Map<
+		string,
+		{
+			resolve: (answer: HistoryAnswerMessage | null) => void
+			reject: (error: Error) => void
+			timer: ReturnType<typeof setTimeout> | null
+		}
+	>()
+	/** The lost operations being sent back right now, by id, and those of them refused for good. */
+	private historyResupply: { nodeIds: Map<string, string>; refused: Set<string> } | null = null
 	/** True once the persisted per-view watermarks were read (the first start). */
 	private deliveryViewsLoaded = false
 	/** The completion last built for a final batch, so the cache mirrors what was stored. */
@@ -966,6 +988,7 @@ export class SyncEngine {
 		// No message handler awaits start(), so this cannot wait on itself. Key requests of
 		// the ended session can no longer be answered: settle them so it does not wait.
 		this.rejectKeyRequests('a new sync session is starting')
+		this.rejectHistoryReplies('a new sync session is starting')
 		await this.messageChain
 		const stopsAtStart = this.stopRequests
 		this.startAttemptStops = stopsAtStart
@@ -1039,6 +1062,19 @@ export class SyncEngine {
 			}
 		}
 		if (this.syncState) {
+			// Before the watermarks: another tab that rebases meanwhile stores its epoch last, so
+			// a stale epoch read here with fresh watermarks only costs another rebase.
+			if (this.syncState.loadHistoryEpoch) {
+				const followed = await this.syncState.loadHistoryEpoch()
+				const rebasedElsewhere =
+					this.deliveryViewsLoaded && followed?.epoch !== this.historyEpoch?.epoch
+				this.historyEpoch = followed
+				if (rebasedElsewhere) {
+					// Another tab followed this database onto a new history: the positions (and a
+					// replica being staged) this tab still remembers belong to the old one.
+					await this.resetDeliveryForFullResync(this.position.viewSignatures())
+				}
+			}
 			this.lastAckedServerVector = await this.syncState.loadLastAckedServerVector()
 			if (this.nodeToken === null && this.syncState.loadNodeToken) {
 				this.nodeToken = await this.syncState.loadNodeToken(this.currentNodeId())
@@ -1230,6 +1266,10 @@ export class SyncEngine {
 				supportsScopeDisjunction: true,
 				// Retractions are applied at their stream position within a batch.
 				orderedRetractions: true,
+				// The server history this device is in step with; a server on another one makes
+				// it rebase before it uploads.
+				supportsHistoryEpoch: true,
+				...(this.historyEpoch ? { historyEpoch: this.historyEpoch.epoch } : {}),
 				// Which writes of a retired local node the server stores (by id).
 				...(probeOperationIds.length > 0 ? { probeOperationIds } : {}),
 			}
@@ -1275,6 +1315,7 @@ export class SyncEngine {
 		// key requests here, or a handshake awaiting the key service would hold the next
 		// start (which waits for the message chain) until the key-service timeout.
 		this.rejectKeyRequests('the sync engine stopped')
+		this.rejectHistoryReplies('the sync engine stopped')
 		// A retired-node repair commits its re-authoring and the queue entries it replaces
 		// together with the settled prefix: let it finish (it never throws), so the next
 		// session's engine sees all of it and never repairs the same operations beside it.
@@ -2575,6 +2616,9 @@ export class SyncEngine {
 			case 'error':
 				this.handleError(message, arrivalGeneration)
 				break
+			case 'history-answer':
+				this.settleHistoryReply(message.offerId)?.resolve(message)
+				break
 			case 'operation-rejected':
 				await this.handleOperationRejected(message)
 				break
@@ -2926,6 +2970,11 @@ export class SyncEngine {
 			}
 		}
 
+		if (isHistoryEpoch(msg.historyEpoch)) {
+			await this.followHistoryEpoch(msg.historyEpoch, msg.messageId)
+			if (!this.stillHandshaking(responseEpoch)) return
+		}
+
 		this.remoteVector = wireToVersionVector(msg.versionVector)
 		void this.persistLastAckedServerVector(this.remoteVector)
 
@@ -3079,10 +3128,266 @@ export class SyncEngine {
 
 		// Send our delta to the server. Not awaited: the outbound preparer (blob bytes)
 		// may need server messages that this message chain has yet to process.
-		void this.sendDelta().catch((error) => {
+		// What a replaced server lost goes first: this device's writes may build on it.
+		const upload =
+			isHistoryEpoch(msg.historyEpoch) && this.historyEpoch?.recovering
+				? this.sendLostHistory(responseEpoch, this.historyEpoch.recovering.ownThrough)
+				: this.sendDelta()
+		void upload.catch((error) => {
+			// Recovery can fail after its session ended: that says nothing about the next one.
+			if (isHistoryEpoch(msg.historyEpoch) && this.sessionEpoch !== responseEpoch) return
 			this.abandonSession(error instanceof Error ? error.message : 'Delta upload failed')
 		})
 		this.notifyStatusChange()
+	}
+
+	/**
+	 * The server holds another history than the one this device was in step with: its database
+	 * was replaced, by an older backup for example. Forget every position in the old one, so
+	 * this session receives the whole new one from its start, and note what the old one had
+	 * stored, so {@link sendLostHistory} can send back what the new one lacks. Local data and
+	 * unsent writes are untouched.
+	 *
+	 * The epoch is stored last: a crash before that repeats the rebase.
+	 */
+	private async followHistoryEpoch(epoch: string, responseId: string): Promise<void> {
+		const previous = this.historyEpoch
+		if (previous?.epoch === epoch) return
+		const ownNodeIds = new Set([...this.localNodeIds, this.store.getNodeId(), this.currentNodeId()])
+		// A device that never synced has nothing the server could have lost.
+		const synced =
+			previous !== null ||
+			this.position.watermark > 0 ||
+			this.ownAckedThrough > 0 ||
+			[...this.lastAckedServerVector.values()].some((sequence) => sequence > 0) ||
+			[...this.store.getVersionVector().keys()].some((nodeId) => !ownNodeIds.has(nodeId))
+		let record: HistoryEpochRecord = { epoch, recovering: null, report: null }
+		if (synced) {
+			const ownThrough: Record<string, number> = {}
+			for (const nodeId of ownNodeIds) {
+				const acknowledged =
+					nodeId === this.ownTrackingNodeId
+						? this.ownAckedThrough
+						: ((await this.syncState?.loadOwnAckedThrough?.(nodeId)) ?? 0)
+				// Replaced again before the last recovery finished: it still counts.
+				ownThrough[nodeId] = Math.max(acknowledged, previous?.recovering?.ownThrough[nodeId] ?? 0)
+			}
+			record = { epoch, recovering: { ownThrough }, report: null }
+			this.emitter?.emit({
+				type: 'sync:history-rebase',
+				phase: 'started',
+				epoch,
+				previousEpoch: previous?.epoch ?? null,
+			})
+			await this.resetDeliveryForFullResync(this.position.viewSignatures())
+			this.resumeDeltaCursor = null
+			await this.persistDeltaCursor(null)
+			// Compaction reads it: what the old history stored is no longer safe to drop.
+			this.lastAckedServerVector = new Map()
+			await this.syncState?.saveLastAckedServerVector(this.lastAckedServerVector)
+		}
+		await this.syncState?.saveHistoryEpoch?.(record)
+		this.historyEpoch = record
+		this.transport.send({
+			type: 'acknowledgment',
+			messageId: generateMessageId(),
+			acknowledgedMessageId: responseId,
+			lastSequenceNumber: 0,
+			historyEpoch: epoch,
+		})
+	}
+
+	/**
+	 * Send the server the operations its replaced database lost, then this device's own unsent
+	 * writes. Interrupted, the next session starts over; what was stored is not sent again.
+	 */
+	private async sendLostHistory(
+		session: number,
+		ownThrough: Readonly<Record<string, number>>,
+	): Promise<void> {
+		const epoch = this.historyEpoch?.epoch ?? ''
+		const compacted = await this.compactedAndLost()
+		const outcome = await recoverLostHistory({
+			vector: this.store.getVersionVector(),
+			ownThrough: this.ownThroughOfLocalNodes(ownThrough),
+			sessionNodeId: this.currentNodeId(),
+			authoritativeNodeIds: new Set(this.authoritativeNodeIds ?? []),
+			encrypted: this.encryptionConfigured(),
+			batchSize: this.batchSize,
+			readRange: (nodeId, from, to) => this.store.getOperationRange(nodeId, from, to),
+			findRefused: (ids) => this.findTerminalRejections(ids),
+			mayUpload: (op) => this.operationAllowedForUpload(op),
+			askMissing: (operations) => this.askMissingHistory(session, operations),
+			send: (operations) => this.resupply(session, operations),
+		})
+		if (!this.stillInSession(session, 'syncing')) return
+
+		if (outcome.ownMissingFrom.size > 0) {
+			await this.withOwnTracking(async () => {
+				for (const [nodeId, from] of outcome.ownMissingFrom) {
+					if (nodeId === this.ownTrackingNodeId) {
+						await this.lowerOwnPrefixLocked(from - 1)
+						await this.advanceOwnPrefixLocked()
+						continue
+					}
+					// Another node of this database: its own next session (its user's) uploads it.
+					const stored = (await this.syncState?.loadOwnAckedThrough?.(nodeId)) ?? 0
+					if (from <= stored) await this.syncState?.saveOwnAckedThrough?.(nodeId, from - 1)
+				}
+			})
+			await this.refreshPendingCount()
+		}
+		if (outcome.postponed === 0) {
+			const report = {
+				epoch,
+				resupplied: outcome.resupplied,
+				refused: outcome.refused,
+				unrecovered: outcome.unrecovered.slice(0, MAX_REPORTED_UNRECOVERED),
+				unrecoveredCount: outcome.unrecovered.length,
+				compactedNodeIds: compacted,
+			}
+			const record: HistoryEpochRecord = { epoch, recovering: null, report }
+			await this.syncState?.saveHistoryEpoch?.(record)
+			this.historyEpoch = record
+			this.emitter?.emit({ type: 'sync:history-rebase', phase: 'completed', ...report })
+		} else {
+			this.emitter?.emit({
+				type: 'sync:history-rebase',
+				phase: 'postponed',
+				epoch,
+				resupplied: outcome.resupplied,
+				postponed: outcome.postponed,
+			})
+		}
+		if (!this.stillInSession(session, 'syncing')) return
+		await this.sendDelta()
+	}
+
+	/** Every node this database wrote under, a new one (nothing stored yet) with 0. */
+	private ownThroughOfLocalNodes(
+		recorded: Readonly<Record<string, number>>,
+	): ReadonlyMap<string, number> {
+		const through = new Map<string, number>()
+		for (const nodeId of [...this.localNodeIds, this.store.getNodeId(), this.currentNodeId()]) {
+			through.set(nodeId, recorded[nodeId] ?? 0)
+		}
+		for (const [nodeId, sequence] of Object.entries(recorded)) through.set(nodeId, sequence)
+		return through
+	}
+
+	/**
+	 * Nodes with operations the server now lacks that this device compacted away. A scoped
+	 * server names only the nodes this device may see, so there only its own node is certain.
+	 */
+	private async compactedAndLost(): Promise<string[]> {
+		const compacted = await this.store.getCompactedThrough?.()
+		if (!compacted) return []
+		return [...compacted]
+			.filter(([nodeId]) => this.activeScope === undefined || nodeId === this.currentNodeId())
+			.filter(([nodeId, through]) => through > (this.remoteVector.get(nodeId) ?? 0))
+			.map(([nodeId]) => nodeId)
+	}
+
+	private async askMissingHistory(session: number, operations: Operation[]): Promise<string[]> {
+		const offered: Record<string, string[]> = {}
+		for (const op of operations) {
+			const ids = offered[op.nodeId] ?? []
+			ids.push(op.id)
+			offered[op.nodeId] = ids
+		}
+		for (;;) {
+			const messageId = generateMessageId()
+			const answer = await this.sendAndAwaitReply(session, {
+				type: 'history-offer',
+				messageId,
+				offered,
+			})
+			if (answer?.retryAfterMs === undefined) return answer?.missing ?? []
+			const wait = Math.min(Math.max(0, answer.retryAfterMs), MAX_OFFER_RETRY_MS)
+			await new Promise<void>((resolve) => setTimeout(resolve, wait))
+		}
+	}
+
+	/** Send lost operations back and wait until the server is done with them. */
+	private async resupply(session: number, operations: Operation[]): Promise<ReadonlySet<string>> {
+		await this.outboundPreparer?.(operations).catch(() => {
+			// Best effort, as for any upload: the server decides on the operations themselves.
+		})
+		const wire = this.encryptionConfigured()
+			? await this.requireEncryptor().encryptBatch(operations)
+			: operations
+		const refused = new Set<string>()
+		this.historyResupply = {
+			nodeIds: new Map(operations.map((op) => [op.id, op.nodeId])),
+			refused,
+		}
+		try {
+			await this.sendAndAwaitReply(session, {
+				type: 'operation-batch',
+				messageId: generateMessageId(),
+				operations: wire.map((op) => this.serializer.encodeOperation(op)),
+				isFinal: false,
+				batchIndex: 0,
+				resupply: true,
+			})
+		} finally {
+			this.historyResupply = null
+		}
+		return refused
+	}
+
+	/** Resolves with the server's answer to `message`: null for a plain acknowledgment. */
+	private sendAndAwaitReply(
+		session: number,
+		message: SyncMessage,
+	): Promise<HistoryAnswerMessage | null> {
+		if (!this.stillInSession(session, 'syncing')) {
+			return Promise.reject(new SyncError('The sync session ended', { code: 'SESSION_ENDED' }))
+		}
+		return new Promise((resolve, reject) => {
+			const timer =
+				this.outboundAckTimeoutMs > 0
+					? setTimeout(() => {
+							this.historyReplies.delete(message.messageId)
+							reject(
+								new SyncError('The server did not answer while lost history was sent back', {
+									code: 'HISTORY_RECOVERY_TIMEOUT',
+								}),
+							)
+						}, this.outboundAckTimeoutMs)
+					: null
+			this.historyReplies.set(message.messageId, { resolve, reject, timer })
+			try {
+				this.transport.send(message)
+			} catch (error) {
+				this.settleHistoryReply(message.messageId)
+				reject(error instanceof Error ? error : new Error(String(error)))
+			}
+		})
+	}
+
+	/** Take the waiter for a reply, if there is one. */
+	private settleHistoryReply(messageId: string) {
+		const waiter = this.historyReplies.get(messageId)
+		if (!waiter) return undefined
+		this.historyReplies.delete(messageId)
+		if (waiter.timer) clearTimeout(waiter.timer)
+		return waiter
+	}
+
+	/** The session ended: nothing it asked is answered any more. */
+	private rejectHistoryReplies(reason: string): void {
+		for (const messageId of [...this.historyReplies.keys()]) {
+			this.settleHistoryReply(messageId)?.reject(new SyncError(reason, { code: 'SESSION_ENDED' }))
+		}
+	}
+
+	/**
+	 * The server history this device follows, and what it sent back when that was last
+	 * replaced. Null when the server declares no history epoch.
+	 */
+	getHistoryEpoch(): HistoryEpochRecord | null {
+		return this.historyEpoch
 	}
 
 	/**
@@ -5659,6 +5964,11 @@ export class SyncEngine {
 	 * session) resolves nothing.
 	 */
 	private async handleAcknowledgment(msg: AcknowledgmentMessage): Promise<void> {
+		const reply = this.settleHistoryReply(msg.acknowledgedMessageId)
+		if (reply) {
+			reply.resolve(null)
+			return
+		}
 		if (this.state === 'syncing' && this.config.strictHandshake) {
 			this.pendingDeltaBatchAcks.delete(msg.acknowledgedMessageId)
 			this.markDeltaSendCompleteIfReady()
@@ -5756,6 +6066,7 @@ export class SyncEngine {
 		// that can never clear.
 		this.sessionEpoch++
 		this.returnAllInFlightUploads()
+		this.rejectHistoryReplies(msg.message)
 		// SCOPE_CHANGED is the server's instruction to reconnect for a new scope, not a failure:
 		// the lifecycle reconnects without growing the backoff (the batch that was applying
 		// when this arrived counts for nothing now, so waiting out a backoff would delay it).
@@ -6111,6 +6422,13 @@ export class SyncEngine {
 	 * signal, so the connection stays up.
 	 */
 	private async handleOperationRejected(msg: OperationRejectedMessage): Promise<void> {
+		const resuppliedNode = this.historyResupply?.nodeIds.get(msg.operationId)
+		if (resuppliedNode !== undefined) {
+			if (!msg.retriable) this.historyResupply?.refused.add(msg.operationId)
+			// This node's own operation goes through the ordinary upload next, which gets the
+			// same answer and does the bookkeeping. Another device's is recorded below.
+			if (resuppliedNode === this.currentNodeId()) return
+		}
 		if (msg.retriable) {
 			// The op stays in its batch; the batch's ack stops short of it and returns it
 			// to the queue. Back off before retrying that batch's leftovers.
@@ -7329,9 +7647,10 @@ export class SyncEngine {
 	 * mode, a restore that itself fails, for a window that does not exist). The callers are
 	 * pinned by delivery-progress-writers.test.ts: a new caller fails it until reviewed.
 	 */
-	private async resetDeliveryForFullResync(): Promise<void> {
+	private async resetDeliveryForFullResync(otherViews: readonly string[] = []): Promise<void> {
 		this.deliveryGeneration++
 		const signatures = new Set([
+			...otherViews,
 			this.deliverySignature(),
 			this.deliverySignatureFor(this.config.scopeMap),
 		])
@@ -7648,6 +7967,7 @@ export class SyncEngine {
 
 	private handleTransportClose(reason: string): void {
 		this.rejectKeyRequests(reason)
+		this.rejectHistoryReplies(reason)
 		this.dropPendingProbe()
 		this.clearOutboundRetryTimer()
 		this.awarenessManager.stopCleanupTimer()
@@ -7679,6 +7999,7 @@ export class SyncEngine {
 			this.transitionTo('disconnected')
 			this.sessionEpoch++
 			this.returnAllInFlightUploads()
+			this.rejectHistoryReplies(err.message)
 			void this.closeTransportQuietly()
 			this.notifyStatusChange()
 		}
@@ -7858,6 +8179,11 @@ export class SyncEngine {
 	private async reconnectForQuerySubsets(): Promise<void> {
 		await this.reconnect()
 	}
+}
+
+/** A usable history epoch in a handshake response. */
+function isHistoryEpoch(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && value.length <= MAX_HISTORY_EPOCH_LENGTH
 }
 
 /**

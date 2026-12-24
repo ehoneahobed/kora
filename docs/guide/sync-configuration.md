@@ -305,6 +305,7 @@ See [Error Codes](/api/errors).
 | `sync:staging-started`, `sync:staging-merged`, `sync:staging-discarded` | A staged first sync (`bulkReplication`) began, was merged into the database, or was dropped. |
 | `sync:durability-degraded`, `sync:durability-restored` | Local storage stopped (or resumed) persisting. |
 | `sync:clock-skew`, `sync:clock-rebase` | This device's clock differs from the server's; unsynced writes were re-stamped. |
+| `sync:history-rebase` | The server's history was replaced (`historyEpoch`): this device resyncs and sends back what was lost (`phase`: `started`, `postponed`, `completed`). |
 | `sync:schema-mismatch` | Version mismatches. |
 | `sync:delivery-gap`, `sync:delivery-stalled` | Delivery diagnostics. |
 | `sync:diagnostics`, `sync:bandwidth`, `sync:initial-sync-progress`, `connection:quality` | Health and progress. |

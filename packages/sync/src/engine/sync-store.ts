@@ -189,6 +189,12 @@ export interface SyncStore {
 	getOperationRange(nodeId: string, fromSeq: number, toSeq: number): Promise<Operation[]>
 
 	/**
+	 * Optional: by node id, the sequence up to which this store folded operations into its
+	 * records and dropped them from the log (compaction).
+	 */
+	getCompactedThrough?(): Promise<VersionVector>
+
+	/**
 	 * Optional: re-stamp never-acknowledged local operations after a fast device
 	 * clock was corrected (timestamp rebase). Optional so hand-rolled SyncStore
 	 * implementations keep working; when absent the engine simply skips the

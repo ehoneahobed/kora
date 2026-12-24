@@ -148,6 +148,8 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 			nodeToken: fc.string(),
 			supportsHeartbeat: fc.boolean(),
 			sequenceReservation: fc.boolean(),
+			supportsHistoryEpoch: fc.boolean(),
+			historyEpoch: id,
 			protocolVersion: fc.nat({ max: 5 }),
 		},
 		{ requiredKeys: ['type', 'messageId', 'nodeId', 'versionVector', 'schemaVersion'] },
@@ -176,6 +178,7 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 			protocolVersion: fc.nat({ max: 5 }),
 			authoritativeNodeIds: fc.array(id, { maxLength: 3 }),
 			revokedAuthoritativeNodeIds: fc.array(id, { maxLength: 3 }),
+			historyEpoch: id,
 		},
 		{
 			requiredKeys: ['type', 'messageId', 'nodeId', 'versionVector', 'schemaVersion', 'accepted'],
@@ -193,6 +196,7 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 			totalBatches: fc.nat(),
 			baseDeliverySequence: seq,
 			maxDeliverySequence: seq,
+			resupply: fc.boolean(),
 		},
 		{ requiredKeys: ['type', 'messageId', 'operations', 'isFinal', 'batchIndex'] },
 	),
@@ -204,6 +208,7 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 			lastSequenceNumber: seq,
 			deliverySequence: seq,
 			nodeToken: fc.string(),
+			historyEpoch: id,
 		},
 		{ requiredKeys: ['type', 'messageId', 'acknowledgedMessageId', 'lastSequenceNumber'] },
 	),
@@ -281,6 +286,21 @@ const arbitraries: Record<SyncMessage['type'], fc.Arbitrary<SyncMessage>> = {
 		hash: id,
 		bytes: fc.base64String(),
 	}),
+	'history-offer': fc.record({
+		type: fc.constant('history-offer' as const),
+		messageId: id,
+		offered: fc.dictionary(id, fc.array(id, { maxLength: 3 }), { maxKeys: 3 }),
+	}),
+	'history-answer': fc.record(
+		{
+			type: fc.constant('history-answer' as const),
+			messageId: id,
+			offerId: id,
+			missing: fc.array(id, { maxLength: 3 }),
+			retryAfterMs: fc.nat(),
+		},
+		{ requiredKeys: ['type', 'messageId', 'offerId', 'missing'] },
+	),
 	heartbeat: fc.record({ type: fc.constant('heartbeat' as const), messageId: id }),
 	'device-status': fc.record(
 		{

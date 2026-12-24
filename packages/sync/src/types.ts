@@ -352,6 +352,52 @@ export interface DeliveryAnchorRecord {
 	readonly anchor: string
 }
 
+/** An operation a replaced server lost that this device holds but could not send back. */
+export interface UnrecoveredOperation {
+	readonly operationId: string
+	/** The node that wrote it. */
+	readonly nodeId: string
+	readonly collection: string
+	readonly recordId: string
+	/**
+	 * `server-authored`: the server wrote it, and a device can never upload one of those.
+	 * `out-of-scope`: this device may read it but not write it.
+	 * `encrypted`: another device's sealed operation, whose id the server can't check.
+	 */
+	readonly reason: 'server-authored' | 'out-of-scope' | 'encrypted'
+}
+
+/** What a device sent back after the server's history was replaced. */
+export interface HistoryRecoveryReport {
+	/** The history epoch it was sent back to. */
+	readonly epoch: string
+	/** Operations the replacement had lost that the server took back from this device. */
+	readonly resupplied: number
+	/** Operations it refused. Each is in the rejected operations too, with its reason. */
+	readonly refused: number
+	/** What this device still shows and the server no longer has (the first 500). */
+	readonly unrecovered: readonly UnrecoveredOperation[]
+	readonly unrecoveredCount: number
+	/**
+	 * Nodes with operations the replacement lost that this device had already compacted away:
+	 * their records are intact here, but can't be sent back.
+	 */
+	readonly compactedNodeIds: readonly string[]
+}
+
+/** Which server history a device is in step with, and how far it is with catching up. */
+export interface HistoryEpochRecord {
+	readonly epoch: string
+	/**
+	 * Set from the rebase until everything the replacement lost was offered back, across
+	 * restarts. `ownThrough`: by node id this database wrote under, the sequence up to which an
+	 * earlier history had stored its operations.
+	 */
+	readonly recovering: { readonly ownThrough: Readonly<Record<string, number>> } | null
+	/** The last finished recovery, kept for the app to show. */
+	readonly report: HistoryRecoveryReport | null
+}
+
 export interface SyncStatePersistence {
 	loadLastAckedServerVector(): Promise<VersionVector>
 	saveLastAckedServerVector(vector: VersionVector): Promise<void>
@@ -396,6 +442,13 @@ export interface SyncStatePersistence {
 	/** Persist a view's anchor. Best effort: one that no longer matches the view's watermark is never sent. */
 	saveDeliveryAnchor?(signature: string, record: DeliveryAnchorRecord): Promise<void>
 	loadAllDeliveryWatermarks?(): Promise<Record<string, number>>
+	/**
+	 * The server history this device last rebased onto (`HandshakeResponseMessage.historyEpoch`).
+	 * Optional: without it the engine remembers it for its own lifetime, and rebases once after
+	 * every start.
+	 */
+	loadHistoryEpoch?(): Promise<HistoryEpochRecord | null>
+	saveHistoryEpoch?(record: HistoryEpochRecord): Promise<void>
 	/**
 	 * Delete a persisted view watermark. Used to bound the number of stored view watermarks
 	 * (a cold view is evicted from the client's cache and its persisted row removed). Safe:
