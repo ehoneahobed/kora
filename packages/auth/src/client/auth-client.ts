@@ -1,5 +1,6 @@
 import { KoraError } from '@korajs/core/lite'
 import type { AuthDeviceIdentity, AuthDeviceIdentityProvider } from './device-session'
+import { SessionClock } from './session-clock'
 
 // ---------------------------------------------------------------------------
 // Auth-specific error
@@ -480,7 +481,15 @@ export interface AuthTokenStorage {
 	getAccessToken(): MaybePromise<string | null>
 	getRefreshToken(): MaybePromise<string | null>
 	setTokens(access: string, refresh: string): MaybePromise<void>
+	/** Remove the tokens. What {@link setClock} stored may stay. */
 	clear(): MaybePromise<void>
+	/**
+	 * What this device knows of the server's time, kept beside the tokens. Optional as a pair
+	 * with {@link setClock}: without them a device clock set back while offline locks the
+	 * session, because nothing tells how much of the offline period was used up.
+	 */
+	getClock?(): MaybePromise<string | null>
+	setClock?(value: string): MaybePromise<void>
 	/**
 	 * Whether the stored tokens survive a page reload and a browser restart:
 	 * `durable` (localStorage, a platform keychain), `session` (sessionStorage: lost when the
@@ -512,6 +521,11 @@ export interface AuthOfflineRestoreInfo {
 	refreshExpiresAt: number | null
 	/** Configured offline grace (`maxOfflineGraceMs`), if any. */
 	maxOfflineGraceMs: number | undefined
+	/**
+	 * The server's time now as far as this device knows it (ms): the time the stored session is
+	 * judged by. Absent: the device's clock.
+	 */
+	now?: number
 }
 
 function createTokenStorage(prefix: string): AuthTokenStorage {
@@ -532,8 +546,15 @@ function createTokenStorage(prefix: string): AuthTokenStorage {
 	if (useLocalStorage) {
 		const accessKey = `${prefix}_access_token`
 		const refreshKey = `${prefix}_refresh_token`
+		const clockKey = `${prefix}_clock`
 		return {
 			durability: 'durable',
+			getClock(): string | null {
+				return window.localStorage.getItem(clockKey)
+			},
+			setClock(value: string): void {
+				window.localStorage.setItem(clockKey, value)
+			},
 			getAccessToken(): string | null {
 				return window.localStorage.getItem(accessKey)
 			},
@@ -554,8 +575,15 @@ function createTokenStorage(prefix: string): AuthTokenStorage {
 	// In-memory fallback
 	let accessToken: string | null = null
 	let refreshToken: string | null = null
+	let clock: string | null = null
 	return {
 		durability: 'memory',
+		getClock(): string | null {
+			return clock
+		},
+		setClock(value: string): void {
+			clock = value
+		},
 		getAccessToken(): string | null {
 			return accessToken
 		},
@@ -586,8 +614,9 @@ function createTokenStorage(prefix: string): AuthTokenStorage {
  *
  * Offline-first session rules (AUTH-13):
  * - Only the auth server ends a session: tokens are cleared only on a 401 (or a
- *   400 `invalid_grant`) carrying a Kora JSON error, on an explicit sign-out, or
- *   when the refresh token itself has expired.
+ *   400 `invalid_grant`) carrying a Kora JSON error, or on an explicit sign-out. A
+ *   refresh token that looks expired while the server is out of reach locks the
+ *   session: the device's clock may be what is wrong.
  * - Every other failure (no network, timeout, abort, 5xx, 429, 511, HTML from a
  *   captive portal) keeps the tokens, keeps the user signed in as
  *   authenticated-offline and retries with jittered backoff.
@@ -631,11 +660,9 @@ export class AuthClient {
 	private nextAttemptAt = 0
 	/** How long {@link nextAttemptAt} was away when it was set (see {@link mustWait}). */
 	private attemptDelay = 0
-	/**
-	 * The server's clock minus this device's, as the last rotation showed it: its new refresh
-	 * token says when the server issued it. 0 until a rotation in this run.
-	 */
-	private serverClockOffsetMs = 0
+	/** The server's time; each rotation measures it, by when the new refresh token was issued. */
+	private readonly clock: SessionClock
+	private refreshExpiresAt: number | null = null
 	private retryTimer: ReturnType<typeof setTimeout> | null = null
 	private readonly detachEnvironment: () => void
 
@@ -649,6 +676,7 @@ export class AuthClient {
 		this.serverUrl = config.serverUrl.replace(/\/+$/, '')
 		const prefix = config.storageKey ?? 'kora_auth'
 		this.storage = config.storage ?? createTokenStorage(prefix)
+		this.clock = new SessionClock(this.storage)
 		this.fetchFn = config.fetch ?? getDefaultFetch()
 		this.deviceIdentity = config.deviceIdentity
 		this.requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
@@ -746,6 +774,7 @@ export class AuthClient {
 			refreshIssuedAt: refresh ? tokenIssuedAtMs(refresh) : null,
 			refreshExpiresAt: typeof refreshClaims?.exp === 'number' ? refreshClaims.exp * 1000 : null,
 			maxOfflineGraceMs: this.maxOfflineGraceMs,
+			...(this.clock.durable ? { now: this.serverNow() } : {}),
 		}
 	}
 
@@ -777,6 +806,7 @@ export class AuthClient {
 			this.setState('unauthenticated', null)
 			return
 		}
+		await this.clock.load()
 		this.noteIssuedCredential(refreshToken)
 
 		// Access token still valid -- restore session from it
@@ -936,7 +966,7 @@ export class AuthClient {
 			throw new MfaRequiredError(response.mfaToken)
 		}
 
-		await this.storage.setTokens(response.tokens.accessToken, response.tokens.refreshToken)
+		await this.storeIssued(response.tokens)
 		this.markFresh(response.tokens.refreshToken)
 		const user = normalizeAuthUser(response.user)
 		await this.rememberDevice(response.tokens.accessToken)
@@ -1354,7 +1384,7 @@ export class AuthClient {
 			throw new MfaRequiredError(response.mfaToken)
 		}
 		const tokens = 'tokens' in response ? response.tokens : response
-		await this.storage.setTokens(tokens.accessToken, tokens.refreshToken)
+		await this.storeIssued(tokens)
 		this.markFresh(tokens.refreshToken)
 		const user =
 			'user' in response && response.user
@@ -1495,12 +1525,12 @@ export class AuthClient {
 
 	/**
 	 * Restore the session from stored credentials while the auth server is
-	 * unreachable. Signs out only when the stored refresh token is unusable.
+	 * unreachable. Signs out only when none is stored.
 	 */
 	private async enterOfflineSession(): Promise<void> {
 		const refreshToken = await this.storage.getRefreshToken()
 		const identity = await this.getStoredIdentity()
-		if (!refreshToken || !identity || isTokenExpired(refreshToken, this.serverNow(), 0)) {
+		if (!refreshToken || !identity) {
 			await this.endSession()
 			return
 		}
@@ -1510,12 +1540,16 @@ export class AuthClient {
 			this._user && this._user.id === identity.userId
 				? this._user
 				: { id: identity.userId, email: '', name: null }
+		await this.clock.keep()
 		this.sessionStatus = this.offlineStatus()
 		this.setState('authenticated', user)
 		this.notifySession()
 	}
 
-	/** Offline, or locked when the grace period ran out or the clock went backwards. */
+	/**
+	 * Offline, or locked when the refresh token or the grace period ran out by the session's
+	 * clock ({@link SessionClock}), or that clock can't tell because its storage keeps nothing.
+	 */
 	private offlineStatus(): AuthSessionStatus {
 		// In the server's time when it is known: a clock that is steadily slow is not one that
 		// was set back.
@@ -1535,6 +1569,9 @@ export class AuthClient {
 		) {
 			return 'locked'
 		}
+		// Perhaps only the device's clock is ahead: the credentials stay, and the server decides
+		// when it can be reached.
+		if (this.refreshExpiresAt !== null && now >= this.refreshExpiresAt) return 'locked'
 		return 'offline'
 	}
 
@@ -1550,8 +1587,12 @@ export class AuthClient {
 	private noteIssuedCredential(refreshToken: string | null): void {
 		if (!refreshToken) return
 		const issued = tokenIssuedAtMs(refreshToken)
-		if (issued !== null) this.lastServerContactAt = Math.max(this.lastServerContactAt, issued)
+		if (issued !== null) {
+			this.lastServerContactAt = Math.max(this.lastServerContactAt, issued)
+			this.clock.passed(issued)
+		}
 		const claims = decodeJwtPayload(refreshToken)
+		this.refreshExpiresAt = typeof claims?.exp === 'number' ? claims.exp * 1000 : null
 		if (claims && typeof claims.dev === 'string') this.cachedDeviceId = claims.dev
 	}
 
@@ -1655,8 +1696,8 @@ export class AuthClient {
 		const refreshToken = await this.storage.getRefreshToken()
 		if (!refreshToken) return { kind: 'rejected' }
 
-		// Past its end by this device's clock, which may be wrong: the server is asked, and
-		// only when it cannot be reached does the device's own judgement end the session.
+		// Past its end by this device's clock, which may be wrong: the server is asked at once,
+		// and only it can end the session.
 		const seemsExpired = isTokenExpired(refreshToken, this.serverNow(), 0)
 
 		if (!seemsExpired && this.mustWait()) {
@@ -1693,10 +1734,8 @@ export class AuthClient {
 			this.cachedDeviceId = null
 			this.sessionStatus = 'fresh'
 			this.setState('unauthenticated', null)
-		} else if (seemsExpired) {
-			await this.endSession()
-			return { kind: 'rejected' }
 		} else {
+			await this.clock.keep()
 			this.registerFailure(outcome.retryAfterMs)
 			this.markOffline()
 		}
@@ -1724,9 +1763,7 @@ export class AuthClient {
 				// 2xx without tokens: a captive portal or proxy answered, not Kora.
 				return { kind: 'transient' }
 			}
-			await this.storage.setTokens(tokens.accessToken, tokens.refreshToken)
-			const issued = tokenIssuedAtMs(tokens.refreshToken)
-			if (issued !== null) this.serverClockOffsetMs = issued - Date.now()
+			await this.storeIssued(tokens)
 			return { kind: 'ok', accessToken: tokens.accessToken }
 		}
 
@@ -1797,9 +1834,16 @@ export class AuthClient {
 		this.scheduleRetry(Math.max(delay, this.backoffBaseMs))
 	}
 
+	/** Store tokens the server issued just now: they also say what time it is there. */
+	private async storeIssued(tokens: { accessToken: string; refreshToken: string }): Promise<void> {
+		await this.storage.setTokens(tokens.accessToken, tokens.refreshToken)
+		const issued = tokenIssuedAtMs(tokens.refreshToken)
+		if (issued !== null) await this.clock.measured(issued)
+	}
+
 	/** The time by the server's clock, as far as this device knows it. */
 	private serverNow(): number {
-		return Date.now() + this.serverClockOffsetMs
+		return this.clock.now()
 	}
 
 	/** Whether the refresh backoff still runs. A clock set back since does not prolong it. */

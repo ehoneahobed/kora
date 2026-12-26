@@ -38,6 +38,7 @@ export function createAuthTokenStorage(options: AuthTokenStorageOptions): AuthTo
 	const prefix = options.prefix ?? 'kora_auth'
 	const accessKey = `${prefix}_access_token`
 	const refreshKey = `${prefix}_refresh_token`
+	const clockKey = `${prefix}_clock`
 	const store = options.store
 
 	return {
@@ -52,6 +53,10 @@ export function createAuthTokenStorage(options: AuthTokenStorageOptions): AuthTo
 			await store.removeItem(accessKey)
 			await store.removeItem(refreshKey)
 		},
+		getClock: () => store.getItem(clockKey),
+		async setClock(value: string): Promise<void> {
+			await store.setItem(clockKey, value)
+		},
 	}
 }
 
@@ -64,6 +69,7 @@ export function createAuthTokenStorage(options: AuthTokenStorageOptions): AuthTo
 export function createMemoryAuthTokenStorage(): AuthTokenStorage {
 	let accessToken: string | null = null
 	let refreshToken: string | null = null
+	let clock: string | null = null
 
 	return {
 		durability: 'memory',
@@ -76,6 +82,10 @@ export function createMemoryAuthTokenStorage(): AuthTokenStorage {
 		clear(): void {
 			accessToken = null
 			refreshToken = null
+		},
+		getClock: () => clock,
+		setClock(value: string): void {
+			clock = value
 		},
 	}
 }

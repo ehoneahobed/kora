@@ -48,7 +48,7 @@ export interface AuthSyncClient {
  * grace or of the refresh token, and a session the client already locked.
  *
  * @param info - Stored session facts from `AuthClient.getOfflineRestoreInfo()`
- * @param now - The wall clock (ms)
+ * @param now - The time to judge by (ms): `info.now` when the client knows the server's time
  * @returns The answer `AuthSyncBinding.resolveOfflineRestore` gives
  */
 export function judgeOfflineRestore(
@@ -261,8 +261,10 @@ export function createKoraAuthSync(options: CreateKoraAuthSyncOptions): AuthSync
 
 	const readRestoreInfo = authClient.getOfflineRestoreInfo?.bind(authClient)
 	if (readRestoreInfo) {
-		binding.resolveOfflineRestore = async () =>
-			judgeOfflineRestore(await readRestoreInfo(), Date.now())
+		binding.resolveOfflineRestore = async () => {
+			const info = await readRestoreInfo()
+			return judgeOfflineRestore(info, info.now ?? Date.now())
+		}
 	}
 
 	if (authClient.onAuthChange || authClient.onSessionChange) {
