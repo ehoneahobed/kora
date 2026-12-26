@@ -1,0 +1,446 @@
+/**
+ * What a device writes while the server narrows what it may see. The narrowing hides the records
+ * outside the new grant, but not those with unsent writes: the server judges these. A write that is
+ * committed while the narrowing is under way must count too, at whatever moment it comes: nothing
+ * would bring the record back, for a device is not sent its own writes.
+ */
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import {
+	CLIENT_FROM,
+	Device,
+	type Row,
+	World,
+	clientPackages,
+	openStore,
+} from './fixtures/paged-world'
+
+let world: World | null = null
+afterEach(async () => {
+	await world?.close()
+	world = null
+})
+
+const comment = (documentId: string, body = 'x'.repeat(200)): Record<string, unknown> => ({
+	documentId,
+	body,
+})
+const apply = (
+	type: 'insert' | 'update' | 'delete',
+	collection: string,
+	recordId: string,
+	data?: Record<string, unknown>,
+) =>
+	(world as World).server
+		.getKoraContext()
+		.apply({ type, collection, recordId, ...(data ? { data } : {}) })
+const grant = (id: string, role = 'view') =>
+	(world as World).server.access.grant({ userId: 'bob', group: ['documents', id], role })
+const revoke = (id: string) =>
+	(world as World).server.access.revoke({ userId: 'bob', group: ['documents', id] })
+
+/** Documents d1, d2 and d3 with 12 comments each; bob may see d1. */
+async function setup(deliveryBatchBytes: number, related = false): Promise<Device> {
+	const made = new World(
+		await clientPackages(),
+		await openStore(),
+		{ deliveryBatchBytes, batchSize: 50 },
+		related,
+	)
+	world = made
+	await made.store.setSchema(made.schema)
+	for (const id of ['d1', 'd2', 'd3']) {
+		await apply('insert', 'documents', id, { title: id, ownerId: 'ann' })
+		for (let i = 0; i < 12; i++) await apply('insert', 'comments', `${id}-${i}`, comment(id))
+	}
+	await grant('d1')
+	return newDevice('bob-1')
+}
+
+async function newDevice(name: string): Promise<Device> {
+	const device = new Device(world as World, 'bob', name)
+	await device.open()
+	world?.devices.push(device)
+	return device
+}
+
+/** All devices and the server agree on what bob may read. */
+async function expectAll(...devices: Device[]): Promise<Row[]> {
+	const sorted = (rows: Row[]) =>
+		rows.map(({ id, body }) => `${id} ${body}`).sort((a, b) => a.localeCompare(b))
+	let held: Row[] = []
+	for (const device of devices) {
+		// Twice: what one of them wrote last reaches the others.
+		for (let i = 0; i < 2; i++) await device.catchUp()
+		await new Promise((resolve) => setTimeout(resolve, 100))
+		await device.catchUp()
+	}
+	const may = sorted((await (world as World).readable('bob')).comments ?? [])
+	for (const device of devices) {
+		held = await device.rows('comments')
+		expect(sorted(held)).toEqual(may)
+		expect(device.refused.size).toBe(0)
+	}
+	return held
+}
+
+/** The device shows comments of that document only. */
+const narrowedTo = (device: Device, id: string): Promise<void> =>
+	vi.waitFor(async () => {
+		const held = await device.rows('comments')
+		expect(new Set(held.map(({ documentId }) => documentId))).toEqual(new Set([id]))
+	}, 10_000)
+
+type Moment = 'before the hide' | 'committed, not announced'
+/**
+ * Do `work` on the device at a moment of the first `step` on comments: just before the store hides,
+ * after the engine decided to, or so that its write is committed and nobody was told of it yet.
+ */
+function during(
+	device: Device,
+	step: 'applyCollectionNarrowing' | 'applyScopeRetraction',
+	moment: Moment,
+	work: () => Promise<unknown>,
+): { done: () => boolean } {
+	const store = device.store as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+	const adapter = (
+		device.store as unknown as {
+			adapter: { transaction: (...args: unknown[]) => Promise<unknown> }
+		}
+	).adapter
+	const original = store[step] as (...args: unknown[]) => Promise<unknown>
+	const transaction = adapter.transaction
+	let done = false
+	store[step] = async (...args) => {
+		if (done || args[0] !== 'comments') return original.apply(device.store, args)
+		done = true
+		if (moment === 'before the hide') {
+			await work()
+			return original.apply(device.store, args)
+		}
+		let release = (): void => {}
+		const released = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		let committed = (): void => {}
+		const commit = new Promise<void>((resolve) => {
+			committed = resolve
+		})
+		adapter.transaction = async (...given) => {
+			adapter.transaction = transaction
+			const result = await transaction.apply(adapter, given)
+			committed()
+			await released
+			return result
+		}
+		const writing = work()
+		await commit
+		const result = await original.apply(device.store, args)
+		release()
+		await writing
+		return result
+	}
+	return { done: () => done }
+}
+
+const SIZES = { 'in pages': 1_500, 'in one batch': 1024 * 1024 }
+// The devices of a released version hide it, and show it again when the server sends it back.
+for (const moment of ['before the hide', 'committed, not announced'] as const) {
+	for (const [how, bytes] of Object.entries(SIZES)) {
+		describe(`a write ${moment}, with the download ${how}`, () => {
+			const write = (device: Device) => device.store.collection('comments')
+
+			for (const connected of [false, true]) {
+				const when = connected ? 'by a connected device' : 'as it connects'
+				test(`a new record in the group it is about to get, ${when}`, async () => {
+					const device = await setup(bytes)
+					if (connected) {
+						// Twice: the second session has nothing to narrow at its start.
+						await device.catchUp()
+						await device.disconnect()
+						await device.catchUp()
+					}
+					const other = await newDevice('bob-2')
+					await other.catchUp()
+					// The narrowing is to groups without d2; by the time it is applied he has d2.
+					device.holdUploads()
+					const spy = during(device, 'applyCollectionNarrowing', moment, async () => {
+						await grant('d2')
+						await revoke('d1')
+						await write(device).insert(comment('d2', 'mine'))
+					})
+					if (connected) await grant('d3')
+					else await device.connect()
+					// What the server sends of d2 was read before it hears of the write.
+					await vi.waitFor(async () => {
+						if (!device.connected()) await device.connect()
+						const got = (await device.rows('comments')).map(({ documentId }) => documentId)
+						expect(got).not.toContain('d1')
+						// 13 with his own, which an updated device never hides.
+						const least = CLIENT_FROM === undefined ? 13 : 12
+						expect(got.filter((id) => id === 'd2').length).toBeGreaterThanOrEqual(least)
+					}, 10_000)
+					device.releaseUploads()
+					const held = await expectAll(device, other)
+					expect(spy.done()).toBe(true)
+					expect(held.filter(({ body }) => body === 'mine')).toHaveLength(1)
+				}, 40_000)
+			}
+
+			for (const kind of ['update', 'delete'] as const) {
+				test(`${kind} of a record of a group that comes back`, async () => {
+					const device = await setup(bytes)
+					await grant('d3')
+					const other = await newDevice('bob-2')
+					await other.catchUp()
+					await device.catchUp()
+					await device.disconnect()
+					await revoke('d3')
+					const spy = during(device, 'applyCollectionNarrowing', moment, () =>
+						kind === 'update'
+							? write(device).update('d3-5', { body: 'mine' })
+							: write(device).delete('d3-5'),
+					)
+					await device.connect()
+					await grant('d3')
+					const held = await expectAll(device, other)
+					expect(spy.done()).toBe(true)
+					expect(held.filter(({ id }) => id === 'd3-5').map(({ body }) => body)).toEqual(
+						kind === 'update' ? ['mine'] : [],
+					)
+				}, 40_000)
+			}
+
+			test.skipIf(CLIENT_FROM !== undefined)(
+				'an edit of a record that leaves for a while is judged by the server',
+				async () => {
+					const device = await setup(bytes)
+					await device.catchUp()
+					device.holdUploads()
+					// With an unsent write in it, the batch is applied one record at a time.
+					await write(device).update('d1-6', { body: 'mine too' })
+					const spy = during(device, 'applyScopeRetraction', moment, () =>
+						write(device).update('d1-5', { body: 'mine' }),
+					)
+					for (const id of ['d1-5', 'd1-6']) {
+						await apply('update', 'comments', id, { documentId: 'd2' })
+					}
+					await vi.waitFor(() => expect(spy.done()).toBe(true), 10_000)
+					for (const id of ['d1-5', 'd1-6']) {
+						await apply('update', 'comments', id, { documentId: 'd1' })
+					}
+					device.releaseUploads()
+					await vi.waitFor(async () => {
+						const held = await expectAll(device)
+						const bodies = held.map(({ body }) => body)
+						expect(bodies).toContain('mine')
+						expect(bodies).toContain('mine too')
+					}, 10_000)
+				},
+				40_000,
+			)
+		})
+	}
+}
+
+// A device of a released version shows it again, and keeps it.
+describe.skipIf(CLIENT_FROM !== undefined)('a write to a group that is lost for good', () => {
+	for (const [kind, silent] of [
+		['update', false],
+		['delete', false],
+		['update', true],
+		['delete', true],
+	] as const) {
+		const heard = silent ? ' (sync hears of it in the next session)' : ''
+		test(`is refused, and a refused ${kind} does not show the record again${heard}`, async () => {
+			const device = await setup(1024 * 1024)
+			await grant('d3')
+			await device.catchUp()
+			await device.disconnect()
+			const comments = device.store.collection('comments')
+			await revoke('d3')
+			during(device, 'applyCollectionNarrowing', 'before the hide', () =>
+				kind === 'update' ? comments.update('d3-5', { body: 'mine' }) : comments.delete('d3-5'),
+			)
+			device.silent = silent
+			await device.connect()
+			if (silent) {
+				await narrowedTo(device, 'd1')
+				device.silent = false
+				await device.disconnect()
+				await device.connect()
+			}
+			await vi.waitFor(() => expect(device.refused.size).toBe(1), 10_000)
+			await vi.waitFor(async () => {
+				const held = await device.rows('comments')
+				expect(new Set(held.map(({ documentId }) => documentId))).toEqual(new Set(['d1']))
+				expect(held).toHaveLength(12)
+			}, 5_000)
+			// Nor when the refusal was the last thing it heard.
+			await device.disconnect()
+			await device.catchUp()
+			expect(await device.rows('comments')).toHaveLength(12)
+			// It is there again with the group.
+			await grant('d3')
+			await expect
+				.poll(async () => (await device.rows('comments')).length, { timeout: 10_000 })
+				.toBe(24)
+		}, 40_000)
+	}
+})
+
+test.skipIf(CLIENT_FROM !== undefined)(
+	'a place for the record, sent for another that names it, does not keep it in view',
+	async () => {
+		const device = await setup(1024 * 1024, true)
+		await grant('d3')
+		await device.catchUp()
+		await device.disconnect()
+		await revoke('d3')
+		device.holdUploads()
+		during(device, 'applyCollectionNarrowing', 'before the hide', () =>
+			device.store.collection('comments').update('d3-5', { body: 'mine' }),
+		)
+		await device.connect()
+		await apply('insert', 'comments', 'answer', { ...comment('d1'), replyTo: 'd3-5' })
+		await vi.waitFor(async () => {
+			expect((await device.rows('comments')).map(({ id }) => id)).toContain('answer')
+		}, 10_000)
+		device.releaseUploads()
+		await vi.waitFor(() => expect(device.refused.size).toBe(1), 10_000)
+		await narrowedTo(device, 'd1')
+	},
+	40_000,
+)
+
+test.skipIf(CLIENT_FROM !== undefined).each([
+	['pages', 1_500],
+	['one batch', 1024 * 1024],
+])(
+	'rules that change and change back, with the line cut while the view narrows, hide nothing for good (%s)',
+	async (_name, deliveryBatchBytes) => {
+		const device = await setup(deliveryBatchBytes)
+		await device.catchUp()
+		await narrowedTo(device, 'd1')
+		// Now he may read no comments: they are hidden, and there the line is cut.
+		await world?.restart('edit')
+		const store = device.store as unknown as Record<
+			string,
+			(...args: unknown[]) => Promise<unknown>
+		>
+		const narrow = store.applyCollectionNarrowing as (...args: unknown[]) => Promise<unknown>
+		let cut: Promise<void> | null = null
+		store.applyCollectionNarrowing = async (...args) => {
+			const hidden = await narrow.apply(device.store, args)
+			if (cut === null && args[0] === 'comments') {
+				cut = device.disconnect()
+				await new Promise((resolve) => setTimeout(resolve, 100))
+			}
+			return hidden
+		}
+		await device.connect()
+		await vi.waitFor(() => expect(cut).not.toBeNull(), 10_000)
+		await cut
+		expect(await device.rows('comments')).toEqual([])
+		await world?.restart('view')
+		await device.catchUp()
+		await narrowedTo(device, 'd1')
+	},
+	40_000,
+)
+
+describe('a record the device made, in a group its user has lost since', () => {
+	const documentsOf = async (device: Device): Promise<Set<unknown>> =>
+		new Set((await device.rows('comments')).map(({ documentId }) => documentId))
+
+	test.skipIf(CLIENT_FROM !== undefined)(
+		'goes, though the write is part of a download it goes through',
+		async () => {
+			// Cut off in its first download, before it has a place in the stream.
+			const device = await setup(1_500)
+			device.loses = () => device.received.length > 8
+			await device.connect()
+			let id = ''
+			await vi.waitFor(async () => {
+				id = (await device.rows('comments'))[0]?.id ?? ''
+				expect(id).not.toBe('')
+			}, 10_000)
+			await device.disconnect()
+			// Now he may write comments to d1 and not read them.
+			await world?.restart('edit')
+			const heard = device.received.length
+			device.loses = () => device.received.length > heard
+			during(device, 'applyCollectionNarrowing', 'before the hide', () =>
+				device.store.collection('comments').update(id, { body: 'mine' }),
+			)
+			await device.connect()
+			await vi.waitFor(async () => {
+				expect((await device.rows('comments')).map(({ body }) => body)).toEqual(['mine'])
+			}, 10_000)
+			// It uploads at the start of the next session, and hears nothing else in that one.
+			await device.disconnect()
+			device.loses = () => true
+			await device.connect()
+			await vi.waitFor(async () => {
+				const stored = await (world as World).rows('comments')
+				expect(stored.find((row) => row.id === id)?.body).toBe('mine')
+			}, 10_000)
+			await device.disconnect()
+			expect(device.watermark).toBe(0)
+			// The one after begins at 0 again, and his edit is in it.
+			device.loses = () => false
+			await device.catchUp()
+			await vi.waitFor(async () => expect(await device.rows('comments')).toEqual([]), 5_000)
+			expect(device.refused.size).toBe(0)
+		},
+		40_000,
+	)
+
+	test('goes, though the loss was on its way before the answer to the write', async () => {
+		const device = await setup(1024 * 1024)
+		await grant('d3')
+		await device.catchUp()
+		await device.disconnect()
+		await device.catchUp()
+		// The write is stored; the group is taken away before the server says so.
+		const store = (world as World).store as unknown as Record<
+			string,
+			(...args: unknown[]) => Promise<unknown>
+		>
+		const original = store.applyRemoteOperation as (...args: unknown[]) => Promise<unknown>
+		store.applyRemoteOperation = async (...args) => {
+			const result = await original.apply(store, args)
+			if ((args[0] as { nodeId: string }).nodeId === device.store.getNodeId()) {
+				store.applyRemoteOperation = original
+				await revoke('d3')
+				await new Promise((resolve) => setTimeout(resolve, 300))
+			}
+			return result
+		}
+		await device.store.collection('comments').insert(comment('d3', 'mine'))
+		await vi.waitFor(async () => {
+			expect(store.applyRemoteOperation).toBe(original)
+			expect(await documentsOf(device)).toEqual(new Set(['d1']))
+		}, 5_000)
+		expect(device.refused.size).toBe(0)
+	}, 40_000)
+
+	test('goes, though the device heard neither of the group nor of its loss', async () => {
+		const device = await setup(1024 * 1024)
+		await device.catchUp()
+		device.hears = 0
+		await grant('d2')
+		await device.store.collection('comments').insert(comment('d2', 'mine'))
+		await vi.waitFor(async () => {
+			const rows = await (world as World).rows('comments')
+			expect(rows.some(({ body }) => body === 'mine')).toBe(true)
+		}, 5_000)
+		await device.disconnect()
+		await revoke('d2')
+		device.hears = Number.POSITIVE_INFINITY
+		await device.catchUp()
+		await vi.waitFor(async () => {
+			expect(await documentsOf(device)).toEqual(new Set(['d1']))
+		}, 5_000)
+		expect(device.refused.size).toBe(0)
+	}, 40_000)
+})

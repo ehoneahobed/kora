@@ -238,6 +238,7 @@ export class World {
 			deliveryBatchBytes: number
 			batchSize: number
 			deliveryPollIntervalMs?: number
+			fullDownloads?: { maxConcurrent: number }
 		},
 		readonly related: boolean,
 		private readonly file: FileStore | null = null,
@@ -353,6 +354,14 @@ export class Device {
 	readonly received: Extract<SyncMessage, { type: 'operation-batch' }>[] = []
 	/** Batches that reach it on a connection; the rest are lost on the way. */
 	hears = Number.POSITIVE_INFINITY
+	/** Batches lost on the way, whichever it says. */
+	loses: (message: Extract<SyncMessage, { type: 'operation-batch' }>) => boolean = () => false
+	/** How long a message takes to reach it, in milliseconds. */
+	delay = 0
+	/** Its engine does not hear of writes (one is being replaced): the next one finds them in the log. */
+	silent = false
+	/** What it uploads is on its way, and reaches the server only when this is set back. */
+	private held: (() => void)[] | null = null
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -368,7 +377,8 @@ export class Device {
 			new ApplyPipeline({ store: this.store, emitter: this.emitter }),
 		)
 		this.emitter.on('operation:created', (event: { operation: Operation }) => {
-			if (this.connected()) this.engine?.pushOperation(event.operation).catch(() => {})
+			if (this.connected() && !this.silent)
+				this.engine?.pushOperation(event.operation).catch(() => {})
 		})
 		this.emitter.on(
 			'sync:operation-rejected',
@@ -410,12 +420,21 @@ export class Device {
 				void client.disconnect()
 				return
 			}
-			if (message.type === 'operation-batch' && batches >= this.hears) return
+			if (message.type === 'operation-batch' && (batches >= this.hears || this.loses(message))) {
+				return
+			}
 			this.inspect(message)
-			deliver(message)
+			if (this.delay > 0) setTimeout(() => deliver(message), this.delay)
+			else deliver(message)
 			if (message.type === 'operation-batch' && ++batches >= cutAfter) {
 				setImmediate(() => void client.disconnect())
 			}
+		}
+		if (this.held) this.held = []
+		const send = client.send.bind(client)
+		client.send = (message: SyncMessage) => {
+			if (this.held && message.type === 'operation-batch') this.held.push(() => send(message))
+			else send(message)
 		}
 		const syncState = new StoreSyncStatePersistence(this.store)
 		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
@@ -431,6 +450,16 @@ export class Device {
 		this.transport = client
 		this.world.server.handleConnection(pair.server)
 		await engine.start().catch(() => {})
+	}
+
+	holdUploads(): void {
+		this.held = []
+	}
+
+	releaseUploads(): void {
+		const held = this.held ?? []
+		this.held = null
+		for (const send of held) send()
 	}
 
 	/** Checks every message on its way to the device. */

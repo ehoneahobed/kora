@@ -83,7 +83,7 @@ const EXPECTED: Record<string, number> = {
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.switchDeliveryView': 1,
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.switchDeliveryViewWithInheritance': 1,
 	'persist:saveAccessRulesKey @ kora/src/store-sync-state.ts @ StoreSyncStatePersistence.saveAccessRulesKey': 1,
-	'persist:saveAccessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 2,
+	'persist:saveAccessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 3,
 	'persist:saveDeliveryWatermark @ kora/src/merge-aware-sync-store.ts @ MergeAwareSyncStore.applyDeliveryBatch': 1,
 	'persist:saveDeliveryWatermark @ kora/src/store-sync-state.ts @ StoreSyncStatePersistence.saveDeliveryWatermark': 1,
 	'persist:saveDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchInOneTransaction': 1,

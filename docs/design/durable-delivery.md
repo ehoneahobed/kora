@@ -152,7 +152,12 @@ one batch, the unit of a group joined in the stream, and ordinary operations.
 - It says only the collection and the id, which the record after it says in its own field. Whether the
   other record exists, was deleted or is out of reach is not said, and not looked up: each is sent once
   a session, whatever the reason. That also makes chains and cycles cost nothing.
-- Released clients (1.0.0-beta.15) store it as they store any scope entry.
+- The operation log of a device does not keep the state an operation carried. A placeholder's is always
+  the same, so it is filled in when its row is read (`deserializeOperationWithCollection`): a record
+  that is folded from the log again (a changed merge rule, a restored backup) stays a place.
+- Released clients (1.0.0-beta.15) store it as they store any scope entry. One thing is missing there:
+  if an app changes how a collection merges while it stays on such a client, the device folds the
+  collection again and shows an empty record for each place it kept.
 
 Considered instead: sending the parent's deleted row (it holds values the user may never have been
 allowed to see, and names parents of its own); a placeholder followed by a retraction or a delete (events
@@ -199,14 +204,17 @@ one batch is held to the same.
 - **It always makes progress.** One page stored is one page fewer, whatever ends the connection.
 - **The stream goes on beside it.** A device that was at a place above 0 has groups it must go on
   hearing of. The narrowing goes out at once, without waiting for a turn. Then, between pages and while
-  the download waits for its turn, `streamAlongside` runs the ordinary stream from the watermark, and
-  waits until all of it is acknowledged before the next page. This is safe because a page speaks of the
+  the download waits for its turn, `streamAlongside` runs the ordinary stream from the watermark to
+  where the log ended when it began, and waits until that is acknowledged before the next page. The end
+  is fixed because on a busy server there is always more, and no page would ever go out. This is safe because a page speaks of the
   records as they are, not of a place in the stream: what the stream tells of a record whose page is
   still to come is merged with it like any other write. No batch is final and each page starts where the
   watermark is by then. A second large group joined meanwhile stops the stream just before that join
   until the first download is done. A new device has nothing to keep up to date and gets no stream.
 - **Turns end.** While others wait, a device keeps its turn at most 30 seconds, or 10 seconds for one
-  page. Then it queues again, behind them.
+  page or for the stream before one. Then it queues again, behind them. If a turn ends in the stream,
+  the next one is waited for without the stream, and its first message is a page. So every turn sends
+  a page or goes to the next device, at any rate of writes.
 - **Access rules removed half way.** The device still names a provisional key. Without rules nothing
   says what it has, so it is streamed from 0, with a key of its own (`none`) at the end.
 - **A log that went back proves nothing.** A device sent back to 0 because its place belongs to
@@ -217,6 +225,21 @@ one batch is held to the same.
   group joined since that download was planned: the history gate hides the retractions that would
   otherwise remove it. The device's own writes to such a group that were still unsent are sent back to
   it as entries once the server has them.
+- **A narrowing withdraws the old key first.** The new key is saved after its batch. A device cut off in
+  between would name the old key with part of its view hidden. If the server was back at the old rules or
+  memberships by then, it would send nothing. So the client stores `kora:partial:restart` before the batch
+  narrows anything, and a device cut off there is re-scoped in full. A narrowing in the middle of the
+  stream has no key; the old one is withheld the same way and put back with the batch's commit.
+- **Own writes while the view narrows.** A narrowing spares the records with unsent writes. Which these
+  are is asked inside the transaction that hides, and includes writes that are committed but not yet
+  announced: anything asked before is out of date by then, and a device is not sent its own writes, so
+  a record hidden by mistake would stay hidden. A retraction asks the same way, and waits. Released
+  clients ask too early. For them the server sends an own write back as an entry whenever the session
+  has narrowed the view, at its start or in the middle of the stream (`ownWriteToReturn`).
+  A record with an unsent delete is spared too, though it does not show: the delete may be refused.
+  And no narrowing leaves before the answer to the upload in hand, or the device would take an
+  accepted write for unsent. A record a device made itself stays only where its user may write but
+  not read; one in a group they could read then and have lost since goes (`ownWriteLeavesGrant`).
 - **A unit in the middle of the stream** (a connected device joins a large group) that does not fit
   ends the session, and the handshake sends it in pages.
 

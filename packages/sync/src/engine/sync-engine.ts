@@ -871,6 +871,11 @@ export class SyncEngine {
 	 */
 	private staging: ActiveStaging | null = null
 	/**
+	 * The stored rules key says "restart" while a batch without a key of its own narrows the view;
+	 * the batch's commit puts back the one in `position`.
+	 */
+	private keyWithheld = false
+	/**
 	 * Set after a merge that cannot succeed (a structural reason) or that threw twice in a row,
 	 * so the re-replication applies directly: repeating it would only waste work. One transient
 	 * failure retries staging (see `stagingFailures`). It stays set for the engine's life, except
@@ -1242,6 +1247,7 @@ export class SyncEngine {
 			}
 			if (this.syncState.loadAccessRulesKey) {
 				this.position.adoptRulesKey(await this.syncState.loadAccessRulesKey())
+				this.keyWithheld = false
 			}
 			await this.refreshOfflineMarks()
 			// Bound a set that predates the retention cap (older clients persisted views
@@ -1379,7 +1385,9 @@ export class SyncEngine {
 				// The accepted view this client last streamed under, with its own watermark
 				// (SYNC-11): a server that resolves the same scope again resumes from it.
 				...this.acceptedViewHandshakeFields(),
-				...(this.position.rulesKey ? { accessRulesKey: this.position.rulesKey } : {}),
+				...(this.position.rulesKey
+					? { accessRulesKey: this.keyWithheld ? RESTART_RULES_KEY : this.position.rulesKey }
+					: {}),
 				...(this.nodeToken ? { nodeToken: this.nodeToken } : {}),
 				// Sequence numbers are reserved inside the writing transaction (W6), and a
 				// SEQUENCE_CONFLICT is recovered from (RT-35), so the server may enforce
@@ -4508,11 +4516,30 @@ export class SyncEngine {
 		// A provisional key names how far a full download got. It is saved after its batch, so the
 		// key from before must stop vouching for this device before the batch is applied: a crash
 		// in between would leave part of the download under a key that says it is complete.
+		// The same goes for any batch that narrows under another key. Should the server be back
+		// at the old one by then (a deploy undone, a backup restored), it would take the device
+		// to hold all of the old view, and what was hidden here would stay hidden.
+		const oldKey = this.position.rulesKey ?? null
 		if (
 			context !== null &&
-			isProvisionalRulesKey(msg.accessRulesKey) &&
-			!isProvisionalRulesKey(this.position.rulesKey) &&
+			msg.accessRulesKey &&
+			msg.accessRulesKey !== oldKey &&
+			((isProvisionalRulesKey(msg.accessRulesKey) && !isProvisionalRulesKey(oldKey)) ||
+				(msg.accessNarrowing && oldKey !== null && oldKey !== RESTART_RULES_KEY)) &&
 			(await this.commitDeliveryProgress(context, { kind: 'distrust' })).status === 'stale'
+		) {
+			this.hasInFlightDeliveryBatch = false
+			return
+		}
+		// A narrowing in the middle of the stream leaves the rules as they are, and the batch has
+		// no key. A server put back to before it would not know of it either.
+		if (
+			context !== null &&
+			msg.accessNarrowing &&
+			!msg.accessRulesKey &&
+			oldKey !== null &&
+			oldKey !== RESTART_RULES_KEY &&
+			(await this.commitDeliveryProgress(context, { kind: 'withhold' })).status === 'stale'
 		) {
 			this.hasInFlightDeliveryBatch = false
 			return
@@ -5171,7 +5198,7 @@ export class SyncEngine {
 				const hidden = await this.store.applyCollectionNarrowing(
 					collection,
 					scope,
-					this.pendingRecordIds(collection),
+					() => this.pendingRecordIds(collection),
 					isDeliveryBatch ? (msg.baseDeliverySequence ?? 0) + 0.25 : undefined,
 					{ isCurrent: () => !moved(), view: context?.signature ?? this.deliverySignature() },
 				)
@@ -6046,8 +6073,15 @@ export class SyncEngine {
 				// (the save awaited: the position may have moved)
 				if (stale()) return STALE
 				this.position.writer.adoptKey(RESTART_RULES_KEY)
+				this.keyWithheld = false
 				if (context !== null) context.accessRulesKey = RESTART_RULES_KEY
 				return COMMITTED
+			}
+			case 'withhold': {
+				if (stale()) return STALE
+				this.keyWithheld = true
+				await this.syncState?.saveAccessRulesKey?.(RESTART_RULES_KEY)
+				return stale() ? STALE : COMMITTED
 			}
 			case 'reack': {
 				if (stale()) return STALE
@@ -6194,9 +6228,14 @@ export class SyncEngine {
 						if (change.isFinal) this.afterOfflineCompletion(change.watermark)
 						// Kept only once the narrowing it names is applied: a device that stops
 						// before sends its old key and is re-scoped again.
-						const key = change.accessRulesKey ?? change.mergedFrom?.rulesKey ?? null
-						if (key && key !== this.position.rulesKey) {
+						const withheld = this.keyWithheld
+						const key =
+							change.accessRulesKey ??
+							change.mergedFrom?.rulesKey ??
+							(withheld ? (this.position.rulesKey ?? null) : null)
+						if (key && (withheld || key !== this.position.rulesKey)) {
 							await this.syncState?.saveAccessRulesKey?.(key)
+							this.keyWithheld = false
 							this.position.writer.adoptKey(key)
 							if (context !== null) context.accessRulesKey = key
 						}
@@ -6732,7 +6771,10 @@ export class SyncEngine {
 				retraction.collection,
 				retraction.recordId,
 				position,
-				{ isCurrent: () => !this.positionMoved(context) },
+				{
+					isCurrent: () => !this.positionMoved(context),
+					pending: () => this.pendingRecordIds(retraction.collection),
+				},
 			)
 			if (hidden === false) return
 			// Hidden under a position that has since moved: the writes stay queued (the server
@@ -8870,6 +8912,7 @@ type ProgressChange =
 	| { kind: 'check' }
 	/** The rules key no longer vouches for what the device holds: a full download begins. */
 	| { kind: 'distrust' }
+	| { kind: 'withhold' }
 	/** Re-acknowledge a retransmitted batch that lies below the watermark. */
 	| { kind: 'reack'; messageId: string }
 	/** The durable advance, inside the apply transaction that carries the batch (live or replica). */

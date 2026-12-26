@@ -1,7 +1,12 @@
 import { HybridLogicalClock, quoteIdent } from '@korajs/core'
 import type { SchemaDefinition } from '@korajs/core'
 import { COMPACTION_BASELINE_META_KEY } from '../compaction/types'
-import { deserializeOperation, serializeOperation } from '../serialization/serializer'
+import {
+	SCOPE_ENTRY_ID_PREFIX,
+	SCOPE_ENTRY_NODE_ID,
+	deserializeOperation,
+	serializeOperation,
+} from '../serialization/serializer'
 import type { MetaRow, OperationRow, StorageAdapter, Transaction } from '../types'
 
 /**
@@ -49,7 +54,7 @@ export type LogRowProblem =
 	| 'identity-malformed'
 	/** `type` is not insert, update or delete. */
 	| 'type-invalid'
-	/** `sequence_number` is not a positive integer. */
+	/** `sequence_number` is not a positive integer (nor 0 on a server's scope entry). */
 	| 'sequence-invalid'
 	/** `data` or `previous_data` is not a JSON object. */
 	| 'data-malformed'
@@ -135,6 +140,18 @@ async function logTrusted(adapter: StorageAdapter): Promise<boolean> {
 	return rows[0]?.value === LOG_TRUSTED_VERSION
 }
 
+/**
+ * Whether a row is a server's scope entry. All of them have sequence number 0, and nothing
+ * counts them, so for these alone 0 is a sequence number.
+ */
+function isScopeEntryRow(row: OperationRow): boolean {
+	return (
+		row.type === 'insert' &&
+		row.node_id === SCOPE_ENTRY_NODE_ID &&
+		row.id.startsWith(SCOPE_ENTRY_ID_PREFIX)
+	)
+}
+
 const OPERATION_TYPES = new Set(['insert', 'update', 'delete'])
 const CANONICAL_TIMESTAMP = /^\d{15}:\d{5}:.+$/
 const PAGE_SIZE = 500
@@ -145,7 +162,8 @@ const PAGE_SIZE = 500
  */
 const SUSPECT_WHERE = `id IS NULL OR node_id IS NULL OR record_id IS NULL
  OR type NOT IN ('insert', 'update', 'delete')
- OR typeof(sequence_number) != 'integer' OR sequence_number < 1
+ OR typeof(sequence_number) != 'integer' OR sequence_number < 0
+ OR (sequence_number = 0 AND NOT (type = 'insert' AND node_id = '${SCOPE_ENTRY_NODE_ID}' AND substr(id, 1, ${SCOPE_ENTRY_ID_PREFIX.length}) = '${SCOPE_ENTRY_ID_PREFIX}'))
  OR typeof(timestamp) != 'text' OR length(timestamp) < 23
  OR substr(timestamp, 16, 1) != ':' OR substr(timestamp, 22, 1) != ':'
  OR substr(timestamp, 1, 15) GLOB '*[^0-9]*' OR substr(timestamp, 17, 5) GLOB '*[^0-9]*'
@@ -297,7 +315,10 @@ export function checkOperationRow(row: OperationRow): LogRowVerdict {
 			detail: `type ${JSON.stringify(row.type)}`,
 		}
 	}
-	if (!Number.isInteger(row.sequence_number) || row.sequence_number < 1) {
+	if (
+		!Number.isInteger(row.sequence_number) ||
+		row.sequence_number < (isScopeEntryRow(row) ? 0 : 1)
+	) {
 		return {
 			kind: 'quarantine',
 			problem: 'sequence-invalid',
