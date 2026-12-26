@@ -135,7 +135,13 @@ export async function rebaseUnsyncedOperationsInLog(
 				continue
 			}
 			const causalDeps = op.causalDeps.map((dep) => idMapping[dep] ?? dep)
-			if (ts === op.timestamp && causalDeps.every((dep, j) => dep === op.causalDeps[j])) continue
+			// By value: the stamp worked out anew can be the one it has.
+			if (
+				HybridLogicalClock.compare(ts, op.timestamp) === 0 &&
+				causalDeps.every((dep, j) => dep === op.causalDeps[j])
+			) {
+				continue
+			}
 			const newId = await rehashOperation({ ...op, timestamp: ts, causalDeps })
 			idMapping[op.id] = newId
 			replaced.push([op, { ...op, id: newId, timestamp: ts, causalDeps }])

@@ -115,6 +115,16 @@ describe('the time of changes made before the server could be asked', () => {
 		expect(row?.createdAt).toBe(START + 26 * HOUR)
 	})
 
+	test('a change that already has the right stamp is not reported as rewritten', async () => {
+		await sale(1)
+		const before = await log()
+		store.setClockReferenceOffset(0)
+		// The clock was set between the measurement and this: even now is beyond the limit.
+		const result = await store.rebaseUnsyncedOperations([], now, { acceptsThroughMs: now - DAY })
+		expect(result).toMatchObject({ rebasedCount: 0, idMapping: {} })
+		expect(await log()).toEqual(before)
+	})
+
 	test('a restart in between: the clock was as wrong before it', async () => {
 		error = 2 * MINUTE
 		await sale(1)

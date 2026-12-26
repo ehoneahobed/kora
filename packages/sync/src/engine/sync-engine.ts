@@ -4055,7 +4055,7 @@ export class SyncEngine {
 			const result = await rebase(
 				unsent.map((op) => op.id),
 				// The server's time now, not when it wrote its answer.
-				Date.now() + (this.clockSkewMs ?? 0),
+				Date.now() + (this.currentClockSkew() ?? 0),
 				{ serverVector: held, sentOpIds: sent, acceptsThroughMs: acceptsThrough },
 			)
 			if (result.rebasedCount === 0) return
