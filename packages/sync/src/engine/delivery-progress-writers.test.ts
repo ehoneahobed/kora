@@ -265,6 +265,7 @@ const EXPECTED: Record<string, number> = {
 	'dynamic-member-access @ packages/store/src/sync/offline-marks.ts @ function saveOfflineCompletionInTx': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-durability.ts @ function loadAcceptedDownlinkScope': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-durability.ts @ function loadOwnAckedThrough': 2,
+	'dynamic-member-access @ packages/store/src/sync/sync-durability.ts @ function loadOwnSharedThrough': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-durability.ts @ function saveOwnAckedThrough': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadAllDeliveryWatermarks': 1,
 	'dynamic-member-access @ packages/store/src/sync/sync-state.ts @ function loadAuthoritativeNodeIds': 1,
