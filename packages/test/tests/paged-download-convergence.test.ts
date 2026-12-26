@@ -41,7 +41,7 @@ const comparable = (rows: Row[]): string[] =>
 			const values = Object.entries(fields)
 				.filter(([, value]) => value !== null && value !== undefined)
 				.sort(([a], [b]) => (a < b ? -1 : 1))
-			return `${id} ${JSON.stringify([createdAt ?? _created_at, ...values])}`
+			return `${id} ${JSON.stringify([Number(createdAt ?? _created_at), ...values])}`
 		})
 		.sort()
 
