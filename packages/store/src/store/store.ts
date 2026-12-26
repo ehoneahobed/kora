@@ -258,7 +258,12 @@ import type {
 	Transaction,
 	VersionVectorRow,
 } from '../types'
-import { loadClockFloor, raiseClockMark, settleClockMark } from './clock-floor'
+import {
+	loadClockFloor,
+	raiseClockMark,
+	serverHoldsStampAfter,
+	settleClockMark,
+} from './clock-floor'
 import { dropLegacyIndexes } from './legacy-indexes'
 import {
 	acquireNodeLock,
@@ -4805,6 +4810,18 @@ export class Store implements OperationLog {
 		this.ensureOpen()
 		if (nodeId === this.nodeId) return true
 		return isNodeLockHeld(nodeLockName(this.dbName, nodeId))
+	}
+
+	/**
+	 * Whether the server already holds an operation stamped after `wallTime`: proof, when that
+	 * is the latest it would accept now, that the server's clock stepped back.
+	 *
+	 * @param serverVector - The server's version vector
+	 * @param wallTime - The latest stamp the server's clock would accept
+	 */
+	async serverHoldsStampAfter(serverVector: VersionVector, wallTime: number): Promise<boolean> {
+		this.ensureOpen()
+		return serverHoldsStampAfter(this.adapter, this.schema, serverVector, wallTime)
 	}
 
 	/**

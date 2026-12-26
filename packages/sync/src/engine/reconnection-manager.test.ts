@@ -235,7 +235,12 @@ describe('ReconnectionManager', () => {
 		test('a stopped run no longer takes a retry request, so a new run starts', async () => {
 			const manager = new ReconnectionManager({ initialDelay: 100, jitter: 0 })
 			let finishOld: (ok: boolean) => void = () => {}
-			const old = manager.start(() => new Promise<boolean>((resolve) => (finishOld = resolve)))
+			const old = manager.start(
+				() =>
+					new Promise<boolean>((resolve) => {
+						finishOld = resolve
+					}),
+			)
 			await vi.advanceTimersByTimeAsync(100)
 			manager.stop()
 

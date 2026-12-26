@@ -280,26 +280,28 @@ function SyncBadge({ status }: { status: { status: string; pendingOperations?: n
 }
 
 /**
- * Shown when sync is paused because this device's clock is set too far ahead.
- * Local changes keep saving; they sync automatically once the clock is fixed.
+ * Shown when this device's clock is wrong. Changes keep saving and syncing; the person
+ * should still set the clock, because other apps rely on it too.
  */
 function ClockErrorBanner({
 	status,
 }: {
-	status: { status: string; clockSkewMs?: number | null }
+	status: {
+		status: string
+		clockSkewMs?: number | null
+		clockWarning?: 'fast' | 'slow' | null
+	}
 }) {
-	if (status.status !== 'clock-error') return null
-	const skew = status.clockSkewMs
-	const minutes =
-		typeof skew === 'number' && Number.isFinite(skew) ? Math.round(Math.abs(skew) / 60000) : null
+	if (!status.clockWarning && status.status !== 'clock-error') return null
+	const minutes = Math.round(Math.abs(status.clockSkewMs ?? 0) / 60000)
+	const direction = status.clockWarning === 'slow' ? 'behind' : 'ahead'
 	return (
 		<div className="mb-4 rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
 			<strong>
-				This device's clock looks wrong{minutes !== null ? ` (about ${minutes} min ahead)` : ''}.
+				This device's clock looks wrong{minutes > 0 ? ` (about ${minutes} min ${direction})` : ''}.
 			</strong>{' '}
-			Your changes are safe on this device, but they can't be shared with your other devices until
-			the clock is corrected. Open your device's Settings, find Date & Time, and turn on "Set
-			automatically", then return here.
+			Your changes are saved. Open your device's Settings, find Date & Time, and turn on "Set
+			automatically".
 		</div>
 	)
 }

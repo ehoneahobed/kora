@@ -287,6 +287,11 @@ export class MergeAwareSyncStore implements SyncStore {
 		return this.store.getClockWallTime()
 	}
 
+	/** Proof that the server's clock stepped back (see the store). */
+	async serverHoldsStampAfter(serverVector: VersionVector, wallTime: number): Promise<boolean> {
+		return this.store.serverHoldsStampAfter(serverVector, wallTime)
+	}
+
 	/**
 	 * Delegates timestamp rebase to the store so the sync engine can re-stamp
 	 * never-acknowledged operations after a fast device clock is corrected.

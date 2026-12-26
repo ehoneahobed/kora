@@ -155,7 +155,13 @@ describe('retries without a disconnect event', () => {
 		await streaming(app)
 		lineIsUp = false
 		await last?.disconnect()
-		last?.receive({ type: 'error', messageId: 'e', code: 'INTERNAL', message: 'x', retriable: true })
+		last?.receive({
+			type: 'error',
+			messageId: 'e',
+			code: 'INTERNAL',
+			message: 'x',
+			retriable: true,
+		})
 		const before = connects
 		await vi.waitFor(() => expect(connects).toBeGreaterThan(before))
 		// A retry is in flight now: the app connects by hand, and that fails too.
@@ -202,6 +208,8 @@ describe('waiting for a refreshed token', () => {
 			},
 			refreshAccessToken: async () => {
 				refreshes++
+				// A spinning retry would never let the test end: stop answering it.
+				if (refreshes > 500) return new Promise<null>(() => {})
 				become(authServerIsUp ? 'fresh' : 'offline')
 				return authServerIsUp ? token : null
 			},

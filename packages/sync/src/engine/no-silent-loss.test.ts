@@ -370,49 +370,49 @@ describe('upload: acks resolve only their batch, prefix is contiguous (W3)', () 
 	test.each([
 		{ sentAhead: 30_000, rebased: ['own-2'] },
 		{ sentAhead: 3_500_000, rebased: ['own-1', 'own-2'] },
-	])('a clock rebase re-stamps only operations no server can hold (W3 step 4): sent one $sentAhead ms ahead', async ({
-		sentAhead,
-		rebased,
-	}) => {
-		const now = Date.now()
-		const future = now + 3_600_000
-		const sent = { ...own(1), timestamp: { wallTime: now + sentAhead, logical: 0, nodeId: NODE } }
-		const unsent = { ...own(2), timestamp: { wallTime: future, logical: 1, nodeId: NODE } }
-		const queueStorage = new MemoryQueueStorage()
-		await queueStorage.enqueue(sent)
-		await queueStorage.enqueue(unsent)
-		await queueStorage.markSent([sent])
-		const rebase = vi.fn(async (ids: string[]) => ({
-			operations: ids.map((id) => ({ ...unsent, id: `${id}-rebased` })),
-			idMapping: Object.fromEntries(ids.map((id) => [id, `${id}-rebased`])),
-			rebasedCount: ids.length,
-		}))
-		const { client, server: serverSide } = createMemoryTransportPair()
-		serverSide.onMessage((msg) => {
-			if (msg.type !== 'handshake') return
-			serverSide.send({
-				type: 'handshake-response',
-				messageId: 'r',
-				nodeId: 'server',
-				versionVector: {},
-				schemaVersion: 1,
-				accepted: true,
-				serverTime: Date.now(),
+	])(
+		'a clock rebase re-stamps only operations no server can hold (W3 step 4): sent one $sentAhead ms ahead',
+		async ({ sentAhead, rebased }) => {
+			const now = Date.now()
+			const future = now + 3_600_000
+			const sent = { ...own(1), timestamp: { wallTime: now + sentAhead, logical: 0, nodeId: NODE } }
+			const unsent = { ...own(2), timestamp: { wallTime: future, logical: 1, nodeId: NODE } }
+			const queueStorage = new MemoryQueueStorage()
+			await queueStorage.enqueue(sent)
+			await queueStorage.enqueue(unsent)
+			await queueStorage.markSent([sent])
+			const rebase = vi.fn(async (ids: string[]) => ({
+				operations: ids.map((id) => ({ ...unsent, id: `${id}-rebased` })),
+				idMapping: Object.fromEntries(ids.map((id) => [id, `${id}-rebased`])),
+				rebasedCount: ids.length,
+			}))
+			const { client, server: serverSide } = createMemoryTransportPair()
+			serverSide.onMessage((msg) => {
+				if (msg.type !== 'handshake') return
+				serverSide.send({
+					type: 'handshake-response',
+					messageId: 'r',
+					nodeId: 'server',
+					versionVector: {},
+					schemaVersion: 1,
+					accepted: true,
+					serverTime: Date.now(),
+				})
 			})
-		})
-		const engine = new SyncEngine({
-			transport: client,
-			store: makeStore([sent, unsent], undefined, { rebaseUnsyncedOperations: rebase }),
-			queueStorage,
-			syncState: makeState().state,
-			config: { url: 'ws://test' },
-		})
-		await engine.start()
-		await flush()
-		expect(rebase).toHaveBeenCalledTimes(1)
-		expect(rebase.mock.calls[0]?.[0]).toEqual(rebased)
-		await engine.stop()
-	})
+			const engine = new SyncEngine({
+				transport: client,
+				store: makeStore([sent, unsent], undefined, { rebaseUnsyncedOperations: rebase }),
+				queueStorage,
+				syncState: makeState().state,
+				config: { url: 'ws://test' },
+			})
+			await engine.start()
+			await flush()
+			expect(rebase).toHaveBeenCalledTimes(1)
+			expect(rebase.mock.calls[0]?.[0]).toEqual(rebased)
+			await engine.stop()
+		},
+	)
 })
 
 describe('download: apply what was delivered, quarantine what was not (W4)', () => {

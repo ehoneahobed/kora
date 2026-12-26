@@ -74,6 +74,7 @@ if (result?.outcome === 'blocked') console.warn(result.failure.code)
 | `lastSyncedAt`, `lastSuccessfulPush`, `lastSuccessfulPull` | Timestamps (ms) or `null`. |
 | `conflicts` | Merge conflicts seen this session. |
 | `clockSkewMs` | Server minus local clock, measured at the handshake. |
+| `clockWarning?` | `'fast'` (more than 60 s ahead of the server) or `'slow'` (more than 10 min behind) when the person should be told, else `null`. Sync goes on. |
 | `deliveryWatermark?`, `serverFrontier?`, `hasInFlightDeliveryBatch?` | Download progress (see [Delivery watermark](/guide/sync-protocol#delivery-watermark)). |
 | `initialSync?` | `{ complete, receivedBatches, totalBatches, progress, first? }`. The counters restart every session; `first` is true only when this session's catch-up started from nothing (delivery watermark 0), the device's first download. |
 | `activeViewId?`, `activeViewComplete?` | Query-view download state. |

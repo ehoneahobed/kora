@@ -327,6 +327,13 @@ export interface SyncStore {
 	getClockWallTime?(): number
 
 	/**
+	 * Optional: whether the server already holds an operation stamped after `wallTime`, by its
+	 * version vector. Asked with the latest stamp the server's clock would accept: a yes proves
+	 * that the server's clock stepped back, and that this device's must not follow it.
+	 */
+	serverHoldsStampAfter?(serverVector: VersionVector, wallTime: number): Promise<boolean>
+
+	/**
 	 * Optional: re-stamp never-acknowledged local operations after a fast device
 	 * clock was corrected (timestamp rebase). Optional so hand-rolled SyncStore
 	 * implementations keep working; when absent the engine simply skips the

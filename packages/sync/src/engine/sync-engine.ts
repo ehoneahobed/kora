@@ -276,6 +276,13 @@ const SESSION_BOUND_MESSAGES: ReadonlySet<SyncMessage['type']> = new Set([
 /** How long the server may take to answer a handshake before the session is given up. */
 const HANDSHAKE_TIMEOUT_MS = 60_000
 
+/** Delays between new measurements while a remote operation seems to be from the future. */
+const REMEASURE_INITIAL_MS = 5000
+const REMEASURE_MAX_MS = 10 * 60_000
+
+/** Two measurements of the skew closer than this are the same one. */
+const SKEW_NOISE_MS = 1000
+
 /** How far ahead of its clock the server accepts an operation (its ingest check). */
 const SERVER_FUTURE_TOLERANCE_MS = 60_000
 
@@ -284,6 +291,20 @@ const FAST_CLOCK_MS = SERVER_FUTURE_TOLERANCE_MS
 
 /** A device clock behind the server by more than this is reported as slow. */
 const SLOW_CLOCK_MS = 10 * 60_000
+
+/** This device's clocks at one moment. */
+interface ClockReading {
+	wall: number
+	/** Never set by anyone, or null where the platform has none. */
+	monotonic: number | null
+}
+
+function readClocks(): ClockReading {
+	return {
+		wall: Date.now(),
+		monotonic: typeof performance === 'undefined' ? null : performance.now(),
+	}
+}
 
 const VALID_TRANSITIONS: Record<SyncState, SyncState[]> = {
 	disconnected: ['connecting'],
@@ -591,7 +612,12 @@ export class SyncEngine {
 	private clockBlocked = false
 	private clockSkewMs: number | null = null
 	/** This device's clock when the current handshake went out (see {@link measureClockSkew}). */
-	private handshakeSentAt: number | null = null
+	private handshakeSentAt: ClockReading | null = null
+	/** How often {@link remeasureClock} got the same measurement again. */
+	private remeasures = 0
+	private remeasureTimer: ReturnType<typeof setTimeout> | null = null
+	/** The server's clock, not this device's, is the wrong one (see {@link isServerClockBehind}). */
+	private serverClockBehind = false
 	/** Uploads refused as future-stamped since the server last stored one. */
 	private timestampRefusals = 0
 	/** Operations the last clock rebase replaced, for a write that was still being queued. */
@@ -1366,7 +1392,7 @@ export class SyncEngine {
 				// Which writes of a retired local node the server stores (by id).
 				...(probeOperationIds.length > 0 ? { probeOperationIds } : {}),
 			}
-			this.handshakeSentAt = Date.now()
+			this.handshakeSentAt = readClocks()
 			this.armHandshakeTimer(handshakeEpoch)
 			this.transport.send(handshake)
 		} catch (err) {
@@ -1467,6 +1493,7 @@ export class SyncEngine {
 		}
 		this.clearAdoptionRetryTimer()
 		this.clearHandshakeTimer()
+		this.clearRemeasureTimer()
 		this.clearDeviceStatusTimer()
 	}
 
@@ -1652,6 +1679,10 @@ export class SyncEngine {
 				this.trackOwnOperation(op, true)
 			})
 			await this.refreshPendingCount()
+		} catch (error) {
+			// The app closed its store while this write was being queued. It is in the
+			// operation log, from which the next start fills the queue again.
+			if (!this.destroyed) throw error
 		} finally {
 			const left = (this.pushingRecords.get(recordKey) ?? 1) - 1
 			if (left > 0) this.pushingRecords.set(recordKey, left)
@@ -1856,10 +1887,40 @@ export class SyncEngine {
 		return this.store.getClockReferenceOffset?.() ?? this.clockSkewMs
 	}
 
+	/**
+	 * The server passed on an operation that looks far in the future. It accepts none, so the
+	 * likelier fault is this session's measurement: the server's clock, or this device's, has
+	 * been set since. A new handshake measures again, and replays the quarantine if that
+	 * changed anything. At once the first time, then ever more rarely while the measurement
+	 * stays the same: the clock at fault may be put right at any time, and an operation that
+	 * really is from the future (an old server stored it) must not restart sync for ever.
+	 */
+	private remeasureClock(): void {
+		if (this.clockSkewMs === null || this.remeasureTimer !== null) return
+		const delay =
+			this.remeasures === 0
+				? 0
+				: Math.min(REMEASURE_INITIAL_MS * 2 ** (this.remeasures - 1), REMEASURE_MAX_MS)
+		this.remeasures++
+		this.remeasureTimer = setTimeout(() => {
+			this.remeasureTimer = null
+			if (this.state !== 'syncing' && this.state !== 'streaming') return
+			void this.reconnect().catch(() => {
+				// The app's retry policy sees the failed attempt (onAttemptSettled).
+			})
+		}, delay)
+	}
+
+	private clearRemeasureTimer(): void {
+		if (this.remeasureTimer === null) return
+		clearTimeout(this.remeasureTimer)
+		this.remeasureTimer = null
+	}
+
 	/** Whether the person should be told to set this device's clock, and which way it is off. */
 	private clockWarning(): 'fast' | 'slow' | null {
 		const skew = this.currentClockSkew()
-		if (skew === null) return null
+		if (skew === null || this.serverClockBehind) return null
 		if (skew < -FAST_CLOCK_MS) return 'fast'
 		return skew > SLOW_CLOCK_MS ? 'slow' : null
 	}
@@ -2971,15 +3032,21 @@ export class SyncEngine {
 	 * this device stamped in the future and nothing waits for a person to set the clock. Only
 	 * a store that can do neither pauses sync, until a later handshake measures a right clock.
 	 */
-	private evaluateClockSkew(serverTime: number): KoraEvent & { type: 'sync:clock-skew' } {
-		const skewMs = this.measureClockSkew(serverTime)
+	private evaluateClockSkew(
+		serverTime: number,
+		receivedAt: ClockReading,
+	): KoraEvent & { type: 'sync:clock-skew' } {
+		const skewMs = this.measureClockSkew(serverTime, receivedAt)
+		if (Math.abs(skewMs - (this.clockSkewMs ?? skewMs)) > SKEW_NOISE_MS) this.remeasures = 0
 		this.clockSkewMs = skewMs
-		this.store.setClockReferenceOffset?.(skewMs)
-		// The replica's clock validates the staged stream: it needs the offset the live clock gets.
-		this.staging?.replica.setClockReferenceOffset?.(skewMs)
+		if (!this.serverClockBehind) {
+			this.store.setClockReferenceOffset?.(skewMs)
+			// The replica's clock validates the staged stream: it needs the live clock's offset.
+			this.staging?.replica.setClockReferenceOffset?.(skewMs)
+		}
 		let severity: 'info' | 'slow-warning' | 'fast-corrected' | 'fast-blocked' = 'info'
 		if (skewMs < -FAST_CLOCK_MS) {
-			severity = this.correctsClock() ? 'fast-corrected' : 'fast-blocked'
+			severity = this.correctsClock() && !this.serverClockBehind ? 'fast-corrected' : 'fast-blocked'
 		} else if (skewMs > SLOW_CLOCK_MS) {
 			severity = 'slow-warning'
 		}
@@ -3005,17 +3072,34 @@ export class SyncEngine {
 	}
 
 	/**
+	 * The server holds operations its clock would refuse today, so that clock stepped back
+	 * since. Following it would stamp this device's work before the values it replaces, and
+	 * last-write-wins would drop it: sync waits until the server's clock is right instead.
+	 */
+	private async isServerClockBehind(serverTime: number, held: VersionVector): Promise<boolean> {
+		const limit = serverTime + SERVER_FUTURE_TOLERANCE_MS
+		// Nothing in the database is stamped later than its clock stands.
+		if ((this.store.getClockWallTime?.() ?? 0) <= limit) return false
+		return (await this.store.serverHoldsStampAfter?.(held, limit)) ?? false
+	}
+
+	/**
 	 * serverTime - localTime, without counting the network's delay as skew: the server read
 	 * its clock some time between this device sending the handshake and receiving the answer.
 	 * A clock that agrees with some moment in between is right (0); outside it, the distance
 	 * to the nearer end is how wrong it certainly is.
 	 */
-	private measureClockSkew(serverTime: number): number {
-		const receivedAt = Date.now()
-		// A clock set back in between says nothing about the delay.
-		const sentAt = Math.min(this.handshakeSentAt ?? receivedAt, receivedAt)
-		if (serverTime < sentAt) return serverTime - sentAt
-		if (serverTime > receivedAt) return serverTime - receivedAt
+	private measureClockSkew(serverTime: number, received: ClockReading): number {
+		const sent = this.handshakeSentAt ?? received
+		// By the monotonic clock where there is one: the wall clock may have been set in
+		// between, and its distance would then be taken for the network's delay.
+		const delay =
+			sent.monotonic !== null && received.monotonic !== null
+				? received.monotonic - sent.monotonic
+				: received.wall - sent.wall
+		const sentAt = received.wall - Math.max(0, delay)
+		if (serverTime < sentAt) return Math.round(serverTime - sentAt)
+		if (serverTime > received.wall) return serverTime - received.wall
 		return 0
 	}
 
@@ -3024,6 +3108,7 @@ export class SyncEngine {
 		// processed ends it, and nothing of it may run after that.
 		const responseEpoch = this.sessionEpoch
 		if (this.state !== 'handshaking') return
+		const receivedAt = readClocks()
 
 		this.blobStorageEnabled = msg.blobStorageEnabled === true
 		this.blobPossessionProof = msg.blobPossessionProof === true
@@ -3033,7 +3118,12 @@ export class SyncEngine {
 		this.clearDeviceStatusTimer()
 
 		if (typeof msg.serverTime === 'number') {
-			const skew = this.evaluateClockSkew(msg.serverTime)
+			this.serverClockBehind = await this.isServerClockBehind(
+				msg.serverTime,
+				wireToVersionVector(msg.versionVector),
+			)
+			if (!this.stillHandshaking(responseEpoch)) return
+			const skew = this.evaluateClockSkew(msg.serverTime, receivedAt)
 			if (this.clockBlocked) {
 				this.metricsCollector.updateStatus('error')
 				this.transitionTo('error')
@@ -3042,6 +3132,20 @@ export class SyncEngine {
 				return
 			}
 			this.emitter?.emit(skew)
+			const held = (await this.getQuarantinedOperations()).some(
+				(entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT,
+			)
+			if (!this.stillHandshaking(responseEpoch)) return
+			if (held) {
+				// They were judged by an earlier measurement, which a clock set since made wrong.
+				await this.replayQuarantine()
+				if (!this.stillHandshaking(responseEpoch)) return
+				const still = await this.getQuarantinedOperations()
+				if (!this.stillHandshaking(responseEpoch)) return
+				if (still.some((entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT)) {
+					this.remeasureClock()
+				}
+			}
 		}
 
 		if (msg.accepted) {
@@ -3861,7 +3965,7 @@ export class SyncEngine {
 		// Optional store capability — hand-rolled SyncStore implementations
 		// without it silently keep the old (blocked-until-time-catches-up) behavior.
 		const rebase = this.store.rebaseUnsyncedOperations?.bind(this.store)
-		if (!rebase) return
+		if (!rebase || this.serverClockBehind) return
 
 		// Mirror the server's ingest tolerance: ops within +60s of server time
 		// would be accepted as-is, so rewriting them would churn ids for nothing.
@@ -5407,6 +5511,7 @@ export class SyncEngine {
 		// it once warm; this check covers a cold clock and does not depend on the store.
 		const reference = Date.now() + (this.currentClockSkew() ?? 0)
 		if (op.timestamp.wallTime > reference + MAX_REMOTE_FUTURE_MS) {
+			this.remeasureClock()
 			return quarantine(
 				op,
 				QUARANTINE_CODES.REMOTE_CLOCK_DRIFT,

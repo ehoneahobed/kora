@@ -3,7 +3,7 @@
  * real server, compared with a small model that knows nothing of clocks:
  *
  * - every write reaches the server and every device, and nothing stays pending, although no
- *   clock is ever put right for it;
+ *   device's clock is ever put right for it;
  * - a field only one device writes ends with the last value that device wrote;
  * - a shared field never ends with a value somebody had seen and replaced;
  * - the devices come back by themselves, and never try faster than their backoff allows.
@@ -224,8 +224,9 @@ async function history(seed: number): Promise<void> {
 	let next = 1
 
 	const settle = async (why: string): Promise<void> => {
+		SERVER_WORLD.offset = 0
 		for (const device of devices) device.line.up = true
-		const until = realNow() + 8000
+		const until = realNow() + 20_000
 		const rows = async (device: Device): Promise<string> =>
 			JSON.stringify(
 				(await device.items((items) => items.where({}).exec()))
@@ -288,7 +289,22 @@ async function history(seed: number): Promise<void> {
 					await Promise.allSettled(calls)
 				})
 				log.push(`${device.index} disconnect and connect`)
-			} else if (action < 0.95) {
+			} else if (action < 0.92) {
+				// The server's own clock steps back (until the devices settle): they must not
+				// take themselves for fast and stamp their work before what it replaces.
+				// As at a server restart: nobody is connected, no operation is half checked.
+				const lines = devices.map((each) => each.line.up)
+				for (const each of devices) {
+					each.line.up = false
+					each.line.cut()
+				}
+				await new Promise((resolve) => setTimeout(resolve, 20))
+				SERVER_WORLD.offset = -Math.round(random() * DAY)
+				devices.forEach((each, i) => {
+					each.line.up = lines[i] as boolean
+				})
+				log.push(`server clock ${SERVER_WORLD.offset}`)
+			} else if (action < 0.96) {
 				await new Promise((resolve) => setTimeout(resolve, pick(40)))
 			} else {
 				log.push('settle')
@@ -321,6 +337,7 @@ async function history(seed: number): Promise<void> {
 		for (const device of devices) {
 			await device.close().catch(() => undefined)
 		}
+		SERVER_WORLD.offset = 0
 		await world.run(SERVER_WORLD, () => server.stop())
 		rmSync(dir, { recursive: true, force: true })
 	}

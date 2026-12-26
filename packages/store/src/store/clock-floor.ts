@@ -1,4 +1,4 @@
-import type { HLCTimestamp, SchemaDefinition } from '@korajs/core'
+import type { HLCTimestamp, SchemaDefinition, VersionVector } from '@korajs/core'
 import { HybridLogicalClock, quoteIdent } from '@korajs/core'
 import { COMPACTION_BASELINE_META_KEY } from '../compaction/types'
 import type { StorageAdapter, Transaction } from '../types'
@@ -177,6 +177,45 @@ export async function loadClockFloor(
 		])
 	}
 	return newest
+}
+
+/**
+ * Whether the server already holds an operation stamped after `wallTime`: one its version
+ * vector covers, or one compacted away here (only acknowledged operations are). Every row
+ * later than that is read, so ask only when the clock stands beyond it.
+ *
+ * @param db - The database
+ * @param schema - The schema whose collections are read
+ * @param serverVector - What the server holds, by node
+ * @param wallTime - The latest stamp the server's clock would accept
+ */
+export async function serverHoldsStampAfter(
+	db: Pick<StorageAdapter, 'query'>,
+	schema: SchemaDefinition,
+	serverVector: VersionVector,
+	wallTime: number,
+): Promise<boolean> {
+	const from = HybridLogicalClock.serialize({ wallTime: wallTime + 1, logical: 0, nodeId: '' })
+	for (const collection of Object.keys(schema.collections)) {
+		const operations = await db.query<{
+			node_id: string
+			sequence_number: number
+			timestamp: string
+		}>(
+			`SELECT node_id, sequence_number, timestamp FROM ${quoteIdent(`_kora_ops_${collection}`)} WHERE timestamp >= ?`,
+			[from],
+		)
+		if (operations.some((op) => op.sequence_number <= (serverVector.get(op.node_id) ?? 0))) {
+			return true
+		}
+		const logged = new Set(operations.map((op) => op.timestamp))
+		const versions = await db.query<{ version: string }>(
+			`SELECT _version AS version FROM ${quoteIdent(collection)} WHERE _version >= ?`,
+			[from],
+		)
+		if (versions.some((row) => !logged.has(row.version))) return true
+	}
+	return false
 }
 
 function parseScan(value: string | undefined): ScanRecord {
