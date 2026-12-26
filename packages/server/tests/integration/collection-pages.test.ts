@@ -159,6 +159,10 @@ for (const kind of deliveryStoreKinds()) {
 					held: { items: { shop: 'z' } },
 					current: { items: {} },
 					collections: ['items', 'items', 'unknown'],
+					base: 0,
+					through: 0,
+					scopeOutside: () => null,
+					inView: () => true,
 					maxBytes: 250,
 					entryFor: async (_collection, row) =>
 						({

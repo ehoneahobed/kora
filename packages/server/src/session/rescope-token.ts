@@ -93,6 +93,8 @@ export interface RescopePlanInputs {
 	readonly userId: string | null
 	readonly historyEpoch: string | null
 	readonly schemaVersion: number
+	/** The collections in the order they are walked: a cursor means nothing in another one. */
+	readonly order: readonly string[]
 	readonly base: number
 	readonly through: number
 	readonly full: boolean
@@ -130,6 +132,7 @@ export function rescopeDigest(inputs: RescopePlanInputs): string {
 				inputs.userId,
 				inputs.historyEpoch,
 				inputs.schemaVersion,
+				inputs.order,
 				inputs.base,
 				inputs.through,
 				inputs.full,

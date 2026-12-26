@@ -36,10 +36,25 @@ const STORE = process.env.KORA_CONVERGENCE_STORE ?? 'memory'
 const ONE_SEED =
 	process.env.KORA_CONVERGENCE_SEED !== undefined && !process.env.KORA_CONVERGENCE_RUNS
 
-/** The rules, in the forms a deploy switches between. */
-function makeSchema(commentsRole: 'view' | 'edit'): SchemaDefinition {
+/**
+ * The rules, in the forms a deploy switches between. With `related` the collections name each
+ * other's records, and a device's database refuses a record that names one it does not have.
+ */
+function makeSchema(commentsRole: 'view' | 'edit', related: boolean): SchemaDefinition {
+	const names = (from: string, field: string, to: string) =>
+		({ from, field, to, type: 'many-to-one', onDelete: 'no-action' }) as const
 	return defineSchema({
 		version: 1,
+		...(related
+			? {
+					relations: {
+						commentDocument: names('comments', 'documentId', 'documents'),
+						commentReply: names('comments', 'replyTo', 'comments'),
+						commentLabel: names('comments', 'labelId', 'labels'),
+						draftDocument: names('drafts', 'documentId', 'documents'),
+					},
+				}
+			: {}),
 		access: {
 			memberships: 'members',
 			roles: ['view', 'edit', 'manage'],
@@ -60,7 +75,12 @@ function makeSchema(commentsRole: 'view' | 'edit'): SchemaDefinition {
 				},
 			},
 			comments: {
-				fields: { documentId: t.string(), body: t.string() },
+				fields: {
+					documentId: t.string(),
+					body: t.string(),
+					replyTo: t.string().optional(),
+					labelId: t.string().optional(),
+				},
 				access: {
 					read: member('documentId', commentsRole, { group: 'documents' }),
 					create: member('documentId', 'view', { group: 'documents' }),
@@ -76,6 +96,8 @@ function makeSchema(commentsRole: 'view' | 'edit'): SchemaDefinition {
 					update: anyone({ writes: true }),
 				},
 			},
+			// No access rules: it comes with the ordinary stream, after the pages.
+			labels: { fields: { name: t.string() } },
 		},
 	})
 }
@@ -134,6 +156,8 @@ async function until(done: () => boolean, what: string, ms = 10_000): Promise<vo
 	}
 }
 
+const LEFT_OUT = 'rescope.records_left_out'
+
 let pgSchemas = 0
 /** Run one statement on the Postgres test database. */
 async function administer(statement: string): Promise<void> {
@@ -177,19 +201,22 @@ async function openStore(): Promise<ServerStore> {
 
 class World {
 	readonly devices: Device[] = []
-	schema = makeSchema('view')
+	schema: SchemaDefinition
 	commentsRole: Role = 'view'
 	server: KoraSyncServer
 	/** What went wrong on the way. */
 	readonly faults: string[] = []
 	pages = 0
-	resumes = 0
+	/** What the server says it kept back. */
+	readonly leftOut: { count?: number; details?: Record<string, unknown> }[] = []
 
 	constructor(
 		readonly client: ClientPackages,
 		readonly store: ServerStore,
 		readonly settings: { deliveryBatchBytes: number; batchSize: number },
+		readonly related: boolean,
 	) {
+		this.schema = makeSchema('view', related)
 		this.server = this.serve()
 	}
 
@@ -202,7 +229,7 @@ class World {
 			deliveryPollIntervalMs: 20,
 			fullDownloads: { maxConcurrent: 2 },
 			maxOpsPerMinute: 1_000_000,
-			logger: { log: () => {} },
+			logger: { log: (entry) => void (entry.event === LEFT_OUT && this.leftOut.push(entry)) },
 			...this.settings,
 		})
 	}
@@ -213,7 +240,7 @@ class World {
 		await this.server.stop()
 		if (commentsRole !== this.commentsRole) {
 			this.commentsRole = commentsRole
-			this.schema = makeSchema(commentsRole as 'view' | 'edit')
+			this.schema = makeSchema(commentsRole as 'view' | 'edit', this.related)
 			await this.store.setSchema(this.schema)
 		}
 		this.server = this.serve()
@@ -385,10 +412,13 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 	const next = random(seed)
 	const int = (n: number): number => Math.floor(next() * n)
 	const pick = <T>(list: readonly T[]): T | undefined => list[int(list.length)]
-	const world = new World(client, await openStore(), {
-		deliveryBatchBytes: 700 + int(6_000),
-		batchSize: 2 + int(40),
-	})
+	const related = seed % 2 === 0
+	const world = new World(
+		client,
+		await openStore(),
+		{ deliveryBatchBytes: 700 + int(6_000), batchSize: 2 + int(40) },
+		related,
+	)
 	const log: string[] = []
 	const users = ['bob', 'cat']
 	const own: { device: Device; collection: string; id: string }[] = []
@@ -407,11 +437,32 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				.apply({ type, collection, recordId, ...(data ? { data } : {}) })
 		}
 		const documents = ['d1', 'd2', 'd3', 'd4']
+		/** Ids in no order, so that a record may come before or after the one it names. */
+		const newId = (kind: string): string => `${kind}${int(1_000_000)}-${++made}`
+		const newComment = async (documentId: string): Promise<void> => {
+			const names: Record<string, string> = {}
+			if (related && next() < 0.5) {
+				const other = pick(
+					(await world.rows('comments')).filter((row) => row.documentId === documentId),
+				)
+				if (other) names.replyTo = other.id
+			}
+			if (related && next() < 0.4) {
+				names.labelId = newId('l')
+				await apply('insert', 'labels', names.labelId, { name: text() })
+			}
+			await apply('insert', 'comments', newId('c'), { documentId, body: text(), ...names })
+		}
+		/** Whether taking `id` out of its document leaves no record naming one that is not there. */
+		const free = async (id: string): Promise<boolean> =>
+			(await world.rows('comments')).every(
+				(row) => row.replyTo !== id && (row.id !== id || !row.replyTo),
+			)
 		const group = (id: string): ['documents', string] => ['documents', id]
 		for (const id of documents) {
 			await apply('insert', 'documents', id, { title: text(), ownerId: 'ann' })
 			for (let i = int(14); i > 0; i--) {
-				await apply('insert', 'comments', `c${++made}`, { documentId: id, body: text() })
+				await newComment(id)
 			}
 			for (let i = int(5); i > 0; i--) {
 				await apply('insert', 'drafts', `s${++made}`, { documentId: id, body: text() })
@@ -455,7 +506,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				await world.server.access.revoke({ userId: user, group: group(document) })
 			} else if (dice < 0.65) {
 				log.push(`new comment in ${document}`)
-				await apply('insert', 'comments', `c${++made}`, { documentId: document, body: text() })
+				await newComment(document)
 			} else if (dice < 0.86) {
 				const collection = pick(['comments', 'comments', 'drafts']) ?? 'comments'
 				const row = pick(await world.rows(collection))
@@ -463,6 +514,8 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				if (dice < 0.72) {
 					log.push(`edit ${row.id}`)
 					await apply('update', collection, row.id, { body: text() })
+				} else if (!(await free(row.id))) {
+					return
 				} else if (dice < 0.8) {
 					log.push(`move ${row.id} to ${document}`)
 					await apply('update', collection, row.id, { documentId: document })
@@ -480,6 +533,20 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			} else if (dice < 0.92) {
 				const exists = (await world.rows('documents')).some((row) => row.id === document)
 				log.push(`${exists ? 'delete' : 'restore'} ${document}`)
+				if (exists && related) {
+					// Nothing may name a document that is gone: a new device could not store it.
+					for (;;) {
+						const inside = (await world.rows('comments')).filter((r) => r.documentId === document)
+						if (inside.length === 0) break
+						for (const row of inside) {
+							if (inside.every((r) => r.replyTo !== row.id))
+								await apply('delete', 'comments', row.id)
+						}
+					}
+					for (const row of await world.rows('drafts')) {
+						if (row.documentId === document) await apply('delete', 'drafts', row.id)
+					}
+				}
 				await apply(
 					exists ? 'delete' : 'update',
 					'documents',
@@ -587,4 +654,118 @@ describe('paged downloads converge', () => {
 		},
 		Math.max(120_000, RUNS * 5_000),
 	)
+})
+
+describe('a download whose records name each other', () => {
+	/** A document of bob's or of ann's with labels and comments, in pages of a few records. */
+	async function world(owner: string): Promise<{
+		world: World
+		apply: (
+			type: 'insert' | 'delete',
+			name: string,
+			data?: Record<string, unknown>,
+		) => Promise<void>
+		join: () => Promise<Device>
+	}> {
+		const made = new World(
+			await clientPackages(),
+			await openStore(),
+			{ deliveryBatchBytes: 1_500, batchSize: 50 },
+			true,
+		)
+		await made.store.setSchema(made.schema)
+		const apply = async (
+			type: 'insert' | 'delete',
+			name: string,
+			data?: Record<string, unknown>,
+		): Promise<void> => {
+			const [collection = '', recordId = ''] = name.split('/')
+			await made.server
+				.getKoraContext()
+				.apply({ type, collection, recordId, ...(data ? { data } : {}) })
+		}
+		await apply('insert', 'documents/d1', { title: 'one', ownerId: owner })
+		return {
+			world: made,
+			apply,
+			join: async () => {
+				const device = new Device(made, 'bob', `bob-${made.devices.length}`)
+				await device.open()
+				made.devices.push(device)
+				await device.catchUp()
+				return device
+			},
+		}
+	}
+	const comment = (data: Record<string, unknown> = {}): Record<string, unknown> => ({
+		documentId: 'd1',
+		body: 'x'.repeat(200),
+		...data,
+	})
+	const ids = async (device: Device): Promise<string[]> =>
+		(await device.rows('comments')).map((row) => row.id).sort()
+
+	test('a chain longer than a page, stored last parent first', async () => {
+		const { world: made, apply, join } = await world('bob')
+		// c30 is the first of the chain and the last in the store's order.
+		for (let i = 30; i > 9; i--) {
+			await apply('insert', `comments/c${i}`, comment(i < 30 ? { replyTo: `c${i + 1}` } : {}))
+		}
+		const device = await join()
+		expect(await ids(device)).toHaveLength(21)
+		expect(made.pages).toBeGreaterThan(5)
+		expect(made.leftOut).toEqual([])
+		await made.close()
+	}, 60_000)
+
+	test('a parent without access rules goes ahead of the pages', async () => {
+		const { world: made, apply, join } = await world('ann')
+		for (let i = 10; i < 30; i++) {
+			await apply('insert', `labels/l${i}`, { name: 'a label' })
+			await apply('insert', `comments/c${i}`, comment({ labelId: `l${i}` }))
+		}
+		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+		const device = await join()
+		expect(await ids(device)).toHaveLength(20)
+		await made.close()
+	}, 60_000)
+
+	test('a record that names a deleted one does not hold up the rest', async () => {
+		const { world: made, apply, join } = await world('ann')
+		await apply('insert', 'labels/gone', { name: 'a label' })
+		await apply('insert', 'comments/c10', comment({ labelId: 'gone' }))
+		await apply('insert', 'comments/c11', comment({ replyTo: 'c10' }))
+		for (let i = 12; i < 30; i++) await apply('insert', `comments/c${i}`, comment())
+		await apply('delete', 'labels/gone')
+		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+		const device = await join()
+		// Written before bob joined, so their history is not his, and the label cannot be sent.
+		expect(await ids(device)).toEqual(Array.from({ length: 18 }, (_, i) => `c${i + 12}`))
+		expect(made.leftOut.flatMap((entry) => entry.details?.records)).toEqual([
+			'comments/c10',
+			'comments/c11',
+		])
+		await made.close()
+	}, 60_000)
+
+	test('it is sent to a device that may still hold what it names, and left out if not', async () => {
+		const { world: made, apply, join } = await world('ann')
+		await apply('insert', 'labels/old', { name: 'a label' })
+		const before = await join()
+		await before.disconnect()
+		await apply('insert', 'labels/new', { name: 'a label' })
+		await apply('insert', 'comments/c10', comment({ labelId: 'old' }))
+		await apply('insert', 'comments/c11', comment({ labelId: 'new' }))
+		for (let i = 12; i < 30; i++) await apply('insert', `comments/c${i}`, comment())
+		await apply('delete', 'labels/old')
+		await apply('delete', 'labels/new')
+		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+		await before.catchUp()
+		// The first page with such records fails as a whole on the device's side.
+		const held = await ids(before)
+		expect(held.filter((id) => id > 'c11')).toHaveLength(18)
+		expect(held).not.toContain('c11')
+		expect(made.leftOut).not.toEqual([])
+		await made.close()
+	}, 60_000)
 })

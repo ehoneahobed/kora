@@ -189,6 +189,7 @@ import {
 import { isOperationTimestampValid } from './operation-validation'
 import { cutPreviousData, rebaseRetractions } from './payload-gate'
 import { type RescopeEntry, RescopePager } from './rescope-pager'
+import { parentsFirst } from './rescope-parents'
 import {
 	type RescopeCursor,
 	type RescopeProgress,
@@ -261,6 +262,8 @@ const FIRST_SCAN_OPERATIONS = 100
 const SCAN_BATCHES = 4
 /** Shortest wait before a download page that was not acknowledged is sent again. */
 const PAGE_RESEND_MS = 5_000
+/** Resends of a page with records the device may be unable to store, before it goes without them. */
+const UNSURE_PAGE_RESENDS = 1
 /** A download that waits this long for its device gives up its turn while others wait. */
 const PAGE_TURN_STALL_MS = 10_000
 /** Longest wait for a client to store what precedes a unit that has to go out in pages. */
@@ -932,6 +935,8 @@ export class ClientSession {
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
 	private pageInFlight: { readonly messageId: string; readonly acked: () => void } | null = null
+	/** The last page went unanswered for as long as it was to be tried (`deliverPage`). */
+	private pageRefused = false
 	/** Pages sent in this session: their acknowledgments say nothing about the watermark. */
 	private readonly pageMessageIds = new Set<string>()
 	/**
@@ -4106,16 +4111,30 @@ export class ClientSession {
 		basis: Pick<RescopeBasis, 'held' | 'current'>,
 		formerAccess: readonly string[],
 		triggerId: string,
+		positions: { base: number; through: number },
 	): RescopePager | null {
 		const schema = this.store.getSchema()
 		if (!schema) return null
 		const subsets = this.syncQuerySubsets
+		const inView = (collection: string, row: MaterializedRecord): boolean =>
+			subsets.length === 0 ||
+			operationMatchesQuerySubsets(
+				{ collection, recordId: row.id, data: null, previousData: null } as Operation,
+				subsets,
+				row,
+			)
 		return new RescopePager({
 			store: this.store,
 			schema,
 			held: basis.held,
 			current: basis.current,
 			collections: [...Object.keys(access.collections), ...formerAccess],
+			...positions,
+			inView,
+			scopeOutside: (collection) =>
+				Object.prototype.hasOwnProperty.call(access.collections, collection)
+					? null
+					: this.sessionDownlinkScope(collection),
 			maxBytes: this.deliveryBatchBytes,
 			entryFor: async (collection, row, foldState): Promise<RescopeEntry | null> => {
 				const entry = await this.scopeEntryForRecord(
@@ -4127,7 +4146,7 @@ export class ClientSession {
 				)
 				if (!entry) return null
 				// The client's query view narrows what it is sent, entries included.
-				if (subsets.length > 0 && !operationMatchesQuerySubsets(entry, subsets, row)) return null
+				if (!inView(collection, row)) return null
 				return { operation: entry, ...this.encodeForWire(entry) }
 			},
 		})
@@ -4248,6 +4267,7 @@ export class ClientSession {
 			basis,
 			formerAccess,
 			`kora:rescope:${base}:${through}:${this.accessPrincipal.userId ?? 'anonymous'}`,
+			{ base, through },
 		)
 		if (!pager) return []
 		const resumed = progress !== null && !caughtUp && progress.cursor !== 'done' ? progress : null
@@ -4313,12 +4333,14 @@ export class ClientSession {
 		through: number,
 		full: boolean,
 	): string {
+		const schema = this.store.getSchema()
 		return rescopeDigest({
 			rulesKey,
 			viewKey: this.deliveryViewKey(),
 			userId: this.accessPrincipal.userId,
 			historyEpoch: this.historyEpoch,
 			schemaVersion: this.schemaVersion,
+			order: schema ? parentsFirst(schema, Object.keys(schema.collections)) : [],
 			base,
 			through,
 			full,
@@ -4378,23 +4400,57 @@ export class ClientSession {
 				)
 				if (this.isClosed()) return false
 			}
+			// Whether records that may name one the device lacks are left out too: once it failed to
+			// store a page that has some.
+			let onlySure = false
 			for (;;) {
 				const page = await pager.page(cursor)
 				// After the page was read, so nothing goes out that a change made since took away.
 				if (!(await this.rescopePlanStands(plan))) return false
+				const storable = page.entries.filter(
+					({ broken }) => !broken || (broken === 'unsure' && !onlySure),
+				)
 				turn = await this.deliverPage(
-					rescopeItems(watermark, null, page.entries),
+					rescopeItems(watermark, null, storable),
 					encodeRescopeProgress({ ...plan, cursor: page.next ?? 'done' }),
 					watermark,
 					turn,
+					storable.some(({ broken }) => broken) ? UNSURE_PAGE_RESENDS : undefined,
 				)
 				if (this.isClosed()) return false
+				if (this.pageRefused) {
+					onlySure = true
+					continue
+				}
+				this.reportLeftOut(page.entries.filter((entry) => !storable.includes(entry)))
 				if (page.next === null) return true
 				cursor = page.next
 			}
 		} finally {
 			turn?.release()
 		}
+	}
+
+	/**
+	 * Records left out of a download because one they name is deleted or not the device's to
+	 * read: its database would refuse them, and it would never get past the page. They still
+	 * come with the ordinary stream when the device may see their history.
+	 */
+	private reportLeftOut(entries: readonly RescopeEntry[]): void {
+		if (entries.length === 0) return
+		this.logger?.log({
+			timestamp: Date.now(),
+			level: 'warn',
+			event: 'rescope.records_left_out',
+			sessionId: this.sessionId,
+			count: entries.length,
+			details: {
+				reason: 'They name a record that is deleted or that this user may not read.',
+				records: entries
+					.slice(0, 10)
+					.map(({ operation }) => `${operation.collection}/${operation.recordId}`),
+			},
+		})
 	}
 
 	/**
@@ -4423,7 +4479,8 @@ export class ClientSession {
 	 * Send one page and wait until the client stored it. A page that gets no answer is sent again
 	 * with growing pauses: the client may be unable to store it, or a relay may have lost it. A
 	 * client that takes long gives its turn to the next one waiting, and takes a new one before
-	 * its next page.
+	 * its next page. With `giveUpAfter`, that many resends without an answer end the wait, and
+	 * {@link pageRefused} says so.
 	 *
 	 * @returns The turn held afterwards
 	 */
@@ -4432,8 +4489,10 @@ export class ClientSession {
 		progressKey: string,
 		watermark: number,
 		held: DownloadTurn | null,
+		giveUpAfter?: number,
 	): Promise<DownloadTurn | null> {
 		let turn = held
+		this.pageRefused = false
 		let answered = false
 		let answer = (): void => {}
 		const acked = new Promise<void>((resolve) => {
@@ -4477,6 +4536,10 @@ export class ClientSession {
 			// Still on its way out of a slow socket: not lost.
 			if (this.transportBufferedAmount() > 0) sentAt = now
 			if (now - sentAt < resendAfterMs || message === null) continue
+			if (giveUpAfter !== undefined && resends >= giveUpAfter) {
+				this.pageRefused = true
+				break
+			}
 			sentAt = now
 			resendAfterMs = Math.min(resendAfterMs * 2, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
 			resends += 1
@@ -4495,7 +4558,7 @@ export class ClientSession {
 		this.pageInFlight = null
 		this.ended.signal.removeEventListener('abort', answer)
 		if (this.isClosed()) return turn
-		this.clientAccessRulesKey = progressKey
+		if (!this.pageRefused) this.clientAccessRulesKey = progressKey
 		if (turn === null && this.downloadTurns !== null) turn = await this.takeDownloadTurn()
 		return turn
 	}
@@ -6705,7 +6768,11 @@ export class ClientSession {
 			// Read before the entries are built: every operation at or below it is reflected in
 			// the rows the entries carry.
 			const throughSeq = await this.store.getMaxDeliverySequence()
-			const page = await this.rescopePager(access, basis, [], triggerId)?.page(null)
+			const page = await this.rescopePager(access, basis, [], triggerId, {
+				// The operation at `seq` comes with the unit, not before it.
+				base: seq - 1,
+				through: throughSeq,
+			})?.page(null)
 			if (page && page.next !== null) {
 				run.pagedUnitAt = seq
 				return []
