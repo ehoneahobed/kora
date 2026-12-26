@@ -201,6 +201,7 @@ import {
 	ensureUnappliedTable,
 	loadAcceptedDownlinkScope,
 	loadOwnAckedThrough,
+	loadOwnSharedThrough,
 	loadUnappliedOperations,
 	removeUnappliedOperations,
 	saveAcceptedDownlinkScope,
@@ -4044,6 +4045,15 @@ export class Store implements OperationLog {
 	async loadOwnAckedThrough(nodeId: string): Promise<number | null> {
 		this.ensureOpen()
 		return loadOwnAckedThrough(this.adapter, nodeId)
+	}
+
+	/**
+	 * How far a node's operations were ever acknowledged. Unlike the prefix this never goes back:
+	 * other devices may hold those operations, so they are never given another id.
+	 */
+	async loadOwnSharedThrough(nodeId: string): Promise<number> {
+		this.ensureOpen()
+		return loadOwnSharedThrough(this.adapter, nodeId)
 	}
 
 	/** Persist the contiguous acknowledged own-operation prefix for a node id. */

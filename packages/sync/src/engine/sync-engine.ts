@@ -3931,17 +3931,20 @@ export class SyncEngine {
 		// them twice (an increment counted twice; RT-92). They are not re-authored, and the
 		// refused node's prefix moves up to that entry so they no longer count as unsynced.
 		const ackedFloor = Math.max(this.ownAckedThrough, this.lastAckedServerVector.get(nodeId) ?? 0)
+		// Acknowledged once, by a server that has since lost them: other devices may hold them.
+		const shared = (await this.syncState?.loadOwnSharedThrough?.(nodeId)) ?? 0
+		const mayBeStored = (op: Operation): boolean =>
+			this.outboundQueue.wasSent(op.id) ||
+			(op.sequenceNumber > ackedFloor && op.sequenceNumber <= shared)
 		const unsent = this.outboundQueue
 			.getAll()
-			.filter((op) => op.nodeId === nodeId && !this.outboundQueue.wasSent(op.id))
+			.filter((op) => op.nodeId === nodeId && !mayBeStored(op))
 		const queuedIds = unsent.filter((op) => op.sequenceNumber > ackedFloor).map((op) => op.id)
 		const acknowledgedIds = unsent
 			.filter((op) => op.sequenceNumber <= ackedFloor)
 			.map((op) => op.id)
 		const ids = new Set(queuedIds)
-		let staying = this.outboundQueue.countMatching(
-			(op) => op.nodeId === nodeId && this.outboundQueue.wasSent(op.id),
-		)
+		let staying = this.outboundQueue.countMatching((op) => op.nodeId === nodeId && mayBeStored(op))
 		// Own operations above the acknowledged prefix that were never read into the
 		// queue (the unscanned tail) are unsynced too.
 		const localSeq = this.store.getVersionVector().get(nodeId) ?? 0
@@ -3957,7 +3960,7 @@ export class SyncEngine {
 			const terminal = await this.findTerminalRejections(candidates.map((op) => op.id))
 			for (const op of candidates) {
 				if (terminal.has(op.id)) continue
-				if (this.outboundQueue.wasSent(op.id)) staying++
+				if (mayBeStored(op)) staying++
 				else ids.add(op.id)
 			}
 		}
@@ -7935,7 +7938,12 @@ export class SyncEngine {
 		try {
 			const before = await this.countUnsyncedOfNode(probe.nodeId)
 			const stored = new Set(answer.stored)
-			const missing = probe.operations.filter((op) => !stored.has(op.id))
+			// One the server acknowledged and has lost since keeps its id: other devices may hold it,
+			// and would apply a copy twice. The history recovery sends those back as they are.
+			const shared = (await this.syncState?.loadOwnSharedThrough?.(probe.nodeId)) ?? 0
+			const missing = probe.operations.filter(
+				(op) => !stored.has(op.id) && op.sequenceNumber > shared,
+			)
 			const result =
 				missing.length > 0
 					? await reauthor(
@@ -7977,7 +7985,7 @@ export class SyncEngine {
 				nodeId: probe.nodeId,
 				action: 'retired-repaired',
 				operationCount: probe.operations.length,
-				storedCount: probe.operations.length - missing.length,
+				storedCount: probe.operations.filter((op) => stored.has(op.id)).length,
 				...(result ? { reauthoredUnder: result.nodeId } : {}),
 			})
 		} catch (error) {

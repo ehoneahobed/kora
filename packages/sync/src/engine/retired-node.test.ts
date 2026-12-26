@@ -236,6 +236,29 @@ describe('a retired local node', () => {
 		await engine.stop()
 	})
 
+	test('a write that a server acknowledged and then lost is never re-authored', async () => {
+		const store = fakeStore([op(1, RETIRED), op(2, RETIRED), op(3, RETIRED)])
+		const p = persistence([
+			nodeInfo(NODE, { principal: 'kofi', binding: 'fresh' }),
+			nodeInfo(RETIRED, { principal: 'kofi', binding: 'database', retired: true }),
+		])
+		// Put back from an older copy, the server has none of them: other devices may hold two.
+		p.state.loadOwnSharedThrough = async (node) => (node === RETIRED ? 2 : 0)
+		const { client, server } = createMemoryTransportPair()
+		const srv = scriptedServer(server, () => [])
+		const engine = new SyncEngine({
+			transport: client,
+			store,
+			syncState: p.state,
+			config: { url: 'ws://t', principal: async () => 'kofi' },
+		})
+		await engine.start()
+		await tick()
+		await engine.stop()
+		expect(store.reauthored).toEqual([['op-shared-browser-device-3']])
+		expect(srv.uploaded).toEqual(['re-op-shared-browser-device-3'])
+	})
+
 	test('without an answer nothing is re-authored or uploaded; the writes stay pending', async () => {
 		const store = fakeStore([op(1, RETIRED), op(2, RETIRED)])
 		const p = persistence([

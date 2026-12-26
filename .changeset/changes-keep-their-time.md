@@ -11,4 +11,6 @@ One unsent change stamped in the future used to move the whole queue to the mome
 
 The outbound queue follows the operation log in the same transaction. A device that was killed between the two (in this release's prereleases or earlier ones) repairs its queue when it opens.
 
+A write that a server acknowledged once never gets another id, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could send it a second time under a new id, and devices that held the first applied its increments twice.
+
 More than 32,766 unsent changes no longer fail with "too many SQL variables", and a queue step that fails no longer reads as synced. Includes over large result sets are read in parts for the same reason.

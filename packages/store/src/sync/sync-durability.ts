@@ -5,6 +5,8 @@ import { saveDeliveryWatermarkInTx } from './sync-state'
 
 /** `_kora_meta` key of this device's contiguous acknowledged own-operation prefix (W3). */
 export const OWN_ACKED_THROUGH_META_KEY = 'own_acked_through'
+/** `_kora_meta` key prefix, by node: see {@link loadOwnSharedThrough}. */
+const OWN_SHARED_THROUGH_META_KEY = 'own_shared_through'
 /** `_kora_meta` key of the downlink scope the sync server last accepted (SYNC-11). */
 export const ACCEPTED_DOWNLINK_SCOPE_META_KEY = 'accepted_downlink_scope'
 
@@ -177,7 +179,7 @@ function parseLegacyPrefix(value: string | undefined): { nodeId: string; sequenc
  * another node's prefix.
  */
 export async function loadOwnAckedThrough(
-	adapter: StorageAdapter,
+	adapter: Pick<StorageAdapter, 'query'>,
 	nodeId: string,
 ): Promise<number | null> {
 	const rows = await adapter.query<MetaRow>('SELECT value FROM _kora_meta WHERE key = ?', [
@@ -194,6 +196,22 @@ export async function loadOwnAckedThrough(
 	return Number.isInteger(sequence) && sequence >= 0 ? sequence : null
 }
 
+/**
+ * How far a node's operations were ever acknowledged, by any server this database synced with.
+ * The acknowledged prefix goes back when the server's database was replaced by an older copy;
+ * this never does: up to here other devices may hold the operations, so they keep their ids.
+ */
+export async function loadOwnSharedThrough(
+	db: Pick<StorageAdapter, 'query'>,
+	nodeId: string,
+): Promise<number> {
+	const rows = await db.query<MetaRow>('SELECT value FROM _kora_meta WHERE key = ?', [
+		`${OWN_SHARED_THROUGH_META_KEY}:${nodeId}`,
+	])
+	const shared = Number(rows[0]?.value ?? 0)
+	return Math.max(shared, (await loadOwnAckedThrough(db, nodeId)) ?? 0)
+}
+
 /** Persist the acknowledged own-operation prefix for a node id. */
 export async function saveOwnAckedThrough(
 	adapter: StorageAdapter,
@@ -201,6 +219,14 @@ export async function saveOwnAckedThrough(
 	sequence: number,
 ): Promise<void> {
 	await adapter.transaction(async (tx) => {
+		// Only when it goes back: until then the prefix itself says it.
+		const shared = await loadOwnSharedThrough(tx, nodeId)
+		if (shared > sequence) {
+			await tx.execute('INSERT OR REPLACE INTO _kora_meta (key, value) VALUES (?, ?)', [
+				`${OWN_SHARED_THROUGH_META_KEY}:${nodeId}`,
+				String(shared),
+			])
+		}
 		const rows = await tx.query<MetaRow>('SELECT value FROM _kora_meta WHERE key = ?', [
 			OWN_ACKED_THROUGH_META_KEY,
 		])

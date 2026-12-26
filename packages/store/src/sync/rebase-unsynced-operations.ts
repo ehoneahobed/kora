@@ -13,6 +13,7 @@ import {
 } from '../store/device-time'
 import type { OperationRow, RawCollectionRow, StorageAdapter, Transaction } from '../types'
 import { rehashOperation } from './rehash-operation'
+import { loadOwnSharedThrough } from './sync-durability'
 
 /**
  * Result of re-stamping unsynced operations after a clock correction.
@@ -114,10 +115,11 @@ export async function rebaseUnsyncedOperationsInLog(
 	await adapter.transaction(async (tx) => {
 		const horizon = context.acceptsThroughMs ?? context.correctedNowMs + SERVER_FUTURE_TOLERANCE_MS
 		// Read inside the transaction: no local write lands between it and the rewrite.
-		const candidates = causesFirst(await readCandidates(tx, schema, context, horizon))
+		const { found, sharedAhead } = await readCandidates(tx, schema, context, horizon)
+		const candidates = causesFirst(found)
 		const times = timesMadeAt(candidates, context, await readRuns(tx))
 		const ordered = candidates.map((candidate) => candidate.op)
-		const newTimestamps = await restamp(tx, schema, candidates, times, horizon)
+		const newTimestamps = await restamp(tx, schema, candidates, times, horizon, sharedAhead)
 
 		// Recompute content-addressed ids in the original (causal) order. A version-2 id
 		// (protocol v2, CORE-1) covers causalDeps, so each dependency's new id must be known
@@ -235,16 +237,28 @@ export async function rebaseUnsyncedOperationsInLog(
 /**
  * The operations that may be re-stamped, in the order they were made: every one whose time was
  * recorded, and any stamped beyond what the server accepts, which it therefore never stored.
+ *
+ * Never one that was acknowledged before, also when the server has lost it since (its database
+ * was replaced by an older copy): other devices may hold it, and under a second id they would
+ * apply it twice. Stamped beyond what the server accepts now, it waits until the server's time
+ * gets there, and `sharedAhead` holds its stamp: what replaced it has to wait behind it.
  */
 async function readCandidates(
 	tx: Transaction,
 	schema: SchemaDefinition,
 	context: RebaseContext,
 	horizon: number,
-): Promise<Candidate[]> {
+): Promise<{ found: Candidate[]; sharedAhead: Set<string> }> {
 	const nodes = context.nodeIds.map(() => '?').join(', ')
 	const named = new Set(context.unsyncedOpIds)
 	const found = new Map<string, Candidate>()
+	const sharedThrough = new Map<string, number>()
+	for (const nodeId of context.nodeIds) {
+		sharedThrough.set(nodeId, await loadOwnSharedThrough(tx, nodeId))
+	}
+	const sharedAhead = new Set<string>()
+	const shared = (op: Operation): boolean =>
+		op.sequenceNumber <= (sharedThrough.get(op.nodeId) ?? 0)
 	const stored = (op: Operation): boolean =>
 		!named.has(op.id) && op.sequenceNumber <= (context.serverVector?.get(op.nodeId) ?? 0)
 	const pending = await tx.query<{ n: number }>(
@@ -266,7 +280,7 @@ async function readCandidates(
 			for (const row of rows) {
 				const op = deserializeOperationWithCollection(row, collection)
 				const sent = context.sentOpIds?.has(op.id) === true && op.timestamp.wallTime <= horizon
-				if (sent || stored(op)) continue
+				if (sent || shared(op) || stored(op)) continue
 				found.set(op.id, { op, run: row._run, at: Number(row._at), after: parseStamp(row._after) })
 			}
 		}
@@ -277,12 +291,15 @@ async function readCandidates(
 		for (const row of ahead) {
 			if (found.has(row.id)) continue
 			const op = deserializeOperationWithCollection(row, collection)
-			if (!stored(op)) found.set(op.id, { op, run: null, at: op.timestamp.wallTime, after: null })
+			if (shared(op)) sharedAhead.add(HybridLogicalClock.serialize(op.timestamp))
+			else if (!stored(op))
+				found.set(op.id, { op, run: null, at: op.timestamp.wallTime, after: null })
 		}
 	}
-	return [...found.values()].sort((a, b) =>
+	const inOrder = [...found.values()].sort((a, b) =>
 		HybridLogicalClock.compare(a.op.timestamp, b.op.timestamp),
 	)
+	return { found: inOrder, sharedAhead }
 }
 
 interface RecordedRun {
@@ -411,6 +428,7 @@ async function restamp(
 	candidates: readonly Candidate[],
 	times: readonly number[],
 	horizon: number,
+	sharedAhead: ReadonlySet<string>,
 ): Promise<HLCTimestamp[]> {
 	const kept = candidates.map((candidate) => candidate.op.timestamp)
 	const near = (a: number, b: number): boolean => Math.abs(a - b) <= CLOCK_NOISE_MS
@@ -432,8 +450,9 @@ async function restamp(
 	for (const [i, { op, after }] of candidates.entries()) {
 		let floor: HLCTimestamp | null = previous
 		const raise = (stamp: HLCTimestamp | null | undefined): void => {
-			// No server accepts a stamp beyond the horizon: it is another tab's, not yet settled.
-			if (!stamp || stamp.wallTime > horizon) return
+			if (!stamp) return
+			// Beyond the horizon it is another tab's, not yet settled, unless it cannot change.
+			if (stamp.wallTime > horizon && !sharedAhead.has(HybridLogicalClock.serialize(stamp))) return
 			if (floor === null || HybridLogicalClock.compare(stamp, floor) > 0) floor = stamp
 		}
 		// The replaced value moves too when it was written here, and sorts before this already.
