@@ -61,6 +61,8 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 	const log: string[] = []
 	const users = ['bob', 'cat']
 	const own: { device: Device; collection: string; id: string }[] = []
+	/** Own records their user could read at some time: like any other, they go when that ends. */
+	const wasReadable = new Set<string>()
 	try {
 		await world.store.setSchema(world.schema)
 		let made = 0
@@ -154,6 +156,60 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		}
 		const comeAndGo = world.devices.filter((device) => !present.includes(device))
 
+		/**
+		 * An app writes on `device`: into a document it shows, or one it was only told of (its
+		 * user joined and the device has not heard), or it edits or deletes a record it shows.
+		 */
+		const writeOwn = async (device: Device, chance: () => number): Promise<void> => {
+			const any = <T>(list: readonly T[]): T | undefined => list[Math.floor(chance() * list.length)]
+			const comments = device.store.collection('comments')
+			const dice = chance()
+			const shown = dice < 0.4 ? any(await device.rows('comments')) : undefined
+			// What is written while the server is a copy's past may be forgotten with it.
+			if (shown && copied) lost.add(`comments/${shown.id}`)
+			try {
+				if (shown && dice < 0.3) {
+					log.push(`${device.name} edits ${shown.id}`)
+					await comments.update(shown.id, { body: `${++made}-own` })
+				} else if (shown) {
+					log.push(`${device.name} deletes ${shown.id}`)
+					gone.push({ collection: 'comments', id: shown.id })
+					await comments.delete(shown.id)
+				} else {
+					const joined = (await world.readable(device.user)).documents ?? []
+					const documentId = any([...(await device.rows('documents')), ...joined])?.id
+					if (!documentId) return
+					log.push(`${device.name} writes a comment in ${documentId}`)
+					const answered =
+						related && chance() < 0.4 ? any(await device.rows('comments')) : undefined
+					const row = (await comments.insert({
+						documentId,
+						body: `${++made}-own-${'x'.repeat(Math.floor(chance() * 300))}`,
+						...(answered ? { replyTo: answered.id } : {}),
+					})) as Row
+					own.push({ device, collection: 'comments', id: row.id })
+				}
+			} catch (error) {
+				// Hidden meanwhile, or a document whose row this device does not have yet.
+				if (!/FOREIGN KEY|not found/i.test(String(error))) throw error
+			}
+		}
+		// Some of it at the worst moment: while the device is about to hide what it lost.
+		const chance = random(seed + 0x5eed)
+		for (const device of world.devices) {
+			const store = device.store as unknown as Record<
+				string,
+				(...args: unknown[]) => Promise<unknown>
+			>
+			for (const hide of ['applyCollectionNarrowing', 'applyScopeRetraction']) {
+				const original = store[hide]
+				store[hide] = async (...args) => {
+					if (args[0] === 'comments' && chance() < 0.3) await writeOwn(device, chance)
+					return original?.apply(device.store, args)
+				}
+			}
+		}
+
 		const step = async (): Promise<void> => {
 			const document = pick(documents) ?? 'd1'
 			const user = pick(users) ?? 'bob'
@@ -230,17 +286,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 					exists ? undefined : { title: text() },
 				)
 			} else {
-				const readable = (await device.rows('documents')).map((row) => row.id)
-				const target = pick(readable)
-				if (!target) return
-				log.push(`${device.name} writes a comment in ${target}`)
-				const answered = related && next() < 0.4 ? pick(await device.rows('comments')) : undefined
-				const row = (await device.store.collection('comments').insert({
-					documentId: target,
-					body: text(),
-					...(answered ? { replyTo: answered.id } : {}),
-				})) as Row
-				own.push({ device, collection: 'comments', id: row.id })
+				await writeOwn(next() < 0.7 ? device : (pick(present) ?? device), next)
 			}
 		}
 		const copyAt = file ? 2 + int(10) : -1
@@ -255,10 +301,21 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				log.push('the server is put back from the copy')
 				await world.stopAnd('putBack')
 				copied = false
+				// Nor does it know what devices wrote after the copy. They send it again, and it
+				// may refuse it by now; that it is not lost for its writer is checked below.
+				for (const { collection, id } of own) {
+					const known = await world.store.getRecordOperations(collection, id)
+					if (known.length === 0) lost.add(`${collection}/${id}`)
+				}
 			}
 			for (const device of present) if (!device.connected()) await device.connect()
 			await step()
 			for (let wait = int(6); wait > 0; wait--) await turn()
+			for (const user of own.length > 0 ? users : []) {
+				for (const { id } of (await world.readable(user)).comments ?? []) {
+					wasReadable.add(`${user}/${id}`)
+				}
+			}
 			for (const device of world.devices) {
 				const key = await device.store.loadAccessRulesKey()
 				if (device.status === 'synced' && key?.startsWith('kora:partial:') && !CLIENT_FROM) {
@@ -282,7 +339,11 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 					const missing = expected.filter((row) => !got.includes(row) && !forgotten(row))
 					// A record the device made itself in a place it may write to but not read from
 					// is its own data, and stays.
-					const mine = own.filter((made) => made.device === device).map((made) => made.id)
+					const mine = own
+						.filter(
+							(made) => made.device === device && !wasReadable.has(`${device.user}/${made.id}`),
+						)
+						.map((made) => made.id)
 					const extra = got.filter(
 						(row) =>
 							!expected.includes(row) &&
@@ -319,7 +380,9 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		for (const reference of present) {
 			for (const device of comeAndGo.filter(({ user }) => user === reference.user)) {
 				for (const collection of ['documents', 'comments', 'drafts', 'labels', 'kinds']) {
-					const mine = new Set(own.filter((made) => made.device === device).map(({ id }) => id))
+					const mine = new Set(
+						own.filter(({ id }) => !wasReadable.has(`${device.user}/${id}`)).map(({ id }) => id),
+					)
 					const held = async (from: Device): Promise<string[]> =>
 						comparable(await from.rows(collection)).filter((row) => {
 							const id = row.slice(0, row.indexOf(' '))

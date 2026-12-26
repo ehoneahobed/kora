@@ -4783,7 +4783,7 @@ export class SyncEngine {
 				const hidden = await this.store.applyCollectionNarrowing(
 					collection,
 					scope,
-					this.pendingRecordIds(collection),
+					() => this.pendingRecordIds(collection),
 					isDeliveryBatch ? (msg.baseDeliverySequence ?? 0) + 0.25 : undefined,
 					{ isCurrent: () => !moved(), view: context?.signature ?? this.deliverySignature() },
 				)
@@ -6324,7 +6324,10 @@ export class SyncEngine {
 				retraction.collection,
 				retraction.recordId,
 				position,
-				{ isCurrent: () => !this.positionMoved(context) },
+				{
+					isCurrent: () => !this.positionMoved(context),
+					pending: () => this.pendingRecordIds(retraction.collection),
+				},
 			)
 			if (hidden === false) return
 			// Hidden under a position that has since moved: the writes stay queued (the server

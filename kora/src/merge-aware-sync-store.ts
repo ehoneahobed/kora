@@ -154,7 +154,7 @@ export class MergeAwareSyncStore implements SyncStore {
 		collection: string,
 		recordId: string,
 		position?: number,
-		options?: { isCurrent?: () => boolean },
+		options?: { isCurrent?: () => boolean; pending?: () => ReadonlySet<string> },
 	): Promise<boolean> {
 		return this.store.applyScopeRetraction(collection, recordId, position, options)
 	}
@@ -173,7 +173,7 @@ export class MergeAwareSyncStore implements SyncStore {
 	async applyCollectionNarrowing(
 		collection: string,
 		scope: Record<string, unknown> | null,
-		keep: ReadonlySet<string>,
+		keep: ReadonlySet<string> | (() => ReadonlySet<string>),
 		position?: number,
 		options?: { isCurrent?: () => boolean; view?: string },
 	): Promise<string[]> {

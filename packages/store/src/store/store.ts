@@ -1221,8 +1221,10 @@ export class Store implements OperationLog {
 		const result = await this.applyRemoteOperationUnmarked(stored, options)
 		// The server sent this record: it is readable again, so a narrowing that kept it
 		// only for its unsent writes no longer applies to it. A quarantine replay does not
-		// say that: the operation was delivered at an earlier point of the stream.
-		if (result !== 'skipped' && this.deliveryPositions.get(stored.id)?.replay !== true)
+		// say that: the operation was delivered at an earlier point of the stream. Nor does one at
+		// position 0, a place for a record that another one names.
+		const delivered = this.deliveryPositions.get(stored.id)
+		if (result !== 'skipped' && delivered?.replay !== true && delivered?.position !== 0)
 			await this.forgetKeptOutsideNarrowing(stored.collection, stored.recordId)
 		return result
 	}
@@ -2023,6 +2025,10 @@ export class Store implements OperationLog {
 						inSavepoint(async (step) => {
 							if (!this.schema.collections[collection]) return
 							prefetch.markDirty(collection, recordId)
+							// Undone: the caller goes on operation by operation, where the hide can wait.
+							if ((await this.unannouncedWrites(step, collection)).has(recordId)) {
+								throw new StaleStoreWrite()
+							}
 							await this.applyScopeRetractionInTx(step, collection, recordId, position)
 							effects.push(() => this.subscriptionManager.invalidate(collection, [recordId]))
 						}),
@@ -2707,16 +2713,22 @@ export class Store implements OperationLog {
 	 * The marker records `position`, where in delivery order the record was hidden: only
 	 * an operation delivered after it shows the record again (unknown: see
 	 * scopeVisibilityAfter).
+	 *
+	 * With `pending`, a record of an access collection that has unsent writes by the time the
+	 * transaction runs is not hidden but deferred (see {@link deferScopeRetraction}), and the
+	 * answer is false.
 	 */
 	async applyScopeRetraction(
 		collection: string,
 		recordId: string,
 		position?: number,
-		options: { isCurrent?: () => boolean } = {},
+		options: { isCurrent?: () => boolean; pending?: () => ReadonlySet<string> } = {},
 	): Promise<boolean> {
 		this.ensureOpen()
 		if (!this.schema.collections[collection]) return true
 		let applied = true
+		const cache = await this.loadKeptOutsideNarrowing()
+		let deferred: KeptOutsideNarrowing | null = null
 		try {
 			await this.adapter.transaction(async (tx) => {
 				// The transaction waits for the adapter's mutex, an unbounded wait: whether the delivery
@@ -2726,7 +2738,16 @@ export class Store implements OperationLog {
 					applied = false
 					return
 				}
-				await this.applyScopeRetractionInTx(tx, collection, recordId, position)
+				if (
+					options.pending &&
+					this.schema.access?.collections[collection] &&
+					((await this.unannouncedWrites(tx, collection)).has(recordId) ||
+						options.pending().has(recordId))
+				) {
+					applied = false
+					deferred = deferredRetraction(cache.get(collection), recordId)
+					await this.writeKeptOutsideNarrowingInTx(tx, collection, deferred)
+				} else await this.applyScopeRetractionInTx(tx, collection, recordId, position)
 				// And again before the commit: the position can move while the writes ran, and the
 				// hide then rolls back (a hide of the previous view must not outlive it).
 				if (options.isCurrent && !options.isCurrent()) throw new StaleStoreWrite()
@@ -2734,9 +2755,23 @@ export class Store implements OperationLog {
 		} catch (error) {
 			if (!(error instanceof StaleStoreWrite)) throw error
 			applied = false
+			deferred = null
 		}
+		if (deferred) cache.set(collection, deferred)
 		if (applied) this.subscriptionManager.invalidate(collection, [recordId])
 		return applied
+	}
+
+	/**
+	 * The records of `collection` with writes of this store that are committed but not published
+	 * yet (`operation:created` follows a commit a few turns later): nobody counts them as unsent.
+	 */
+	private async unannouncedWrites(tx: Transaction, collection: string): Promise<Set<string>> {
+		const rows = await tx.query<{ record_id: string }>(
+			`SELECT record_id FROM ${quoteIdent(`_kora_ops_${collection}`)} WHERE node_id = ? AND sequence_number > ?`,
+			[this.nodeId, this.versionVector.get(this.nodeId) ?? 0],
+		)
+		return new Set(rows.map((row) => row.record_id))
 	}
 
 	/** The writes of {@link applyScopeRetraction}, through `tx`. */
@@ -2763,13 +2798,17 @@ export class Store implements OperationLog {
 	 * except the records in `keep` (records with unsent local operations). Judged on
 	 * local values. Returns the ids hidden.
 	 *
+	 * Pass `keep` as a function: it is asked in the transaction that hides, after the rows are
+	 * read. A set made before that lacks the writes committed meanwhile, and the server never
+	 * sends a device its own writes back: such a record would stay hidden for good.
+	 *
 	 * A kept record outside the scope is remembered (in `_kora_meta`, so a restart keeps
 	 * it): {@link recheckAccessNarrowing} hides it once its operations are refused.
 	 */
 	async applyCollectionNarrowing(
 		collection: string,
 		scope: Record<string, unknown> | null,
-		keep: ReadonlySet<string>,
+		keep: ReadonlySet<string> | (() => ReadonlySet<string>),
 		position?: number,
 		options: { isCurrent?: () => boolean; view?: string } = {},
 	): Promise<string[]> {
@@ -2781,26 +2820,35 @@ export class Store implements OperationLog {
 		// and once more before it commits, whether the position it is for still stands: a narrowing
 		// for a position that moved changes nothing, and none of it is left half applied.
 		const current = (): boolean => options.isCurrent?.() !== false
-		const rows = await this.adapter.query<RawCollectionRow>(
-			`SELECT * FROM ${quoteIdent(collection)} WHERE _deleted = 0`,
-		)
-		if (!current()) return []
 		const retracted: string[] = []
 		const kept: string[] = []
-		for (const row of rows) {
-			const record = deserializeRecord(row, definition.fields)
-			const recordId = String(record.id)
-			if (scope !== null && recordMatchesCollectionScope(record, scope)) continue
-			if (keep.has(recordId)) {
-				kept.push(recordId)
-				continue
-			}
-			retracted.push(recordId)
-		}
 		const cache = await this.loadKeptOutsideNarrowing()
 		let nextState: KeptOutsideNarrowing | null = null
 		try {
 			await this.adapter.transaction(async (tx) => {
+				if (!current()) throw new StaleStoreWrite()
+				const rows = await tx.query<RawCollectionRow>(
+					`SELECT * FROM ${quoteIdent(collection)} WHERE _deleted = 0`,
+				)
+				// In this order: a write announced after the first look is in the second.
+				const unannounced = await this.unannouncedWrites(tx, collection)
+				const pending = typeof keep === 'function' ? keep() : keep
+				const unsent = new Set([...pending, ...unannounced])
+				// A record with an unsent delete is not live, but would be if the delete is refused.
+				// Read from the log: a delete that sync has not taken note of counts as well, and one
+				// too many does no harm.
+				const deleted = await tx.query<RawCollectionRow>(
+					`SELECT * FROM ${quoteIdent(collection)} WHERE _deleted = 1 AND id IN (SELECT record_id FROM ${quoteIdent(`_kora_ops_${collection}`)} WHERE type = 'delete' AND node_id = ? AND sequence_number > ?)`,
+					[this.nodeId, (await loadOwnAckedThrough(tx, this.nodeId)) ?? 0],
+				)
+				for (const row of deleted) unsent.add(String(row.id))
+				rows.push(...deleted)
+				for (const row of rows) {
+					const record = deserializeRecord(row, definition.fields)
+					const recordId = String(record.id)
+					if (scope !== null && recordMatchesCollectionScope(record, scope)) continue
+					;(unsent.has(recordId) ? kept : retracted).push(recordId)
+				}
 				if (!current()) throw new StaleStoreWrite()
 				for (const recordId of retracted) {
 					await this.applyScopeRetractionInTx(tx, collection, recordId, position)
@@ -2850,10 +2898,7 @@ export class Store implements OperationLog {
 		try {
 			await this.adapter.transaction(async (tx) => {
 				if (!current()) throw new StaleStoreWrite()
-				const state = cache.get(collection) ?? { scope: null, kept: [], retracted: [] }
-				const retracted = state.retracted ?? []
-				if (retracted.includes(recordId)) return
-				recorded = { ...state, retracted: [...retracted, recordId] }
+				recorded = deferredRetraction(cache.get(collection), recordId)
 				await this.writeKeptOutsideNarrowingInTx(tx, collection, recorded)
 				if (!current()) throw new StaleStoreWrite()
 			})
@@ -2900,8 +2945,14 @@ export class Store implements OperationLog {
 					continue
 				}
 				if (await live(recordId)) {
-					await this.applyScopeRetraction(collection, recordId, options.position)
-					hidden.push({ collection, recordId })
+					// Written again just now: it waits for that one too.
+					if (
+						await this.applyScopeRetraction(collection, recordId, options.position, {
+							pending: () => pending(collection),
+						})
+					) {
+						hidden.push({ collection, recordId })
+					} else retracted.push(recordId)
 				}
 			}
 			// Records a narrowing kept: judged against it once their writes were refused.
@@ -6143,6 +6194,15 @@ async function endsInDomainDelete(
  *   later, a duplicate re-delivery). It is logged and folded; the row stays hidden.
  */
 type ScopeVisibility = 'none' | 'shown' | 'hidden'
+
+/** `state` with the retraction of `recordId` waiting for its unsent writes. */
+function deferredRetraction(
+	state: KeptOutsideNarrowing | undefined,
+	recordId: string,
+): KeptOutsideNarrowing {
+	const { retracted = [], ...rest } = state ?? { scope: null, kept: [] }
+	return { ...rest, retracted: [...new Set([...retracted, recordId])] }
+}
 
 /**
  * Decide {@link ScopeVisibility} for `op` at delivery position `position`, and clear the

@@ -361,13 +361,15 @@ export interface SyncStore {
 
 	/**
 	 * Remove a record from this client's materialized authorization view without
-	 * writing a domain delete to the replicated operation log.
+	 * writing a domain delete to the replicated operation log. False when it was not hidden:
+	 * the position moved, or (`pending`, asked in the transaction that hides) the record of an
+	 * access collection has unsent writes by now, and the retraction waits for them.
 	 */
 	applyScopeRetraction?(
 		collection: string,
 		recordId: string,
 		position?: number,
-		options?: { isCurrent?: () => boolean },
+		options?: { isCurrent?: () => boolean; pending?: () => ReadonlySet<string> },
 	): Promise<boolean> | Promise<void>
 	/**
 	 * Optional: where in the delivery stream the operation about to be applied was
@@ -389,12 +391,13 @@ export interface SyncStore {
 	/**
 	 * Access rules: retract every materialized row of `collection` outside `scope`
 	 * (null: every row), except the record ids in `keep` (rows with unsent local
-	 * operations). Returns the retracted ids.
+	 * operations; a function is asked in the transaction that hides, so that a write made
+	 * meanwhile counts). Returns the retracted ids.
 	 */
 	applyCollectionNarrowing?(
 		collection: string,
 		scope: Record<string, unknown> | null,
-		keep: ReadonlySet<string>,
+		keep: ReadonlySet<string> | (() => ReadonlySet<string>),
 		position?: number,
 		options?: { isCurrent?: () => boolean; view?: string },
 	): Promise<string[]>

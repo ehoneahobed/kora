@@ -186,7 +186,7 @@ function parseLegacyPrefix(value: string | undefined): { nodeId: string; sequenc
  * another node's prefix.
  */
 export async function loadOwnAckedThrough(
-	adapter: StorageAdapter,
+	adapter: Pick<StorageAdapter, 'query'>,
 	nodeId: string,
 ): Promise<number | null> {
 	const rows = await adapter.query<MetaRow>('SELECT value FROM _kora_meta WHERE key = ?', [

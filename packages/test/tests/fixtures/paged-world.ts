@@ -358,6 +358,10 @@ export class Device {
 	loses: (message: Extract<SyncMessage, { type: 'operation-batch' }>) => boolean = () => false
 	/** How long a message takes to reach it, in milliseconds. */
 	delay = 0
+	/** Its engine does not hear of writes (one is being replaced): the next one finds them in the log. */
+	silent = false
+	/** What it uploads is on its way, and reaches the server only when this is set back. */
+	private held: (() => void)[] | null = null
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -373,7 +377,8 @@ export class Device {
 			new ApplyPipeline({ store: this.store, emitter: this.emitter }),
 		)
 		this.emitter.on('operation:created', (event: { operation: Operation }) => {
-			if (this.connected()) this.engine?.pushOperation(event.operation).catch(() => {})
+			if (this.connected() && !this.silent)
+				this.engine?.pushOperation(event.operation).catch(() => {})
 		})
 		this.emitter.on(
 			'sync:operation-rejected',
@@ -425,6 +430,12 @@ export class Device {
 				setImmediate(() => void client.disconnect())
 			}
 		}
+		if (this.held) this.held = []
+		const send = client.send.bind(client)
+		client.send = (message: SyncMessage) => {
+			if (this.held && message.type === 'operation-batch') this.held.push(() => send(message))
+			else send(message)
+		}
 		const syncState = new StoreSyncStatePersistence(this.store)
 		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
 		const engine = new SyncEngine({
@@ -439,6 +450,16 @@ export class Device {
 		this.transport = client
 		this.world.server.handleConnection(pair.server)
 		await engine.start().catch(() => {})
+	}
+
+	holdUploads(): void {
+		this.held = []
+	}
+
+	releaseUploads(): void {
+		const held = this.held ?? []
+		this.held = null
+		for (const send of held) send()
 	}
 
 	/** Checks every message on its way to the device. */

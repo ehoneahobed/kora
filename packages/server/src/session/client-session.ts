@@ -938,6 +938,10 @@ export class ClientSession {
 	 * the unit gave it, not only what its watermark tells.
 	 */
 	private baseUnit: BaseUnit | null = null
+	/** Settles when the upload being applied is answered. Uploads never wait for the stream. */
+	private uploadInHand: Promise<void> = Promise.resolve()
+	/** When this session last sent the client a narrowing, at the start or in the stream. */
+	private narrowingSentAt: number | null = null
 	/** The rules key the client is owed, see {@link OwedRulesKey}. */
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
@@ -4982,9 +4986,14 @@ export class ClientSession {
 
 	private async handleOperationBatch(msg: OperationBatchMessage): Promise<void> {
 		const applied: Operation[] = []
+		let answered = (): void => {}
+		this.uploadInHand = new Promise((resolve) => {
+			answered = resolve
+		})
 		try {
 			await this.ingestOperationBatch(msg, applied)
 		} finally {
+			answered()
 			// Relay only newly applied operations to other sessions (and hand them to the
 			// server's onOperationsCommitted handlers). Also when the batch stopped early (the
 			// session ended because a grant went away, or a store call failed): what it
@@ -6226,6 +6235,9 @@ export class ClientSession {
 			// Every operation at or below `max` is committed (sequences follow commit order), so
 			// the newest one there is fixed: the client's proof of which log it is in step with.
 			const anchor = this.store.getDeliveryAnchor ? await this.store.getDeliveryAnchor(max) : null
+			// A write accepted before its author lost the group is acknowledged before they hear of
+			// the loss: a client keeps the records whose writes it takes for unsent.
+			if (slice.some((item) => item.accessNarrowing !== undefined)) await this.uploadInHand
 			this.sendDeliveryBatch(
 				slice,
 				base,
@@ -6815,6 +6827,12 @@ export class ClientSession {
 				!(await this.retractionCoveredByEntry(run, delivered, rows))
 			) {
 				deliverable.push({ ...delivered, retraction: true })
+			} else if (
+				// A full download goes through the client's own writes too.
+				delivered.operation.nodeId === clientNodeId &&
+				(await this.ownWriteLeavesGrant(delivered, rows))
+			) {
+				deliverable.push({ ...delivered, retraction: true })
 			} else {
 				// The trigger itself is not sent: the unit's last item may end a batch.
 				endUnit(unit)
@@ -6936,6 +6954,10 @@ export class ClientSession {
 	/**
 	 * True when the client's own accepted write leaves an existing record of an access
 	 * collection outside what the client may read (see {@link filterDeliveryChunk}).
+	 *
+	 * A record it created is its own data where it may write but not read. Not so where it could
+	 * read when it wrote, and lost the group since: a client that heard of both removed it. One
+	 * that was away for both has the same grant as before, and nothing else would tell it.
 	 */
 	private async ownWriteLeavesGrant(
 		delivered: DeliveredOperation,
@@ -6951,8 +6973,8 @@ export class ClientSession {
 			return false
 		}
 		const snapshot = delivered.scopeSnapshot ?? null
-		// An insert is the client's own data; a delete already removed the record there.
-		if (!snapshot?.pre || snapshot.post === null) return false
+		// A delete already removed the record there.
+		if (!snapshot?.post) return false
 		// Judged on the read grant alone: a record outside the client's query view is
 		// not one it may not read.
 		const grant = Object.prototype.hasOwnProperty.call(this.accessGrant, op.collection)
@@ -6961,7 +6983,18 @@ export class ClientSession {
 		const current = await this.lookupRecordFields(op.collection, op.recordId, rows)
 		const values = { ...(current ?? {}), ...(snapshot.post ?? {}), id: op.recordId }
 		// The client named this record itself, so retracting it reveals nothing.
-		return grant === undefined || !recordMatchesCollectionScope(values, grant)
+		if (grant !== undefined && recordMatchesCollectionScope(values, grant)) return false
+		if (snapshot.pre) return true
+		const then = accessReadGrant(
+			access,
+			this.accessPrincipal,
+			intervalsAsOf(this.accessIntervals, delivered.deliverySequence),
+			Number.NEGATIVE_INFINITY,
+		)
+		const could = Object.prototype.hasOwnProperty.call(then, op.collection)
+			? then[op.collection]
+			: undefined
+		return could !== undefined && recordMatchesCollectionScope(values, could)
 	}
 
 	/**
@@ -6969,20 +7002,23 @@ export class ClientSession {
 	 * it. The client kept that record for the write alone and removes it once the write is
 	 * accepted, if the narrowing excluded its group (one it left and joined again). The unit
 	 * replaces it, unless its page was read before the write arrived, and a client is not sent
-	 * its own writes. Judged by the write's age: a write made later is not affected, and a client
-	 * that kept the record merges it without effect.
+	 * its own writes. A narrowing in the middle of the stream is no different (a connected client
+	 * joins a group, and has another by the time it hears of it), and a released client may also
+	 * hide a record written in the very moment it narrows. Judged by the write's age: a write made
+	 * later is not affected, and a client that kept the record merges it without effect.
 	 */
 	private async ownWriteToReturn(
 		op: Operation,
 		rows: RecordRows | null,
 	): Promise<Operation | null> {
 		const access = this.store.getSchema()?.access
+		const narrowedAt =
+			this.narrowingSentAt ?? (this.baseUnit?.narrowed ? this.baseUnit.sentAt : null)
 		if (
 			!access ||
-			this.baseUnit === null ||
-			!this.baseUnit.narrowed ||
+			narrowedAt === null ||
 			op.type === 'delete' ||
-			op.timestamp.wallTime > this.baseUnit.sentAt + OWN_WRITE_CLOCK_TOLERANCE_MS ||
+			op.timestamp.wallTime > narrowedAt + OWN_WRITE_CLOCK_TOLERANCE_MS ||
 			!Object.prototype.hasOwnProperty.call(access.collections, op.collection)
 		) {
 			return null
@@ -7239,6 +7275,7 @@ export class ClientSession {
 				)
 			}
 		}
+		if (narrowing !== null) this.narrowingSentAt = Date.now()
 		if (
 			narrowing === null &&
 			base === 0 &&

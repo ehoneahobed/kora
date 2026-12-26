@@ -225,6 +225,16 @@ one batch is held to the same.
   group joined since that download was planned: the history gate hides the retractions that would
   otherwise remove it. The device's own writes to such a group that were still unsent are sent back to
   it as entries once the server has them.
+- **Own writes while the view narrows.** A narrowing spares the records with unsent writes. Which these
+  are is asked inside the transaction that hides, and includes writes that are committed but not yet
+  announced: anything asked before is out of date by then, and a device is not sent its own writes, so
+  a record hidden by mistake would stay hidden. A retraction asks the same way, and waits. Released
+  clients ask too early. For them the server sends an own write back as an entry whenever the session
+  has narrowed the view, at its start or in the middle of the stream (`ownWriteToReturn`).
+  A record with an unsent delete is spared too, though it does not show: the delete may be refused.
+  And no narrowing leaves before the answer to the upload in hand, or the device would take an
+  accepted write for unsent. A record a device made itself stays only where its user may write but
+  not read; one in a group they could read then and have lost since goes (`ownWriteLeavesGrant`).
 - **A unit in the middle of the stream** (a connected device joins a large group) that does not fit
   ends the session, and the handshake sends it in pages.
 
