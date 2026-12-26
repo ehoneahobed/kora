@@ -320,33 +320,49 @@ function timesMadeAt(
 		span.last = index
 	})
 
+	const oldestFirst = [...spans].sort(([, a], [, b]) => a.first - b.first)
+	// Where each run may begin: after the ones before it, as the measurement they rested on has
+	// them. That measurement was newer then, so of two runs it puts in the wrong order the
+	// clock was changed in the later one.
+	const mayBegin = new Map<string, number>()
+	let end = lastContact
+	for (const [run, span] of oldestFirst) {
+		mayBegin.set(run, end)
+		const { known } = recorded.get(run) ?? { known: 0 }
+		if (known === 1 && !context.shifts.has(run) && span.to <= now) end = Math.max(end, span.to)
+	}
 	// Newest first: when the run after it began bounds each run, and its clock is the next
 	// measurement for the one before.
 	const moved = new Map<string, { shift: number; earliest: number; latest: number }>()
 	const later: Array<{ first: number; began: number }> = []
 	let nextError = context.errorMs
-	for (const [run, span] of [...spans].sort(([, a], [, b]) => b.first - a.first)) {
+	for (const [run, span] of oldestFirst.reverse()) {
 		const latest = later.reduce(
 			(end, next) => (next.first > span.last ? Math.min(end, next.began) : end),
 			now,
 		)
 		const known = recorded.get(run)
 		const measured = context.shifts.get(run)
+		const toNextError = nextError - (known?.error ?? 0)
+		// Today's clock is as wrong as the run took it to be: nothing changed since.
+		const unchanged = Math.abs(context.errorMs - (known?.error ?? 0)) <= CLOCK_NOISE_MS
+		const earliest = unchanged ? lastContact : Math.min(mayBegin.get(run) ?? lastContact, latest)
 		const shift =
 			measured ??
 			shiftOfRun(span, {
-				earliest: lastContact,
+				earliest,
 				latest,
-				toNextError: nextError - (known?.error ?? 0),
+				toNextError,
 				hadMeasurement: known?.known === 1,
 			})
 		const exact = measured !== undefined
 		moved.set(run, {
 			shift: Math.abs(shift) <= CLOCK_NOISE_MS ? 0 : shift,
-			earliest: exact ? Number.NEGATIVE_INFINITY : lastContact,
+			earliest: exact ? Number.NEGATIVE_INFINITY : earliest,
 			latest: exact ? now : latest,
 		})
-		later.push({ first: span.first, began: Math.min(known?.began ?? span.from, span.from) + shift })
+		const began = Math.min(known?.began ?? span.from, span.from) + shift
+		later.push({ first: span.first, began: exact ? began : Math.max(began, earliest) })
 		nextError = (known?.error ?? 0) + shift
 	}
 

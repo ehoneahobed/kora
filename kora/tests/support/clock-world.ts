@@ -29,7 +29,9 @@ export const SERVER_WORLD: World = { offset: 0, line: null }
 /** The process's own clock, for deadlines of the test itself. */
 export const realNow = Date.now
 
+const realMonotonic = performance.now.bind(performance)
 let elapsed = 0
+let awake = 0
 
 /**
  * Let true time pass at once, for everybody. The devices sleep meanwhile: their monotonic
@@ -39,22 +41,29 @@ export function sleepAll(ms: number): void {
 	elapsed += ms
 }
 
+/** Let true time pass at once while every device is awake: monotonic clocks run too. */
+export function passAll(ms: number): void {
+	elapsed += ms
+	awake += ms
+}
+
 /** The true time. */
 export function trueNow(): number {
 	return realNow() + elapsed
 }
 
-/** Give each world its own `Date.now()`. Returns the way back. */
+/** Give each world its own `Date.now()`, and all of them {@link passAll}. Returns the way back. */
 export function installClocks(): () => void {
 	Date.now = () => trueNow() + (world.getStore()?.offset ?? 0)
+	performance.now = () => realMonotonic() + awake
 	return () => {
 		Date.now = realNow
-		elapsed = 0
-		SERVER_WORLD.offset = 0
+		performance.now = realMonotonic
+		resetClocks()
 	}
 }
 
-/** Start again at the true time of the process. */
+/** Start again at the true time of the process. The monotonic clocks never go back. */
 export function resetClocks(): void {
 	elapsed = 0
 	SERVER_WORLD.offset = 0

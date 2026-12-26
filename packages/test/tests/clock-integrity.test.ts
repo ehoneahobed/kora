@@ -1,4 +1,4 @@
-import { defineSchema, t } from '@korajs/core'
+import { defineSchema, op, t } from '@korajs/core'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import type { TestDevice, TestNetwork } from '../src/index'
 import {
@@ -24,6 +24,7 @@ const schema = defineSchema({
 			fields: {
 				title: t.string(),
 				done: t.boolean().default(false),
+				left: t.number().merge('counter').default(0),
 			},
 		},
 	},
@@ -106,25 +107,33 @@ describe('Clock integrity: a wrong clock is corrected and reported', () => {
 		expect(fast.getSyncEngine()?.getStatus().clockWarning).toBeNull()
 	}, 30000)
 
-	// That a slow device's edit of what it saw wins is tested where the server has a clock of
-	// its own (kora: clocks-and-lines.property.test.ts): here `Date.now()` is one for both.
-	test('a slow device syncs and says so', async () => {
+	// Slow devices are tested where the server has a clock of its own (kora:
+	// wrong-clocks.test.ts): here `Date.now()` is one for both.
+
+	test('with end-to-end encryption: corrected writes arrive once and decrypt elsewhere', async () => {
 		network = await createTestNetwork(schema, {
-			devices: 1,
+			devices: 2,
 			wrapTransport: (pair) => wrapTransportPairWithServerClock(pair, REAL_NOW),
+			encryption: {
+				config: { enabled: true, key: 'correct horse battery staple' },
+				salt: new Uint8Array(16).fill(7),
+				iterations: 1_000,
+			},
 		})
-		const [slow] = devices(0)
-		const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => REAL_NOW() - 60 * 60_000)
+		const [fast, other] = devices(0, 1)
+		const clock = vi.spyOn(Date, 'now').mockImplementation(() => REAL_NOW() + CLOCK_AHEAD_MS)
 		try {
-			await slow.collection('todos').insert({ title: 'mine' })
-			await slow.sync()
-			expect(slow.getSyncEngine()?.getStatus()).toMatchObject({
-				status: 'synced',
-				pendingOperations: 0,
-				clockWarning: 'slow',
-			})
+			const { id } = await fast.collection('todos').insert({ title: 'new', left: 10 })
+			for (let i = 1; i <= 20; i++) {
+				await fast.collection('todos').update(id, { title: `t${i}`, left: op.increment(-1) })
+			}
+			await fast.sync()
 		} finally {
-			clockSpy.mockRestore()
+			clock.mockRestore()
 		}
-	}, 30000)
+		await other.sync()
+		await expectConvergedEventually([fast, other], schema, { timeoutMs: 8_000 })
+		expect(network.server.getAllOperations()).toHaveLength(21)
+		expect(await other.getState('todos')).toMatchObject([{ title: 't20', left: -10 }])
+	}, 30_000)
 })

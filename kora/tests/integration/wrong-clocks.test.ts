@@ -102,6 +102,9 @@ describe('a device whose clock is wrong', () => {
 		await shows(a, item.id, 'price', 2)
 		await settle(50)
 		await shows(b, item.id, 'price', 2)
+		const { clockWarning, clockSkewMs } = a.status()
+		expect(clockWarning ?? null).toBe(offset === 0 ? null : offset > 0 ? 'fast' : 'slow')
+		expect(Math.abs((clockSkewMs ?? 0) + offset)).toBeLessThan(2_000)
 	})
 
 	test.each([

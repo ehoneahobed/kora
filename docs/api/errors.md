@@ -178,7 +178,7 @@ validator that throws is reported as a retriable `VALIDATION_ERROR`.
 | `SCHEMA_VALIDATION_ERROR`, `VALIDATION_ERROR` | The operation's values do not match the server's schema. | Align client and server schema versions. |
 | `OPERATION_TOO_LARGE` | Larger than the server's `maxOperationBytes`. | As for the local error. |
 | `RATE_LIMIT` | More than `maxOpsPerMinute` per connection (or `maxOpsPerMinutePerUser`). | Retried automatically after the window. |
-| `INVALID_TIMESTAMP` | Stamped more than 60 s ahead of server time. | None: the client reconnects and re-stamps the write by the server's time. |
+| `INVALID_TIMESTAMP` | Stamped more than 60 s ahead of server time, and later than anything the server holds. Retriable. | None: the client reconnects, measures its clock again and corrects the time of the write. |
 | `INVALID_OPERATION_ID` | The id is not the content hash of the operation. | A bug or tampering; the operation is never stored. |
 | `FORGED_DUPLICATE` | The upload reuses the id of a stored operation but differs from it in a hashed field. Nothing is applied; the server logs it and emits `sync:forged-duplicate`. | A bug or tampering. |
 | `INVALID_DELETE_PAYLOAD` | A delete carries `data`, `previousData` or `atomicOps`. It is never stored or relayed. | Send deletes with `data: null` and `previousData: null`, as Kora clients do. |

@@ -303,7 +303,7 @@ class HybridLogicalClock {
 |--------|-------------|
 | `now(): HLCTimestamp` | A timestamp strictly greater than every earlier one from this clock. Never throws: when the physical clock moves backwards, the wall time freezes and the logical counter advances; drift over 60 s calls `onDriftWarning`, over 5 minutes `onDriftError`. |
 | `receive(remote): HLCTimestamp` | Merges a remote timestamp. Throws `InvalidTimestampError` (`INVALID_TIMESTAMP_FIELDS`) for non-integer or negative fields or `logical > MAX_LOGICAL`, and `RemoteClockDriftError` (`REMOTE_CLOCK_DRIFT`) for a timestamp more than 5 minutes ahead of reference-corrected time, before changing any state. |
-| `setReferenceOffset(ms)` | Records the server-minus-local offset learned at the handshake, so drift and remote validation use corrected time, and `now()` stamps by it when the device runs ahead (never when it runs behind). |
+| `setReferenceOffset(ms, holdsThroughMs?)` | Records the server-minus-local offset learned at the handshake, so drift and remote validation use corrected time, and `now()` stamps by it when the device runs ahead (never when it runs behind). `holdsThroughMs`: the newest timestamp the server holds, when it lies in the future; `receive` accepts up to it. |
 | `getReferenceOffset(): number \| null` | That offset, corrected when the device's clock was set back since. |
 | `advanceTo(ts)` | Moves the clock forward to at least `ts` (never backwards). |
 | `restore(ts)` | Like `advanceTo`, for the newest timestamp a store holds when it opens. Does not count as observed time. |
@@ -327,8 +327,8 @@ HybridLogicalClock.compare(merged, remote) // > 0
 ```
 
 The sync engine measures clock skew at every handshake: a device whose clock is wrong is told
-so (`sync:clock-skew`, `status.clockWarning`), and unsynced writes stamped in the future are
-re-stamped (`sync:clock-rebase`). See
+so (`sync:clock-skew`, `status.clockWarning`), and the times of unsent writes are
+corrected (`sync:clock-rebase`). See
 [Clock integrity](/guide/clock-integrity).
 
 ---

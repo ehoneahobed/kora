@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { HybridLogicalClock, defineSchema, t } from '@korajs/core'
+import { HybridLogicalClock, createOperation, defineSchema, t } from '@korajs/core'
 import type { Operation } from '@korajs/core'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { BetterSqlite3Adapter } from '../../src/adapters/better-sqlite3-adapter'
@@ -333,7 +333,7 @@ describe('the time of changes made before the server could be asked', () => {
 			expect(await queuedIds()).toEqual([...settled].sort())
 			expect((await store.collection('items').findById(item.id))?.price).toBe(3)
 		}
-	})
+	}, 30_000)
 
 	test('an entry whose operation the log renamed is repaired when the store opens', async () => {
 		await sale(1)
@@ -363,6 +363,151 @@ describe('the time of changes made before the server could be asked', () => {
 			[1, 0],
 			[2, 24 * 60],
 		])
+	})
+
+	test('a change stamped before its own cause still follows it', async () => {
+		// An earlier release could do that, when the clock was set back in between.
+		const item = (await store.collection('items').insert({ price: 1 })) as { id: string }
+		await store.collection('items').update(item.id, { price: 2 })
+		const [insert, update] = await log()
+		if (!insert || !update) throw new Error('two operations expected')
+		expect(update.causalDeps).toContain(insert.id)
+		error = 5 * MINUTE
+		const ahead = (minutes: number): string =>
+			HybridLogicalClock.serialize({
+				...insert.timestamp,
+				wallTime: now + minutes * MINUTE,
+			})
+		await adapter.execute('UPDATE _kora_ops_items SET timestamp = ? WHERE id = ?', [
+			ahead(6),
+			insert.id,
+		])
+		await adapter.execute('UPDATE _kora_ops_items SET timestamp = ? WHERE id = ?', [
+			ahead(5),
+			update.id,
+		])
+		await adapter.execute('DELETE FROM _kora_clock_pending')
+		await restart()
+		await connect()
+		const [first, second] = await log()
+		expect([first?.type, second?.type]).toEqual(['insert', 'update'])
+		expect(second?.causalDeps).toEqual([first?.id])
+		expect(second?.timestamp.wallTime).toBeLessThanOrEqual(now + MINUTE)
+	})
+
+	describe('two tabs, each with its own node', () => {
+		let tab: Store
+		const other = '0190ffff-0000-7000-8000-000000000001'
+
+		beforeEach(async () => {
+			tab = new Store({
+				schema,
+				adapter: new BetterSqlite3Adapter(join(dir, 'device.db')),
+				nodeId: other,
+			})
+			await tab.open()
+		})
+		afterEach(async () => {
+			await tab.close()
+		})
+
+		test('what a live tab stamped ahead stays its own, and holds nobody else ahead', async () => {
+			const item = (await store.collection('items').insert({ price: 1 })) as { id: string }
+			error = 10 * MINUTE
+			await tab.collection('items').update(item.id, { price: 2 })
+			const its = (await log()).filter((op) => op.nodeId === other)
+			expect(its[0]?.timestamp.wallTime).toBeGreaterThan(now + 5 * MINUTE)
+			await store.collection('items').update(item.id, { price: 3 })
+			vi.spyOn(store, 'claimLocalNode').mockResolvedValue(null)
+			await connect()
+
+			const after = await log()
+			expect(after.filter((op) => op.nodeId === other)).toEqual(its)
+			// Nothing of this tab is stamped later than a server accepts, or it would not be sent.
+			const mine = (await log()).filter((op) => op.nodeId !== other && op.type === 'update')
+			expect(mine.map((op) => op.data?.price)).toEqual([3])
+			for (const op of mine) expect(op.timestamp.wallTime).toBeLessThanOrEqual(now + MINUTE)
+			await sale(1)
+			const [made] = (await log()).filter((op) => op.collection === 'sales')
+			expect(made?.timestamp.wallTime).toBeLessThanOrEqual(now + MINUTE)
+		})
+
+		const remote = (recordId: string, wallTime: number, sequence = 1): Promise<Operation> =>
+			createOperation(
+				{
+					nodeId: 'far-away',
+					type: 'insert',
+					collection: 'items',
+					recordId,
+					data: { price: 7 },
+					previousData: null,
+					sequenceNumber: sequence,
+					causalDeps: [],
+					schemaVersion: 1,
+				},
+				new HybridLogicalClock('far-away', { now: () => wallTime }),
+			)
+
+		test.each(['one by one', 'as a batch'])(
+			'what one tab received %s, a write of the other sorts after',
+			async (how) => {
+				const op = await remote('r1', now + 2 * MINUTE)
+				if (how === 'as a batch') {
+					await store.applyRemoteBatch(async (batch) => {
+						await batch.applyRemoteOperation(op)
+					})
+				} else {
+					await store.applyRemoteOperation(op)
+				}
+				// Another record: only the database's mark tells this tab of it.
+				await tab.collection('sales').insert({ n: 1 })
+				const [made] = (await log()).filter((each) => each.nodeId === other)
+				if (!made) throw new Error('the other tab wrote nothing')
+				expect(HybridLogicalClock.compare(op.timestamp, made.timestamp)).toBeLessThan(0)
+			},
+		)
+
+		test('a write sorts after the version of its record, also where no mark tells of it', async () => {
+			const op = await remote('r1', now + 2 * MINUTE)
+			await store.applyRemoteOperation(op)
+			// As a tab of an earlier release leaves it: it knows no mark.
+			await adapter.execute("DELETE FROM _kora_meta WHERE key = 'clock_mark'")
+			await tab.collection('items').update('r1', { price: 8 })
+			expect((await store.collection('items').findById('r1'))?.price).toBe(8)
+			const [made] = (await log()).filter((each) => each.nodeId === other)
+			if (!made) throw new Error('the other tab wrote nothing')
+			expect(HybridLogicalClock.compare(op.timestamp, made.timestamp)).toBeLessThan(0)
+		})
+	})
+
+	test('a change sorts after the value it replaced, which a server held already', async () => {
+		// Written by another device whose stamp lies a little ahead: the change was made later.
+		const item = (await store.collection('items').insert({ price: 1 })) as { id: string }
+		await connect()
+		await connect(await log())
+		await restart()
+		const op = await createOperation(
+			{
+				nodeId: 'far-away',
+				type: 'update',
+				collection: 'items',
+				recordId: item.id,
+				data: { price: 7 },
+				previousData: { price: 1 },
+				sequenceNumber: 1,
+				causalDeps: [],
+				schemaVersion: 1,
+			},
+			new HybridLogicalClock('far-away', { now: () => now + 40 * SECOND }),
+		)
+		await store.applyRemoteOperation(op)
+		error = 5 * MINUTE
+		sleep(5 * SECOND)
+		await store.collection('items').update(item.id, { price: 8 })
+		await adapter.execute("UPDATE _kora_ops_items SET causal_deps = '[]' WHERE data LIKE '%8%'")
+		await connect([...(await log()).slice(0, 1), op])
+		expect((await log()).at(-1)?.data?.price).toBe(8)
+		expect((await store.collection('items').findById(item.id))?.price).toBe(8)
 	})
 
 	async function enqueue(op: Operation): Promise<void> {

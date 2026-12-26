@@ -180,7 +180,7 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 - A reconnect succeeds only once the new session reaches streaming. The backoff starts at
   `reconnectInterval` (1 s), doubles up to `maxReconnectInterval` (30 s) with 25% jitter, and
   resets only after a connection stayed up for 10 s.
-- A server that does not answer the handshake within 60 s is given up, and the client retries.
+- A server that does not answer the handshake within 60 s is given up, and the client retries. It then waits twice as long each time, up to 8 minutes, until a server answers.
 
 ## Handshake fields
 
@@ -201,6 +201,7 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 | `handshake-response` | `accepted`, `rejectReason`, `supportedSchemaMin/Max` | The verdict. |
 | `handshake-response` | `acceptedScope`, `acceptedDownlinkScopes`, `acceptedUplinkScopes` | The scopes the server granted. |
 | `handshake-response` | `serverTime`, `serverMaxDeliverySequence`, `heartbeatIntervalMs`, `blobStorageEnabled`, `blobPossessionProof`, `nodeToken`, `protocolVersion` | Session facts. |
+| `handshake-response` | `acceptsTimestampsThrough` | Only when the log holds a timestamp further ahead than the server accepts new ones: the newest it holds, up to which it goes on accepting (see [Clock integrity](/guide/clock-integrity#when-the-server-s-clock-was-wrong)). |
 | `handshake-response` | `acceptsDeviceStatus` | The server records device health; the client may send `device-status`. |
 | `handshake-response` | `authoritativeNodeIds` | The explicit authoritative node ids: legacy server ids (from before beta.13) and configured extras. Every `kora:server:` id is authoritative by its prefix whether listed or not. Clients keep the union of every id they learn and re-fold affected records when it grows. |
 | `handshake-response` | `revokedAuthoritativeNodeIds` | Explicit ids the deployment revoked (permanent): clients drop them for good and re-fold. |
@@ -346,7 +347,7 @@ Envelope (`SyncEnvelope`):
 | 22 | `chunkBytes` | string (base64) | 47 | `protocolVersion` | uint32 |
 | 23 | `hasBytes` | bool | 48 | `revokedAuthoritativeNodeIds` | repeated string |
 | 24 | unused, never reuse | | 49 | `extJson` | string (`{ set?, unset? }`) |
-| 25 | `blobStorageEnabled` | bool | | | |
+| 25 | `blobStorageEnabled` | bool | 50 | `acceptsTimestampsThrough` | int64 |
 
 Operation (`SyncOperation`, envelope field 11):
 
