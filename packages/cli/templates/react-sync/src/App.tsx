@@ -98,7 +98,7 @@ export function App() {
 				</div>
 			</div>
 
-			{(status.clockWarning || status.status === 'clock-error') && (
+			{status.clockWarning && (
 				<div className="clock-error-banner">
 					<strong>
 						This device's clock looks wrong (about{' '}
