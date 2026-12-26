@@ -8432,6 +8432,10 @@ export class SyncEngine {
 		}
 		const previous = this.state
 		this.state = newState
+		// A write made while the session was being closed can still have been taken for upload,
+		// after the others went back to the queue. Nothing resolves it any more, and it would
+		// hold up every upload of the next session.
+		if (newState === 'disconnected') this.returnAllInFlightUploads()
 		// Diagnostics are emitted while connected only: a disconnected engine owns no
 		// interval (a stopped Node client must be able to exit). Started here, before the
 		// listeners run, so a listener that ends the session stops them again.
