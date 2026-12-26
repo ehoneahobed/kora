@@ -476,6 +476,7 @@ function useSyncStatus(): SyncStatusInfo
 | `conflicts` | `number` | Merge conflicts seen this session. |
 | `clockSkewMs` | `number \| null` | Server time minus local time at the last handshake (negative: this device is fast). |
 | `clockWarning` | `'fast' \| 'slow' \| null` | Set when this device's clock is wrong enough to tell the person (more than 60 seconds fast or 10 minutes slow). Sync goes on. |
+| `reason` / `waitsUntil` | `string` / `number` | With `clock-error`: why sync waits, and until when (ms) if that is known. See [Clock integrity](/guide/clock-integrity#when-sync-still-waits-clock-error). |
 | `initialSync` | `{ complete, receivedBatches, totalBatches, progress }` | First-sync progress. |
 | `deliveryWatermark` / `serverFrontier` | `number` / `number \| null` | Delivery applied without gaps, and the server's newest delivery sequence. |
 | `heldOperations` | `number` | Unsynced writes of another user who shared this local database. They wait (not counted in `pendingOperations`; writes still in memory before the store opens are) until that user signs in again on this device. |

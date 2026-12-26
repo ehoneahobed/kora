@@ -109,7 +109,17 @@ export interface SyncStatusInfo {
 	/** Current developer-facing status */
 	status: SyncStatus
 	phase?: SyncPhase
+	/**
+	 * Why sync waits, when `status` alone does not say. For `clock-error`: `'change-from-future'`
+	 * (a change other devices may hold is stamped later than the server accepts yet, see
+	 * `waitsUntil`), `'server-clock-behind'` or `'timestamps-refused'`.
+	 */
 	reason?: string
+	/**
+	 * With reason `'change-from-future'`: when the server will accept what waits, in milliseconds
+	 * of real time. Sync goes on by itself then.
+	 */
+	waitsUntil?: number
 	/** True when the engine is actively trying to re-establish a transport session. */
 	reconnecting: boolean
 	/** Number of operations waiting to be sent */

@@ -110,6 +110,19 @@ export function App() {
 				</div>
 			)}
 
+			{status.status === 'clock-error' &&
+				!status.clockWarning &&
+				status.reason !== 'timestamps-refused' && (
+					<div className="clock-error-banner">
+						<strong>Sync waits for the server's clock.</strong> Your changes are saved on this
+						device
+						{status.waitsUntil
+							? ` and are sent after ${new Date(status.waitsUntil).toLocaleString()}`
+							: ''}
+						.
+					</div>
+				)}
+
 			{error && <div className="auth-error">{error}</div>}
 
 			<div className="stats">

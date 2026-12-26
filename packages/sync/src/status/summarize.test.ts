@@ -98,6 +98,23 @@ describe('summarizeSyncStatus', () => {
 		)
 	})
 
+	test('waiting for the server’s clock does not ask the person to set this device’s', () => {
+		const waitsUntil = Date.parse('2026-03-02T08:00:00Z')
+		const waiting = summarizeSyncStatus(
+			status({ status: 'clock-error', reason: 'change-from-future', waitsUntil }),
+		)
+		expect(waiting).toMatchObject({ state: 'clock-error', title: 'Waiting for the server' })
+		expect(waiting.detail).toContain(new Date(waitsUntil).toLocaleString())
+		const behind = summarizeSyncStatus(
+			status({ status: 'clock-error', reason: 'server-clock-behind' }),
+		)
+		expect(behind.detail).toBe('The server’s clock is behind. Changes stay on this device.')
+		const refused = summarizeSyncStatus(
+			status({ status: 'clock-error', reason: 'timestamps-refused' }),
+		)
+		expect(refused.title).toBe('Check the clock')
+	})
+
 	test('an app without sync is local only and ok', () => {
 		expect(
 			summarizeSyncStatus(status({ status: 'offline' }), { syncConfigured: false }),
