@@ -129,6 +129,49 @@ is the empty signature and is stored under the bare `_kora_meta` key.
   the default and live views are never evicted, and eviction deletes the persisted row. Eviction
   is safe by construction: an evicted view back-fills from 0 when next visited.
 
+## Full downloads in pages
+
+Under access rules, a device moves from what it holds to what the rules grant it with a *re-scope
+unit*: a narrowing of its own records, then the current state of each record it gained. A unit used to
+be one batch, because three things have to hold:
+
+1. The narrowing speaks of the device's state exactly at the unit's base. Operations after the base
+   come after the unit, and the watermark may not pass anything that was not applied.
+2. The rules key says "narrowed to these rules, and complete under them". The device may have it only
+   when all of the unit is stored.
+3. The entries show the store as it was when they were read (at or above `through`, the log's head
+   when the unit was planned). A retraction at or below `through` must not undo one.
+
+None of them needs the unit to be one *message*. A unit that does not fit `deliveryBatchBytes` is sent
+at the handshake as pages: batches that start and end at the watermark (1), each with a provisional
+rules key instead of the real one (2), in the order of the store's record ids. After the last page the
+ordinary stream runs from the watermark. It repeats what the entries already show, and brings what
+changed since a page was read. The real key follows when the watermark reaches `through`, or the join
+of the last group in the unit.
+
+- **Nothing the device may not read is sent.** The memberships are read again before each page, after
+  its records were read. If the plan no longer stands, the session ends.
+- **It resumes.** The provisional key holds the position, `base`, `through`, and a digest of what the
+  unit was planned from (rules, index generation, view, schema version, history epoch, memberships).
+  The server compares the digest at the handshake: the same, and it goes on after the last page
+  stored; different, and it plans a new unit. A group joined after `through` is not part of the
+  digest, so it does not throw a download away. It comes with the stream.
+- **It always makes progress.** One page stored is one page fewer, whatever ends the connection.
+- **Leftovers go.** The narrowing of a new plan drops what an abandoned download may have left of a
+  group joined since that download was planned: the history gate hides the retractions that would
+  otherwise remove it. The device's own writes to such a group that were still unsent are sent back to
+  it as entries once the server has them.
+- **A unit in the middle of the stream** (a connected device joins a large group) that does not fit
+  ends the session, and the handshake sends it in pages.
+
+Two rules of the ordinary stream cover records that move between groups while a unit is read:
+
+- An operation that moves a record from one group the user may read to another, or brings a deleted
+  record back, carries the whole record. The unit may have been read when the record was in neither
+  the part the device gained nor the part it had.
+- An operation that moves a record from a group the user has into one they join later retracts it.
+  The join brings it back.
+
 ## Guarantees
 
 - No in-scope operation is skipped: the watermark never passes an operation the client has not
@@ -154,11 +197,14 @@ is the empty signature and is stored under the bare `_kora_meta` key.
 
 - Server: `packages/server/src/store/delivery-sequence.test.ts`,
   `packages/server/src/session/delivery-stream.test.ts`,
-  `packages/server/src/session/delivery-anchor.test.ts`.
+  `packages/server/src/session/delivery-anchor.test.ts`,
+  `packages/server/tests/integration/paged-download.test.ts`.
 - Client: `packages/sync/src/engine/delivery-watermark.test.ts`, `delivery-anchor.test.ts`,
   `delivery-position.test.ts`; wire: `packages/sync/src/protocol/delivery-fields-wire.test.ts`.
 - End to end: `packages/test/tests/delivery-watermark-convergence.test.ts` and
-  `delivery-log-rewind.test.ts`.
+  `delivery-log-rewind.test.ts`. `paged-download-convergence.test.ts` runs random histories of
+  writes, moves, grants, rule deploys, cut connections and restarts, and compares every device with
+  what the rules let it read.
 - Chaos (`ChaosTransport.dropPredicate` for deterministic faults): drop one streaming relay,
   deliver a later operation, reconnect, and the dropped one is recovered; a retriable apply
   failure mid-initial-sync is retried after resume, not skipped; for a scoped client a drop-gap is

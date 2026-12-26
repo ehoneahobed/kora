@@ -103,6 +103,8 @@ A body over `maxRequestBodyBytes` (or `maxBackupBytes`) is answered `413` before
 | `maxBufferedBytes` | 32 MiB | Unsent bytes before a slow consumer is disconnected. |
 | `deliveryHighWaterBytes` | 1 MiB | Queued bytes above which a client's delivery stream pauses. |
 | `deliveryMaxUnackedBytes` | 2 MiB | Delivery bytes a client may have sent but not acknowledged before its stream pauses. Also bounds what one retransmission repeats after a client freezes. `0` disables it |
+| `deliveryBatchBytes` | 1 MiB | Most bytes of operations in one delivery batch or one page of a [full download](/guide/sync-protocol#full-downloads). `batchSize` bounds a batch by count as well; a larger single operation goes alone. |
+| `fullDownloads` | `{ maxConcurrent: 4 }` | How many paged full downloads (a new device's first one under access rules, mostly) the server sends at once. The rest wait in turn; ordinary sync never waits. |
 | `perMessageDeflate` | on | Compress messages of 1 KiB or more. |
 | `sessionRevalidationIntervalMs` | 30 s | Re-check every live session's credential and scope. |
 | `httpSessionIdleTimeoutMs` | 2 min | HTTP long-poll sessions without requests are closed. |
@@ -336,6 +338,15 @@ the database does not answer (`close` waits at most 5 s for calls already made).
 
 While an entry has no runtime, its built app is still served, so the app opens and works offline.
 `open(runtime)` brings it back, on the same store or a new one.
+
+### New devices take turns
+
+A device's first download is the heaviest thing a runtime does. `fullDownloads` on
+`createSharedServer` limits how many run at once: `maxConcurrent` over the whole process (4) and
+`maxPerStore` for one runtime (2). The rest wait, and the runtimes take turns, so fifty new devices of
+one customer do not hold up another's. Only downloads of more than one page count, and ordinary sync
+never waits. A device that takes more than ten seconds to store a page gives its turn to the next one
+waiting and queues again. The option replaces any `syncOptions.fullDownloads` of a runtime.
 
 ### What a failure reaches
 

@@ -1,0 +1,22 @@
+---
+"@korajs/server": minor
+"@korajs/sync": minor
+---
+
+Under access rules, a device's first download, and the full re-scope after a rules deploy or a large grant, is now sent in pages. It used to be built whole in memory and sent as one message. Once that message passed `maxBufferedBytes` (32 MiB) the server cut the device off at every attempt, so no new device could join, and a larger one exhausted the server's memory.
+
+- **Bounded by bytes.** Pages and all other delivery batches hold at most `deliveryBatchBytes` of operations (new option, 1 MiB by default), besides the `batchSize` count. A larger single record goes alone. A page is read from the store only after the device stored the one before, with bulk reads instead of several queries per record.
+- **Resumes.** A cut connection or a restarted server costs at most one page. If the user's grants or the rules change meanwhile, the download is planned anew.
+- **Takes turns.** At most `fullDownloads.maxConcurrent` paged downloads (4) run at once. `createSharedServer` takes `fullDownloads` for the whole process, with `maxPerStore` (2), and its runtimes take turns. Ordinary sync never waits.
+- **Never "synced" half way.** While part of a download is still to come, `status` is `'syncing'`, and `initialSync.complete`, `activeViewComplete` and the offline completion stay false.
+
+Devices on 1.0.0-beta.15 get pages too, without an update. An updated device works with a beta.15 server as before.
+
+Four faults of record delivery under access rules are fixed with it:
+
+- A device that lost a group while it was cut off right after receiving it kept the group's records.
+- A record that moved from a group the user had just joined to one they already had could be missing on their device.
+- A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
+- A device's own unsent write to a group it left and joined again could disappear from that device.
+
+Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.

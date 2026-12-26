@@ -147,6 +147,31 @@ full. If the store cannot apply a narrowing, delivery stops at that batch and sa
 `ACCESS_NARROWING_UNSUPPORTED` for a store without `applyCollectionNarrowing`), and resumes with
 `sync:apply-recovered` once it applies.
 
+### Full downloads {#full-downloads}
+
+What a new device may read under access rules, or a device that is re-scoped in full, can be far
+more than one message should hold. The server sends it in pages:
+
+- A page is a batch with `baseDeliverySequence` equal to `maxDeliverySequence`: the device's
+  watermark. The device stores it and stays where it is. The first page is the narrowing alone.
+- Pages, like every delivery batch, hold at most `deliveryBatchBytes` (1 MiB) of operations. A
+  larger single record goes alone.
+- The server sends a page only when the one before was acknowledged, and reads it from the database
+  only then. Before each one it checks the memberships again: if what the download was planned from
+  changed, the session ends with a retriable `SCOPE_CHANGED` and the download is planned anew.
+- Each page carries a **provisional** `accessRulesKey` (it starts with `kora:partial:`) that says how
+  far the download got. The device keeps it like any other key and names it when it reconnects, so a
+  cut connection or a restarted server continues after the last page stored. The key is opaque to the
+  device, and a forged one gains nothing: what is sent always comes from the rules in force.
+- After the last page the ordinary stream goes on from the watermark and brings what changed
+  meanwhile. The real key follows once the device's watermark is past that. Until then the device is
+  not `synced`.
+
+A download that fits one batch is sent as one, with the stream's first batch.
+
+A server sends a limited number of paged downloads at once (`fullDownloads`); the others wait their
+turn. A device that waits stays connected, uploads its own writes, and shows `syncing`.
+
 The design note is `docs/design/durable-delivery.md` in the repository.
 
 ## Quarantine
@@ -191,7 +216,8 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 | `handshake` | `syncScope`, `syncQueries` | What the client asks for; the server's grant can only be narrowed by it. The client sends at most 500 query views; the server refuses more than `maxSyncQueries` (default 1000, `SYNC_QUERIES_LIMIT`) or a malformed list (`INVALID_SYNC_QUERIES`). |
 | `handshake` | `lastDeliverySequence`, `acceptedScopeKey`, `acceptedScopeWatermark` | Where the delivery stream resumes. |
 | `handshake` | `lastDeliveryAnchor`, `acceptedScopeAnchor` | The delivery anchors that go with those watermarks (see [Delivery watermark](#delivery-watermark)). |
-| `handshake` | `accessRulesKey` | The read rules the device was last fully re-scoped under (access rules). |
+| `handshake` | `accessRulesKey` | The read rules the device was last fully re-scoped under, or how far a [full download](#full-downloads) got (access rules). |
+| `handshake` | `pagedDownload` | Capability: the client stores the pages of a [full download](#full-downloads) as they come. A client without it (beta.15 and earlier) is sent pages too, each with a narrowing that narrows nothing, which has the same effect there. |
 | `handshake` | `scopeExitPolicy` | `'retract'` when the app set `scopeExit: 'retract'`. |
 | `handshake` | `supportsScopeDisjunction`, `orderedRetractions` | Capabilities (beta.15): the client reads `$or` grants (without it, a grant with `$or` is refused `CLIENT_TOO_OLD`), and applies retractions at their stream position. |
 | `handshake` | `nodeToken` | An anonymous device's secret for its node id. |

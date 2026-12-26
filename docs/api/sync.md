@@ -75,7 +75,7 @@ if (result?.outcome === 'blocked') console.warn(result.failure.code)
 | `conflicts` | Merge conflicts seen this session. |
 | `clockSkewMs` | Server minus local clock, measured at the handshake. |
 | `deliveryWatermark?`, `serverFrontier?`, `hasInFlightDeliveryBatch?` | Download progress (see [Delivery watermark](/guide/sync-protocol#delivery-watermark)). |
-| `initialSync?` | `{ complete, receivedBatches, totalBatches, progress, first? }`. The counters restart every session; `first` is true only when this session's catch-up started from nothing (delivery watermark 0), the device's first download. |
+| `initialSync?` | `{ complete, receivedBatches, totalBatches, progress, first? }`. The counters restart every session; `first` is true only when this session's catch-up started from nothing (delivery watermark 0), the device's first download. `complete` stays false, and `status` stays `'syncing'`, while part of a [full download](/guide/sync-protocol#full-downloads) is still to come. |
 | `activeViewId?`, `activeViewComplete?` | Query-view download state. |
 | `blockedFailure?` | The `ActiveApplyFailure` blocking delivery (`operationId`, `collection`, `recordId`, `code`, `message`, `retriable`, `firstSeenAt`, `retryCount`), if any. |
 | `heldOperations?`, `heldNodes?` | Held writes. |
