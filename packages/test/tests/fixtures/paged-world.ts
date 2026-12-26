@@ -351,6 +351,8 @@ export class Device {
 	diesAfterCommit = false
 	/** Every batch the server sent it, over all its connections. */
 	readonly received: Extract<SyncMessage, { type: 'operation-batch' }>[] = []
+	/** Batches that reach it on a connection; the rest are lost on the way. */
+	hears = Number.POSITIVE_INFINITY
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -385,6 +387,10 @@ export class Device {
 		return this.transport?.isConnected() === true
 	}
 
+	get watermark(): number {
+		return this.engine?.getStatus().deliveryWatermark ?? 0
+	}
+
 	get status(): string {
 		return this.engine?.getStatus().status ?? 'offline'
 	}
@@ -404,6 +410,7 @@ export class Device {
 				void client.disconnect()
 				return
 			}
+			if (message.type === 'operation-batch' && batches >= this.hears) return
 			this.inspect(message)
 			deliver(message)
 			if (message.type === 'operation-batch' && ++batches >= cutAfter) {

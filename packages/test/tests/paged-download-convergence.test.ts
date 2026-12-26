@@ -595,16 +595,18 @@ describe('a download whose records name each other', () => {
 		await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
 		await insert('comments', 'c1', comment())
 		await made.server.access.grant({ ...membership, role: 'view' })
-		for (let i = 0; i < 20; i++) await insert('kinds', `k${i}`, { name: 'later' })
+		for (let i = 0; i < 20; i++) await insert('labels', `l${i}`, { name: 'later' })
 		await made.stopAnd('keepCopy')
 		await made.server.access.revoke(membership)
 		const device = new Device(made, 'bob', 'bob')
 		await device.open()
 		made.devices.push(device)
 		// It gets as far as a place where bob was in the group, and was told he is not.
-		await device.connect(4)
-		await until(() => !device.connected(), 'the line to be cut')
+		device.hears = 1
+		await device.connect()
+		await until(() => device.watermark > 0, 'the first batch to be stored')
 		await made.stopAnd('putBack')
+		device.hears = Number.POSITIVE_INFINITY
 		await device.catchUp()
 		expect(await ids(device)).toEqual(['c1'])
 		await made.close()
