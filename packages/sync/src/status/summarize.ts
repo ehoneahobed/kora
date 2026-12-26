@@ -184,6 +184,20 @@ export function summarizeSyncStatus(
 				detail: 'Unlock your data to keep syncing',
 			}
 		case 'clock-error':
+			if (info.waitsUntil !== undefined || info.reason === 'server-clock-behind') {
+				const until =
+					info.waitsUntil === undefined
+						? ''
+						: ` until ${new Date(info.waitsUntil).toLocaleString()}`
+				return {
+					...base,
+					downloading,
+					state: 'clock-error',
+					tone: 'attention',
+					title: 'Waiting for the server',
+					detail: `The server’s clock is behind. Changes stay on this device${until}.`,
+				}
+			}
 			return {
 				...base,
 				downloading,

@@ -302,6 +302,7 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 			idMapping: {},
 			rebasedCount: 0,
 			newMaxTimestamp: null,
+			waitsForStamp: null,
 		})
 
 		const unknownResult = await store.rebaseUnsyncedOperations(['does-not-exist'], realNow)

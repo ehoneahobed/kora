@@ -1,4 +1,5 @@
 import type { SyncDiagnostics } from '@korajs/sync'
+import { OFFLINE_SYNC_STATUS } from '@korajs/sync/lite'
 import type { KoraConfig } from './types'
 
 /**
@@ -8,26 +9,7 @@ import type { KoraConfig } from './types'
 export function offlineSyncDiagnostics(config: KoraConfig): SyncDiagnostics {
 	return {
 		state: 'disconnected' as const,
-		status: {
-			status: 'offline' as const,
-			phase: 'offline' as const,
-			reconnecting: false,
-			pendingOperations: 0,
-			lastSyncedAt: null,
-			lastSuccessfulPush: null,
-			lastSuccessfulPull: null,
-			conflicts: 0,
-			clockSkewMs: null,
-			clockWarning: null,
-			inFlightUploadOperations: 0,
-			hasInFlightDeliveryBatch: false,
-			activeViewId: '',
-			activeViewComplete: false,
-			initialSync: { complete: false, receivedBatches: 0, totalBatches: null, progress: null },
-			deliveryWatermark: 0,
-			serverFrontier: null,
-			blockedFailure: null,
-		},
+		status: OFFLINE_SYNC_STATUS,
 		nodeId: '',
 		url: config.sync?.url ?? '',
 		schemaVersion: config.schema.version,

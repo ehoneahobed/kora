@@ -625,6 +625,8 @@ export class SyncEngine {
 	private handshakeTimeouts = 0
 	/** Uploads refused as future-stamped since the server last stored one. */
 	private timestampRefusals = 0
+	/** When the server accepts a change that must keep a stamp from the future; null: none. */
+	private waitsUntil: number | null = null
 	/** Operations the last clock rebase replaced, for a write that was still being queued. */
 	private rebasedOperations = new Map<string, Operation>()
 	private blobStorageEnabled = false
@@ -1799,7 +1801,7 @@ export class SyncEngine {
 				// A block outranks plain offline: the user must act
 				// (fix the clock / upgrade the schema) before sync can resume.
 				if (this.clockBlocked) {
-					return { ...base, status: 'clock-error' }
+					return { ...base, ...this.clockWait(), status: 'clock-error' }
 				}
 				if (this.schemaBlocked) {
 					return { ...base, status: 'schema-mismatch' }
@@ -1809,9 +1811,12 @@ export class SyncEngine {
 			case 'handshaking':
 				// Still blocked until a handshake measures the clock again: the attempts that
 				// check it must not make the status flicker.
-				if (this.clockBlocked) return { ...base, status: 'clock-error' }
+				if (this.clockBlocked) return { ...base, ...this.clockWait(), status: 'clock-error' }
 				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'syncing':
+				if (this.waitsUntil !== null && this.timestampRefusals > 0) {
+					return { ...base, ...this.clockWait(), status: 'clock-error' }
+				}
 				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'streaming':
 				// While the server has not confirmed the rules key, part of a full download is still
@@ -1828,7 +1833,7 @@ export class SyncEngine {
 				}
 			case 'error':
 				if (this.clockBlocked) {
-					return { ...base, status: 'clock-error' }
+					return { ...base, ...this.clockWait(), status: 'clock-error' }
 				}
 				return { ...base, status: this.schemaBlocked ? 'schema-mismatch' : 'error' }
 		}
@@ -1951,6 +1956,13 @@ export class SyncEngine {
 		if (this.remeasureTimer === null) return
 		clearTimeout(this.remeasureTimer)
 		this.remeasureTimer = null
+	}
+
+	/** What a `clock-error` waits for. */
+	private clockWait(): Pick<SyncStatusInfo, 'reason' | 'waitsUntil'> {
+		if (this.serverClockBehind) return { reason: 'server-clock-behind' }
+		if (this.waitsUntil === null) return { reason: 'timestamps-refused' }
+		return { reason: 'change-from-future', waitsUntil: this.waitsUntil }
 	}
 
 	/** Whether the person should be told to set this device's clock, and which way it is off. */
@@ -4051,6 +4063,7 @@ export class SyncEngine {
 		acceptsThrough: number,
 		held: VersionVector,
 	): Promise<void> {
+		this.waitsUntil = null
 		// Optional store capability — hand-rolled SyncStore implementations
 		// without it silently keep the old (blocked-until-time-catches-up) behavior.
 		const rebase = this.store.rebaseUnsyncedOperations?.bind(this.store)
@@ -4079,6 +4092,9 @@ export class SyncEngine {
 				Date.now() + (this.currentClockSkew() ?? 0),
 				{ serverVector: held, sentOpIds: sent, acceptsThroughMs: acceptsThrough },
 			)
+			if (typeof result.waitsForStamp === 'number') {
+				this.waitsUntil = result.waitsForStamp - SERVER_FUTURE_TOLERANCE_MS
+			}
 			if (result.rebasedCount === 0) return
 			// The store re-stamps more than is queued here (operations not read from the log yet,
 			// or of another person on this device): only what was queued is queued again.
@@ -6580,7 +6596,7 @@ export class SyncEngine {
 			// the next handshake measures the clock again and re-stamps what was refused. Refused
 			// again, or with a store that cannot re-stamp, the app is told to have the clock set.
 			this.timestampRefusals++
-			if (this.timestampRefusals > 1 || !this.correctsClock()) {
+			if (this.timestampRefusals > 1 || this.waitsUntil !== null || !this.correctsClock()) {
 				this.clockBlocked = true
 				this.emitter?.emit({
 					type: 'sync:clock-skew',

@@ -13,4 +13,8 @@ The outbound queue follows the operation log in the same transaction. A device t
 
 A write that a server acknowledged once never gets another id, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could send it a second time under a new id, and devices that held the first applied its increments twice.
 
+Unsent changes of an earlier release are corrected as well, also those that never reached the queue and those made after going back to that release for a while.
+
+While such a write waits for the server's clock, the status says so: `reason` and `waitsUntil` beside `clock-error`, shown by the React templates and `summarizeSyncStatus`.
+
 More than 32,766 unsent changes no longer fail with "too many SQL variables", and a queue step that fails no longer reads as synced. Includes over large result sets are read in parts for the same reason.

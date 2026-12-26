@@ -1,6 +1,9 @@
-import { HybridLogicalClock, generateUUIDv7 } from '@korajs/core'
+import { HybridLogicalClock, generateUUIDv7, quoteIdent } from '@korajs/core'
 import type { TimeSource } from '@korajs/core'
 import { monotonicNow } from '@korajs/core/internal'
+import { LOCAL_NODES_TABLE } from '../sync/local-sync-records'
+import { loadOwnSharedThrough } from '../sync/sync-durability'
+import { loadLastAckedServerVector } from '../sync/sync-state'
 import type { StorageAdapter, Transaction } from '../types'
 
 /**
@@ -22,7 +25,10 @@ export const CLOCK_RUNS_TABLE = '_kora_clock_runs'
 /** `_kora_meta` key: how wrong this device's clock was, and when, at the last measurement. */
 export const CLOCK_ERROR_META_KEY = 'clock_error'
 
-/** The run given to writes an earlier release queued, about whose clock nothing is known. */
+/** `_kora_meta` key prefix, by node: see {@link noteTimedThrough}. */
+const CLOCK_TIMED_META_PREFIX = 'clock_timed_through:'
+
+/** How the runs given to an older release's writes begin: of their clock nothing is known. */
 export const LEGACY_CLOCK_RUN = 'legacy'
 
 /** The last measurement against a server. */
@@ -228,38 +234,90 @@ export function carriesDeviceTime(clock: HybridLogicalClock): clock is StoreCloc
 	return 'time' in clock
 }
 
-/** Create the tables (idempotent), and take over what an earlier release had queued. */
+/**
+ * Note that this release numbered a node's operations up to `sequence`: it recorded when each
+ * was made, or knew their times to be right. What an older release adds stays above it.
+ */
+export async function noteTimedThrough(
+	db: Pick<Transaction, 'execute'>,
+	nodeId: string,
+	sequence: number,
+): Promise<void> {
+	await db.execute(
+		`INSERT INTO _kora_meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))`,
+		[`${CLOCK_TIMED_META_PREFIX}${nodeId}`, String(sequence)],
+	)
+}
+
+/**
+ * Create the tables (idempotent), and take over what an older release wrote and never sent:
+ * before the upgrade, or when a device went back to that release for a while. Read from the log,
+ * since a write can be missing from the queue (the app closed before it got there).
+ *
+ * What is known of such a write: it was made before this open and after everything the node
+ * had written by then, whose order its sequence number tells even where a clock set back
+ * stamped it earlier. Its time is its stamp, by a clock of which nothing was recorded. All
+ * writes found by one open are taken as one run.
+ *
+ * Costs one query over the local nodes when there is nothing to take over.
+ *
+ * @param nodeId - The store's node, beside the registered ones
+ */
 export async function ensureClockTables(
 	adapter: StorageAdapter,
 	collections: readonly string[],
+	nodeId: string,
 ): Promise<void> {
 	const present = await adapter.query<{ name: string }>(
 		"SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
 		[CLOCK_PENDING_TABLE],
 	)
-	if (present.length > 0) return
-	await adapter.transaction(async (tx) => {
-		await tx.execute(
-			`CREATE TABLE IF NOT EXISTS ${CLOCK_RUNS_TABLE} (id TEXT PRIMARY KEY NOT NULL, error REAL NOT NULL, known INTEGER NOT NULL, began INTEGER)`,
-		)
-		await tx.execute(
-			`CREATE TABLE IF NOT EXISTS ${CLOCK_PENDING_TABLE} (node_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, run TEXT NOT NULL, at INTEGER NOT NULL, after TEXT, PRIMARY KEY (node_id, sequence_number)) WITHOUT ROWID`,
-		)
-		const queued = await tx.query<{ n: number }>('SELECT COUNT(*) AS n FROM _kora_sync_queue')
-		if (Number(queued[0]?.n ?? 0) === 0) return
-		await tx.execute(`INSERT INTO ${CLOCK_RUNS_TABLE} (id, error, known) VALUES (?, 0, 0)`, [
-			LEGACY_CLOCK_RUN,
-		])
-		for (const collection of collections) {
-			// Its timestamp is all that is known of when it was made.
+	if (present.length === 0) {
+		await adapter.transaction(async (tx) => {
 			await tx.execute(
-				`INSERT OR IGNORE INTO ${CLOCK_PENDING_TABLE} (node_id, sequence_number, run, at, after)
-				 SELECT o.node_id, o.sequence_number, ?, CAST(substr(o.timestamp, 1, 15) AS INTEGER), NULL
-				 FROM _kora_sync_queue q JOIN "_kora_ops_${collection}" o ON o.id = q.id
-				 WHERE q.payload NOT LIKE '%"_sent":1%'`,
-				[LEGACY_CLOCK_RUN],
+				`CREATE TABLE IF NOT EXISTS ${CLOCK_RUNS_TABLE} (id TEXT PRIMARY KEY NOT NULL, error REAL NOT NULL, known INTEGER NOT NULL, began INTEGER)`,
 			)
+			await tx.execute(
+				`CREATE TABLE IF NOT EXISTS ${CLOCK_PENDING_TABLE} (node_id TEXT NOT NULL, sequence_number INTEGER NOT NULL, run TEXT NOT NULL, at INTEGER NOT NULL, after TEXT, PRIMARY KEY (node_id, sequence_number)) WITHOUT ROWID`,
+			)
+		})
+	}
+	const behind = await adapter.query<{ node_id: string; sequence_number: number; timed: number }>(
+		`SELECT v.node_id, v.sequence_number, COALESCE(CAST(m.value AS INTEGER), 0) AS timed
+		 FROM _kora_version_vector v LEFT JOIN _kora_meta m ON m.key = '${CLOCK_TIMED_META_PREFIX}' || v.node_id
+		 WHERE v.sequence_number > COALESCE(CAST(m.value AS INTEGER), 0)
+		 AND (v.node_id = ? OR v.node_id IN (SELECT node_id FROM ${LOCAL_NODES_TABLE}))`,
+		[nodeId],
+	)
+	if (behind.length === 0) return
+	const acknowledged = await loadLastAckedServerVector(adapter)
+	const run = `${LEGACY_CLOCK_RUN}:${generateUUIDv7()}`
+	await adapter.transaction(async (tx) => {
+		await tx.execute(`INSERT INTO ${CLOCK_RUNS_TABLE} (id, error, known) VALUES (?, 0, 0)`, [run])
+		for (const node of behind) {
+			// A server had these: they keep their stamps.
+			const settled = Math.max(
+				node.timed,
+				acknowledged.get(node.node_id) ?? 0,
+				await loadOwnSharedThrough(tx, node.node_id),
+			)
+			for (const collection of settled < node.sequence_number ? collections : []) {
+				await tx.execute(
+					`INSERT OR IGNORE INTO ${CLOCK_PENDING_TABLE} (node_id, sequence_number, run, at, after)
+					 SELECT o.node_id, o.sequence_number, ?, CAST(substr(o.timestamp, 1, 15) AS INTEGER), NULL
+					 FROM ${quoteIdent(`_kora_ops_${collection}`)} o
+					 WHERE o.node_id = ? AND o.sequence_number > ? AND NOT EXISTS (
+					  SELECT 1 FROM _kora_sync_queue q WHERE q.id = o.id AND q.payload LIKE '%"_sent":1%')`,
+					[run, node.node_id, settled],
+				)
+			}
+			await noteTimedThrough(tx, node.node_id, node.sequence_number)
 		}
+		await tx.execute(
+			`DELETE FROM ${CLOCK_RUNS_TABLE} WHERE id = ? AND NOT EXISTS (SELECT 1 FROM ${CLOCK_PENDING_TABLE} WHERE run = ?)`,
+			[run, run],
+		)
 	})
 }
 

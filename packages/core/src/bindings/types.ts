@@ -35,6 +35,13 @@ export interface KoraBindingSyncStatus {
 	 * much is `clockSkewMs`. Sync itself goes on, unless `status` is `clock-error`.
 	 */
 	clockWarning?: 'fast' | 'slow' | null
+	/**
+	 * Why sync waits, when `status` alone does not say. For `clock-error`: `'change-from-future'`
+	 * (see `waitsUntil`), `'server-clock-behind'` or `'timestamps-refused'`.
+	 */
+	reason?: string
+	/** With reason `'change-from-future'`: when sync goes on by itself, in milliseconds. */
+	waitsUntil?: number
 }
 
 /** Minimal sync bridge surface exposed on `createApp().sync`. */

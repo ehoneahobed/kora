@@ -242,6 +242,13 @@ describe('a server put back from an older copy', () => {
 				expect((await each.get('items', item.id))?.stock, each.name).toBe(7)
 				expect(await sales(each), each.name).toEqual(before)
 			}
+			await vi.waitFor(() => {
+				const { status, reason, waitsUntil } = a.status()
+				expect(status).toBe('clock-error')
+				expect(reason).toBe('change-from-future')
+				// Stamped 10 minutes ahead, taken from a minute before that.
+				expect(Math.abs((waitsUntil ?? 0) - trueNow() - 9 * MINUTE)).toBeLessThan(5 * SECOND)
+			})
 			expect(a.status().pendingOperations).toBeGreaterThan(0)
 			sleepAll(11 * MINUTE)
 			await a.insert('sales', { n: 1 })

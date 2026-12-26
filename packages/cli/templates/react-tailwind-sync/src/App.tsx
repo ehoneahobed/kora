@@ -281,7 +281,8 @@ function SyncBadge({ status }: { status: { status: string; pendingOperations?: n
 
 /**
  * Shown when this device's clock is wrong. Changes keep saving and syncing; the person
- * should still set the clock, because other apps rely on it too.
+ * should still set the clock, because other apps rely on it too. Also shown while sync waits
+ * for the server's clock: nothing is lost, and nobody has to do anything on this device.
  */
 function ClockErrorBanner({
 	status,
@@ -290,9 +291,22 @@ function ClockErrorBanner({
 		status: string
 		clockSkewMs?: number | null
 		clockWarning?: 'fast' | 'slow' | null
+		reason?: string
+		waitsUntil?: number
 	}
 }) {
-	if (!status.clockWarning) return null
+	if (!status.clockWarning) {
+		if (status.status !== 'clock-error' || status.reason === 'timestamps-refused') return null
+		return (
+			<div className="mb-4 rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+				<strong>Sync waits for the server's clock.</strong> Your changes are saved on this device
+				{status.waitsUntil
+					? ` and are sent after ${new Date(status.waitsUntil).toLocaleString()}`
+					: ''}
+				.
+			</div>
+		)
+	}
 	const minutes = Math.round(Math.abs(status.clockSkewMs ?? 0) / 60000)
 	const direction = status.clockWarning === 'slow' ? 'behind' : 'ahead'
 	return (

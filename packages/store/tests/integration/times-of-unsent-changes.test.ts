@@ -397,14 +397,57 @@ describe('the time of changes made before the server could be asked', () => {
 		expect(await queuedIds()).toEqual(['no-such-number', 'number-taken'])
 	})
 
-	test('changes an earlier release queued get the times today’s clock gives them', async () => {
+	/** Leave the database as a release that records no times would have. */
+	const forgetTimes = async (): Promise<void> => {
+		await adapter.execute('DROP TABLE _kora_clock_pending')
+		await adapter.execute('DROP TABLE _kora_clock_runs')
+		await adapter.execute("DELETE FROM _kora_meta WHERE key LIKE 'clock_%'")
+	}
+	/** What an older release does, once the device went back to it: write, and record nothing. */
+	const olderReleaseSells = async (n: number): Promise<Operation> => {
+		const [last] = await adapter.query<{ sequence_number: number }>(
+			`INSERT INTO _kora_version_vector (node_id, sequence_number) VALUES ('${store.getNodeId()}', 1)
+			 ON CONFLICT(node_id) DO UPDATE SET sequence_number = sequence_number + 1 RETURNING sequence_number`,
+		)
+		const op = await createOperation(
+			{
+				nodeId: store.getNodeId(),
+				type: 'insert',
+				collection: 'sales',
+				recordId: `older-${n}`,
+				data: { n },
+				previousData: null,
+				sequenceNumber: last?.sequence_number ?? 0,
+				causalDeps: [],
+				schemaVersion: 1,
+			},
+			new HybridLogicalClock(store.getNodeId(), { now: () => Date.now() }),
+		)
+		const row = Object.entries(serializeOperation(op))
+		await adapter.execute(
+			`INSERT INTO _kora_ops_sales (${row.map(([column]) => column).join(', ')}) VALUES (${row.map(() => '?').join(', ')})`,
+			row.map(([, value]) => value),
+		)
+		return op
+	}
+	const pendingTimes = async (): Promise<number[]> =>
+		(
+			await adapter.query<{ n: number }>(
+				'SELECT sequence_number AS n FROM _kora_clock_pending ORDER BY n',
+			)
+		).map(({ n }) => n)
+
+	test.each([
+		['all of them queued', 2],
+		['one not queued yet', 1],
+		['none queued yet', 0],
+	])('changes of an earlier release get today’s clock’s times: %s', async (_name, queued) => {
 		error = 5 * MINUTE
 		await sale(1)
 		pass(DAY)
 		await sale(2)
-		for (const op of await log()) await enqueue(op)
-		await adapter.execute('DROP TABLE _kora_clock_pending')
-		await adapter.execute('DROP TABLE _kora_clock_runs')
+		for (const op of (await log()).slice(0, queued)) await enqueue(op)
+		await forgetTimes()
 		await restart()
 		pass(DAY)
 		await connect()
@@ -412,6 +455,75 @@ describe('the time of changes made before the server could be asked', () => {
 			[1, 0],
 			[2, 24 * 60],
 		])
+	})
+
+	test('changes made after going back to an older release are corrected too', async () => {
+		error = 5 * MINUTE
+		await sale(1)
+		pass(HOUR)
+		await olderReleaseSells(2)
+		pass(HOUR)
+		await restart()
+		await sale(3)
+		pass(HOUR)
+		await olderReleaseSells(4)
+		await restart()
+		expect(await pendingTimes()).toEqual([1, 2, 3, 4])
+		pass(HOUR)
+		await connect()
+		expect(await minutes()).toEqual([
+			[1, 0],
+			[2, 60],
+			[3, 120],
+			[4, 180],
+		])
+	})
+
+	test('an older release whose clock was set back: its changes keep their order', async () => {
+		await sale(1)
+		pass(HOUR)
+		error = -3 * HOUR
+		await olderReleaseSells(2)
+		await olderReleaseSells(3)
+		await restart()
+		pass(HOUR)
+		await sale(4)
+		await connect()
+		expect((await minutes()).map(([n]) => n)).toEqual([1, 2, 3, 4])
+	})
+
+	test('what is right already, sent or acknowledged is not taken for an older release’s', async () => {
+		await connect()
+		// Right as it is written: nothing is recorded, and nothing is to correct.
+		await sale(1)
+		await restart()
+		expect(await pendingTimes()).toEqual([])
+		const sent = await olderReleaseSells(2)
+		await adapter.execute('INSERT INTO _kora_sync_queue (id, payload) VALUES (?, ?)', [
+			sent.id,
+			JSON.stringify({ ...serializeOperation(sent), _collection: 'sales', _sent: 1 }),
+		])
+		await restart()
+		expect(await pendingTimes()).toEqual([])
+		await olderReleaseSells(3)
+		await store.saveOwnAckedThrough(store.getNodeId(), 3)
+		await restart()
+		expect(await pendingTimes()).toEqual([])
+		expect(await adapter.query('SELECT id FROM _kora_clock_runs')).toEqual([])
+	})
+
+	test('a change of an older release that the server holds after all is left alone', async () => {
+		error = 5 * MINUTE
+		const op = await olderReleaseSells(1)
+		await restart()
+		expect(await pendingTimes()).toEqual([1])
+		pass(HOUR)
+		// Read from the log it is queued again, and the queue does not know that it was sent.
+		await store.rebaseUnsyncedOperations([op.id], now, {
+			serverVector: new Map([[op.nodeId, op.sequenceNumber]]),
+			acceptsThroughMs: now + MINUTE,
+		})
+		expect((await log()).map(({ id }) => id)).toEqual([op.id])
 	})
 
 	test('a change stamped before its own cause still follows it', async () => {

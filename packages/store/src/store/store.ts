@@ -273,6 +273,7 @@ import {
 	StoreClock,
 	ensureClockTables,
 	loadMeasuredClock,
+	noteTimedThrough,
 } from './device-time'
 import { dropLegacyIndexes } from './legacy-indexes'
 import {
@@ -881,7 +882,7 @@ export class Store implements OperationLog {
 			}
 			this.releaseNodeLock = granted
 		}
-		await ensureClockTables(this.adapter, Object.keys(this.schema.collections))
+		await ensureClockTables(this.adapter, Object.keys(this.schema.collections), this.nodeId)
 		this.deviceTime.start(await loadMeasuredClock(this.adapter))
 		this.clock = new StoreClock(this.nodeId, this.deviceTime)
 		// Everything this device has seen, whatever its physical clock says today: a flat
@@ -4705,6 +4706,7 @@ export class Store implements OperationLog {
 				const sequence = await allocateNextSequenceInTransaction(tx, nodeId)
 				// A version-2 id covers the sequence number (CORE-1): such an operation is
 				// re-hashed under the new number (the server never stored it).
+				await noteTimedThrough(tx, nodeId, sequence)
 				const moved = await renumberOperationRow(tx, collection, row, sequence)
 				await insertConflictRow(
 					tx,
