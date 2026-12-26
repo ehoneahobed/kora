@@ -92,7 +92,7 @@ export class RescopePager {
 			readable: (collection, row) =>
 				admits(own(current, collection) ?? options.scopeOutside(collection), row) &&
 				options.inView(collection, row),
-			readRecords: (collection, ids) => readById(store, collection, ids),
+			readRecords: (collection, ids) => readRecordsById(store, collection, ids),
 			headSequence: () => store.getMaxDeliverySequence(),
 			changesAfter: (sequence, limit) => store.getOperationsAfterDelivery(sequence, limit),
 		})
@@ -220,7 +220,7 @@ async function readRecords(
 }
 
 /** The live records with these ids. */
-async function readById(
+export async function readRecordsById(
 	store: ServerStore,
 	collection: string,
 	ids: string[],

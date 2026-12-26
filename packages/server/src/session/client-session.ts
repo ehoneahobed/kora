@@ -188,8 +188,8 @@ import {
 } from './duplicate-identity'
 import { isOperationTimestampValid } from './operation-validation'
 import { cutPreviousData, rebaseRetractions } from './payload-gate'
-import { type RescopeEntry, RescopePager } from './rescope-pager'
-import { parentsFirst } from './rescope-parents'
+import { type RescopeEntry, RescopePager, readRecordsById } from './rescope-pager'
+import { RescopeParents, parentsFirst } from './rescope-parents'
 import {
 	type RescopeCursor,
 	type RescopeProgress,
@@ -4115,14 +4115,6 @@ export class ClientSession {
 	): RescopePager | null {
 		const schema = this.store.getSchema()
 		if (!schema) return null
-		const subsets = this.syncQuerySubsets
-		const inView = (collection: string, row: MaterializedRecord): boolean =>
-			subsets.length === 0 ||
-			operationMatchesQuerySubsets(
-				{ collection, recordId: row.id, data: null, previousData: null } as Operation,
-				subsets,
-				row,
-			)
 		return new RescopePager({
 			store: this.store,
 			schema,
@@ -4130,7 +4122,7 @@ export class ClientSession {
 			current: basis.current,
 			collections: [...Object.keys(access.collections), ...formerAccess],
 			...positions,
-			inView,
+			inView: (collection, row) => this.inQueryView(collection, row),
 			scopeOutside: (collection) =>
 				Object.prototype.hasOwnProperty.call(access.collections, collection)
 					? null
@@ -4146,7 +4138,7 @@ export class ClientSession {
 				)
 				if (!entry) return null
 				// The client's query view narrows what it is sent, entries included.
-				if (!inView(collection, row)) return null
+				if (!this.inQueryView(collection, row)) return null
 				return { operation: entry, ...this.encodeForWire(entry) }
 			},
 		})
@@ -6492,6 +6484,7 @@ export class ClientSession {
 				}
 				const returned = await this.ownWriteToReturn(delivered.operation, rows)
 				if (returned) {
+					deliverable.push(...(await this.parentsAhead(returned, delivered, run)))
 					deliverable.push({
 						operation: returned,
 						deliverySequence: delivered.deliverySequence,
@@ -6567,7 +6560,8 @@ export class ClientSession {
 					delivered.deliverySequence,
 					await this.scopeEntryFor(delivered.operation, snapshot, rows),
 				)
-				if (entry) {
+				if (entry && this.entryIsDue(entry, delivered, run)) {
+					deliverable.push(...(await this.parentsAhead(entry, delivered, run)))
 					deliverable.push({
 						operation: entry,
 						deliverySequence: delivered.deliverySequence,
@@ -6588,6 +6582,113 @@ export class ClientSession {
 			}
 		}
 		return deliverable
+	}
+
+	/**
+	 * Whether an entry may go out with `delivered`. It shows the record as it is now, perhaps in a
+	 * group the client is told of only later in the stream. Then that group's unit brings it, with
+	 * the group itself; until then the client could not store it, or would keep it if the group
+	 * were taken away meanwhile.
+	 */
+	private entryIsDue(
+		entry: Operation,
+		delivered: DeliveredOperation,
+		run: AccessStreamRun,
+	): boolean {
+		return this.readableAt(
+			entry.collection,
+			{ ...entry.data, id: entry.recordId },
+			Math.max(delivered.deliverySequence, run.committedThrough ?? 0),
+		)
+	}
+
+	/** Whether the user may read a record through what they had joined by delivery sequence `seq`. */
+	private readableAt(collection: string, values: Record<string, unknown>, seq: number): boolean {
+		const access = this.store.getSchema()?.access
+		if (
+			!access ||
+			this.accessGrant === null ||
+			!Object.prototype.hasOwnProperty.call(access.collections, collection)
+		) {
+			return true
+		}
+		return historyAllows(
+			access,
+			collection,
+			values,
+			this.accessPrincipal,
+			this.accessIntervals,
+			seq,
+			Date.now(),
+		)
+	}
+
+	/**
+	 * The records an entry names that may come later in the stream than the entry does: it shows
+	 * the record as it is now, and it named others when `delivered` was written. The client's
+	 * database refuses a record that names one it does not have.
+	 */
+	private async parentsAhead(
+		entry: Operation,
+		delivered: DeliveredOperation,
+		run: AccessStreamRun,
+	): Promise<DeliverableOperation[]> {
+		const schema = this.store.getSchema()
+		const values: Record<string, unknown> = entry.data ?? {}
+		const then = delivered.scopeSnapshot?.post
+		const renamed = Object.values(schema?.relations ?? {}).some(
+			({ from, field }) =>
+				from === entry.collection &&
+				typeof values[field] === 'string' &&
+				values[field] !== then?.[field],
+		)
+		if (!schema || !renamed) return []
+		const seq = Math.max(delivered.deliverySequence, run.committedThrough ?? 0)
+		const scopes = this.authContext?.downlinkScopes ?? this.authContext?.scopes
+		const parents = new RescopeParents({
+			schema,
+			// Nothing is known to have been sent.
+			order: [],
+			base: 0,
+			through: Number.POSITIVE_INFINITY,
+			heldAtBase: () => false,
+			readable: (collection, row) =>
+				recordMatchesScopes(collection, { ...row, id: row.id }, scopes) &&
+				this.readableAt(collection, { ...row, id: row.id }, seq) &&
+				this.inQueryView(collection, row),
+			readRecords: (collection, ids) => readRecordsById(this.store, collection, ids),
+			headSequence: async () => 0,
+			changesAfter: async () => [],
+		})
+		const record = { ...values, id: entry.recordId } as MaterializedRecord
+		const { parentsOf, read } = await parents.lookAhead(entry.collection, [record])
+		const ahead: DeliverableOperation[] = []
+		for (const name of (await parentsOf(record)).missing) {
+			const row = await read(name)
+			const operation =
+				row && (await this.scopeEntryForRecord(entry.id, name.collection, name.recordId, row))
+			if (!operation) continue
+			ahead.push({
+				operation,
+				deliverySequence: delivered.deliverySequence,
+				scopeEntry: true,
+				synthesized: true,
+			})
+		}
+		return ahead
+	}
+
+	/** Whether the client's query view takes a record. */
+	private inQueryView(collection: string, row: MaterializedRecord): boolean {
+		const subsets = this.syncQuerySubsets
+		return (
+			subsets.length === 0 ||
+			operationMatchesQuerySubsets(
+				{ collection, recordId: row.id, data: null, previousData: null } as Operation,
+				subsets,
+				row,
+			)
+		)
 	}
 
 	/**

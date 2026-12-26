@@ -512,8 +512,20 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				const row = pick(await world.rows(collection))
 				if (!row) return
 				if (dice < 0.72) {
-					log.push(`edit ${row.id}`)
-					await apply('update', collection, row.id, { body: text() })
+					const names: Record<string, string> = {}
+					if (related && collection === 'comments' && next() < 0.5) {
+						names.labelId = newId('l')
+						await apply('insert', 'labels', names.labelId, { name: text() })
+						// A comment that answers nothing, so that no two ever answer each other.
+						const other = pick(
+							(await world.rows('comments')).filter(
+								(r) => r.documentId === row.documentId && r.id !== row.id && !r.replyTo,
+							),
+						)
+						if (other && (await free(row.id))) names.replyTo = other.id
+					}
+					log.push(`edit ${row.id} ${Object.values(names).join(' ')}`)
+					await apply('update', collection, row.id, { body: text(), ...names })
 				} else if (!(await free(row.id))) {
 					return
 				} else if (dice < 0.8) {
