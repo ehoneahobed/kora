@@ -207,15 +207,6 @@ export interface SyncStore {
 	getCompactedThrough?(): Promise<VersionVector>
 
 	/**
-	 * Optional: re-stamp never-acknowledged local operations after a fast device
-	 * clock was corrected (timestamp rebase). Optional so hand-rolled SyncStore
-	 * implementations keep working; when absent the engine simply skips the
-	 * rebase and falls back to the clock-block behavior.
-	 *
-	 * @param ids - Operation ids that are candidates for re-stamping
-	 * @param correctedNowMs - Trusted "now" (server time at handshake) in ms
-	 */
-	/**
 	 * Optional: move the device to a fresh node id, re-authoring the given unsynced
 	 * operations under it (RT-21). Called after the server refused the node id
 	 * (`NODE_ID_CLAIMED`). Returns the new node id and the rewritten operations.
@@ -318,6 +309,35 @@ export interface SyncStore {
 	 */
 	claimLocalNode?(nodeId: string): Promise<(() => void) | null>
 
+	/**
+	 * Optional: tell the store's clock the server's time minus this device's, in ms, as the
+	 * handshake measured it. A store that implements it, and stamps new operations by the
+	 * corrected time when the device runs ahead, keeps syncing with a wrong clock; without it
+	 * a fast clock pauses sync (`clock-error`).
+	 */
+	setClockReferenceOffset?(offsetMs: number): void
+
+	/**
+	 * Optional: the offset last set, corrected when the store noticed the device's clock being
+	 * set back since. Null when none was set.
+	 */
+	getClockReferenceOffset?(): number | null
+
+	/** Optional: the wall time (ms) the store's clock stands at; new operations come after it. */
+	getClockWallTime?(): number
+
+	/**
+	 * Optional: re-stamp never-acknowledged local operations after a fast device
+	 * clock was corrected (timestamp rebase). Optional so hand-rolled SyncStore
+	 * implementations keep working; when absent the engine simply skips the
+	 * rebase and falls back to the clock-block behavior.
+	 *
+	 * The store may re-stamp further operations of its own node that lie beyond what a server
+	 * accepts, and must then stamp new operations by the corrected time again.
+	 *
+	 * @param ids - Operation ids that are candidates for re-stamping
+	 * @param correctedNowMs - Trusted "now" (server time at handshake) in ms
+	 */
 	rebaseUnsyncedOperations?(
 		ids: string[],
 		correctedNowMs: number,

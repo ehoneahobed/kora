@@ -29,6 +29,12 @@ export interface KoraBindingSyncStatus {
 	conflicts: number
 	/** serverTime - localTime in ms at last handshake; negative = device clock is fast. */
 	clockSkewMs: number | null
+	/**
+	 * Set when this device's clock is so wrong that the person should be told: `fast` (more
+	 * than 60 seconds ahead of the server) or `slow` (more than 10 minutes behind). By how
+	 * much is `clockSkewMs`. Sync itself goes on, unless `status` is `clock-error`.
+	 */
+	clockWarning?: 'fast' | 'slow' | null
 }
 
 /** Minimal sync bridge surface exposed on `createApp().sync`. */

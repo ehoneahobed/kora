@@ -109,12 +109,6 @@ export function wireSyncLifecycleAfterReady(
 		maxDelay: config.sync.maxReconnectInterval,
 	})
 
-	// Feed measured clock skew into the store's HLC so remote-timestamp
-	// validation uses server-corrected time even on devices with wrong clocks.
-	emitter.on('sync:clock-skew', (event) => {
-		init.store.setClockReferenceOffset(event.skewMs)
-	})
-
 	// A staged stream holds its delivery events until the merge commits: the engine reports that
 	// traffic here, or the connection would read as offline for the whole replication.
 	syncEngine.onActivity(() => state.connectionMonitor?.recordActivity())

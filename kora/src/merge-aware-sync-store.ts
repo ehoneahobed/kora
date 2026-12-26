@@ -274,6 +274,19 @@ export class MergeAwareSyncStore implements SyncStore {
 		return this.store.claimLocalNode(nodeId)
 	}
 
+	/** The server's offset, for stamping and validating by its time (see the store). */
+	setClockReferenceOffset(offsetMs: number): void {
+		this.store.setClockReferenceOffset(offsetMs)
+	}
+
+	getClockReferenceOffset(): number | null {
+		return this.store.getClockReferenceOffset()
+	}
+
+	getClockWallTime(): number {
+		return this.store.getClockWallTime()
+	}
+
 	/**
 	 * Delegates timestamp rebase to the store so the sync engine can re-stamp
 	 * never-acknowledged operations after a fast device clock is corrected.

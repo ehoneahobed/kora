@@ -159,7 +159,14 @@ export type KoraEvent =
 			type: 'sync:clock-skew'
 			/** serverTime - localTime in ms. Negative = this device's clock is fast. */
 			skewMs: number
-			severity: 'info' | 'slow-warning' | 'fast-blocked'
+			/**
+			 * - `slow-warning`: more than 10 minutes slow. Sync goes on; tell the person.
+			 * - `fast-corrected`: more than 60 seconds fast. Sync goes on, with writes stamped by
+			 *   the server's time; tell the person.
+			 * - `fast-blocked`: the server refuses this device's writes and they cannot be
+			 *   re-stamped. Sync waits (`clock-error`) and checks the clock again by itself.
+			 */
+			severity: 'info' | 'slow-warning' | 'fast-corrected' | 'fast-blocked'
 			source: 'handshake' | 'server-reject'
 	  }
 	| {

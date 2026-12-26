@@ -365,9 +365,18 @@ describe('upload: acks resolve only their batch, prefix is contiguous (W3)', () 
 		await restarted.stop()
 	}, 30_000)
 
-	test('a clock rebase re-stamps only operations that were never sent (W3 step 4)', async () => {
-		const future = Date.now() + 3_600_000
-		const sent = { ...own(1), timestamp: { wallTime: future, logical: 0, nodeId: NODE } }
+	// A sent operation may be stored on the server, its ack lost; one stamped beyond what a
+	// server accepts cannot be, so it is re-stamped rather than refused at every upload.
+	test.each([
+		{ sentAhead: 30_000, rebased: ['own-2'] },
+		{ sentAhead: 3_500_000, rebased: ['own-1', 'own-2'] },
+	])('a clock rebase re-stamps only operations no server can hold (W3 step 4): sent one $sentAhead ms ahead', async ({
+		sentAhead,
+		rebased,
+	}) => {
+		const now = Date.now()
+		const future = now + 3_600_000
+		const sent = { ...own(1), timestamp: { wallTime: now + sentAhead, logical: 0, nodeId: NODE } }
 		const unsent = { ...own(2), timestamp: { wallTime: future, logical: 1, nodeId: NODE } }
 		const queueStorage = new MemoryQueueStorage()
 		await queueStorage.enqueue(sent)
@@ -401,7 +410,7 @@ describe('upload: acks resolve only their batch, prefix is contiguous (W3)', () 
 		await engine.start()
 		await flush()
 		expect(rebase).toHaveBeenCalledTimes(1)
-		expect(rebase.mock.calls[0]?.[0]).toEqual(['own-2'])
+		expect(rebase.mock.calls[0]?.[0]).toEqual(rebased)
 		await engine.stop()
 	})
 })

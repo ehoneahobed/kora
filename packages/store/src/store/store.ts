@@ -1161,10 +1161,19 @@ export class Store implements OperationLog {
 	/**
 	 * Records the offset between server time and this device's clock
 	 * (serverTime - localTime), learned at sync handshake. Lets the store's HLC
-	 * validate remote timestamps correctly even when the local clock is wrong.
+	 * validate remote timestamps correctly even when the local clock is wrong, and stamp
+	 * new writes by the server's time when this device's clock is ahead of it.
 	 */
 	setClockReferenceOffset(offsetMs: number): void {
 		this.clock?.setReferenceOffset(offsetMs)
+	}
+
+	/**
+	 * The offset set with {@link setClockReferenceOffset}, corrected when this device's clock
+	 * was set back since; null when none was set.
+	 */
+	getClockReferenceOffset(): number | null {
+		return this.clock?.getReferenceOffset() ?? null
 	}
 
 	/**

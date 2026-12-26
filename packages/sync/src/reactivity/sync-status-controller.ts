@@ -19,6 +19,7 @@ export const OFFLINE_SYNC_STATUS: SyncStatusInfo = Object.freeze({
 	serverProtocolVersion: null,
 	protocolDeprecated: false,
 	clockSkewMs: null,
+	clockWarning: null,
 	inFlightUploadOperations: 0,
 	hasInFlightDeliveryBatch: false,
 	activeViewId: '',
@@ -46,6 +47,7 @@ export function stabilizeSyncStatus(
 		localDurability: next.localDurability ?? 'durable',
 		serverProtocolVersion: next.serverProtocolVersion ?? null,
 		protocolDeprecated: next.protocolDeprecated ?? false,
+		clockWarning: next.clockWarning ?? null,
 	}
 	if (previous === null) return Object.freeze(normalized)
 
