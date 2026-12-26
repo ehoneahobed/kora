@@ -5,6 +5,12 @@ import type { ContentAddressedBlobStore } from '@korajs/store/blob-object'
 import type { AccessApi } from '../access/access-api'
 import { NoAuthProvider } from '../auth/no-auth'
 import { type Logger, createDefaultLogger } from '../logging/structured-logger'
+import {
+	DEFAULT_MAX_FULL_DOWNLOADS,
+	DEFAULT_MAX_FULL_DOWNLOADS_PER_STORE,
+	DownloadTurns,
+	type FullDownloadLimits,
+} from '../session/download-turns'
 import type { ServerStore } from '../store/server-store'
 import { corsPreflightHeaders, corsResponseHeaders, createOriginPolicy } from './cross-origin'
 import { Deadline } from './deadline'
@@ -120,6 +126,12 @@ export interface SharedServerConfig {
 	}
 	/** Every entry, fixed for the life of the server. */
 	readonly hosts: readonly HostEntryConfig[]
+	/**
+	 * How many full downloads (a new device's first one, mostly) run at once: over the whole
+	 * process, 4 by default, and per runtime, 2 by default. The rest wait, and the runtimes take
+	 * turns, so many new devices of one do not hold up another's. Ordinary sync never waits.
+	 */
+	readonly fullDownloads?: FullDownloadLimits
 	/** Where to log. Every entry logged by a runtime carries its `id` as `runtime`. */
 	readonly logger?: Logger
 }
@@ -275,6 +287,16 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 	const { readinessPath } = config.platform
 	const claims = new Map<object, string>()
 	const entries = new Map<string, HostEntry>()
+	const maxConcurrent = config.fullDownloads?.maxConcurrent ?? DEFAULT_MAX_FULL_DOWNLOADS
+	const downloads = new DownloadTurns(
+		{
+			maxConcurrent,
+			maxPerStore:
+				config.fullDownloads?.maxPerStore ??
+				Math.min(DEFAULT_MAX_FULL_DOWNLOADS_PER_STORE, maxConcurrent),
+		},
+		'createSharedServer',
+	)
 	for (const entry of config.hosts) {
 		entries.set(
 			entry.id,
@@ -283,6 +305,7 @@ export function createSharedServer(config: SharedServerConfig): SharedServer {
 				trustProxy: config.trustProxy,
 				claims,
 				stopping: () => stopping,
+				downloads,
 			}),
 		)
 	}
@@ -450,6 +473,8 @@ interface EntryEnvironment {
 	/** Every object a runtime must have for itself, and the entry using it. */
 	readonly claims: Map<object, string>
 	stopping(): boolean
+	/** Turns for full downloads, shared by every runtime of the process. */
+	readonly downloads: DownloadTurns
 }
 
 /** An entry's runtime from open to close. */
@@ -575,6 +600,7 @@ class HostEntry implements HostRuntimeHandle {
 			},
 			this.id,
 		)
+		runtime.syncServer.shareDownloadTurns(this.environment.downloads.forStore(this.id))
 		await runtime.prepare()
 		runtime.syncServer.startBackgroundWork()
 		return { runtime, lease, claimed, requests: new Set(), idle: null }

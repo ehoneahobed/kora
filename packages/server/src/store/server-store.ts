@@ -502,6 +502,19 @@ export interface OperationScopeSnapshot {
 /** Longest string value copied into an {@link OperationScopeSnapshot}. */
 export const MAX_SCOPE_SNAPSHOT_STRING_LENGTH = 512
 
+/** Which records {@link ServerStore.readCollectionPage} reads next. */
+export interface CollectionPageOptions {
+	/**
+	 * Only records that match one of these: every field named holds one of the strings listed
+	 * for it. Left out, every record matches; an empty list matches none.
+	 */
+	readonly anyOf?: ReadonlyArray<Readonly<Record<string, readonly string[]>>>
+	/** Only records after this id, in the store's order; null or left out starts at the first. */
+	readonly after?: string | null
+	/** Most records to return. */
+	readonly limit: number
+}
+
 /**
  * Options for querying a materialized collection table.
  */
@@ -960,6 +973,25 @@ export interface ServerStore extends SyncStore {
 	 * the receiver merges richtext, counter and resolver fields exactly (RT-29).
 	 */
 	getRecordFoldState?(collection: string, recordId: string): Promise<FoldState | null>
+	/**
+	 * {@link ServerStore.getRecordFoldState} for several records of one collection, in a few
+	 * reads instead of one per record. A record without a state is absent from the result.
+	 * Optional: without it a full download asks for each record on its own.
+	 */
+	getRecordFoldStates?(
+		collection: string,
+		recordIds: readonly string[],
+	): Promise<Map<string, FoldState>>
+	/**
+	 * The next records of a collection in the store's own `id` order, deleted ones left out: how
+	 * a full download walks a collection of any size without holding it. The order is whatever
+	 * the store's primary key gives, the same on every call.
+	 * Optional: without it a full download reads the whole matching collection for every page.
+	 */
+	readCollectionPage?(
+		collection: string,
+		options: CollectionPageOptions,
+	): Promise<MaterializedRecord[]>
 	/** Every stored operation of one record, in delivery (commit) order. */
 	getRecordOperations?(collection: string, recordId: string): Promise<Operation[]>
 	/**

@@ -64,6 +64,9 @@ export interface RescopeBasis {
  *   granted again, so its `joinedSeq` changed) is "rejoined": the client missed what
  *   happened between (edits, deletes, records moved away), which the history gate will
  *   never send. The narrowing drops the group's records and the entries send them again.
+ * - A client that broke off an earlier download may hold leftovers of it. What it holds of a
+ *   group joined after that download was planned came under an earlier membership, so the group
+ *   counts as rejoined.
  * - When `held` was rebuilt for an earlier sequence (`asOfSeq`), a membership whose role
  *   or expiry changed in place after it carries a role the client may not have had then:
  *   the narrowing always runs, and the group's records are sent again as entries.
@@ -76,6 +79,8 @@ export interface RescopeBasis {
  *   exactly what the stream last sent (the intervals after a previous unit)
  * @param rulesChanged - The read rules changed since `asOfSeq` (a deploy): narrow every
  *   access collection and re-send everything the current grant admits
+ * @param leftoversUpTo - The client may hold part of an abandoned download that was planned at
+ *   this sequence, or null when it holds none
  */
 export function rescopeBasis(
 	access: AccessDefinition,
@@ -85,6 +90,7 @@ export function rescopeBasis(
 	now: number,
 	asOfSeq: number | null,
 	rulesChanged = false,
+	leftoversUpTo: number | null = null,
 ): RescopeBasis {
 	const live = liveIntervals(current, now)
 	const identity = (i: MembershipInterval): string =>
@@ -94,6 +100,13 @@ export function rescopeBasis(
 	const rejoined = new Set(
 		held.filter((i) => liveGroups.has(i.group) && !liveIds.has(identity(i))).map((i) => i.group),
 	)
+	// A record that left the group before the new membership would never be retracted: the
+	// history gate hides what came before it. So leftovers are dropped, not kept.
+	if (leftoversUpTo !== null) {
+		for (const interval of live) {
+			if (interval.joinedSeq > leftoversUpTo) rejoined.add(interval.group)
+		}
+	}
 	// Live or not: a membership downgraded and then removed (or expired) since `asOfSeq`
 	// is rebuilt with its last role, which may read less than the client was sent.
 	const uncertain = new Set(

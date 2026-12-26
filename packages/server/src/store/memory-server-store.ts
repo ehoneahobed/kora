@@ -92,6 +92,7 @@ import {
 import type {
 	AccessIndexState,
 	ApplyRemoteOptions,
+	CollectionPageOptions,
 	CollectionQueryOptions,
 	DeliveredOperation,
 	DeliveryPartitionState,
@@ -987,6 +988,19 @@ export class MemoryServerStore implements ServerStore {
 		return this.readFoldState(collection, recordId)
 	}
 
+	async getRecordFoldStates(
+		collection: string,
+		recordIds: readonly string[],
+	): Promise<Map<string, FoldState>> {
+		this.assertOpen()
+		const states = new Map<string, FoldState>()
+		for (const recordId of recordIds) {
+			const state = this.readFoldState(collection, recordId)
+			if (state) states.set(recordId, state)
+		}
+		return states
+	}
+
 	async getRecordOperations(collection: string, recordId: string): Promise<Operation[]> {
 		this.assertOpen()
 		return [...(this.recordOps.get(recordKey(collection, recordId)) ?? [])]
@@ -1473,6 +1487,37 @@ export class MemoryServerStore implements ServerStore {
 			if (record) result.set(id, { ...record })
 		}
 		return result
+	}
+
+	async readCollectionPage(
+		collection: string,
+		options: CollectionPageOptions,
+	): Promise<MaterializedRecord[]> {
+		this.assertOpen()
+		this.assertSchema()
+		this.assertCollection(collection)
+		const { anyOf, after = null, limit } = options
+		const filters = anyOf?.map((filter) =>
+			Object.entries(filter).map(([field, values]) => {
+				validateFieldName(collection, field, this.schema as SchemaDefinition)
+				return { field, values: new Set<unknown>(values) }
+			}),
+		)
+		const found: MaterializedRecord[] = []
+		for (const record of this.materializedRecords.get(collection)?.values() ?? []) {
+			if (record._deleted === 1 || (after !== null && record.id <= after)) continue
+			if (
+				filters &&
+				!filters.some((filter) => filter.every((f) => f.values.has(record[f.field])))
+			) {
+				continue
+			}
+			found.push(record)
+		}
+		return found
+			.sort((a, b) => (a.id < b.id ? -1 : 1))
+			.slice(0, limit)
+			.map(({ _deleted: _, ...record }) => record as MaterializedRecord)
 	}
 
 	async recordsWithEncryptedOperations(

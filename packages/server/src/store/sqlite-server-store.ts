@@ -202,6 +202,7 @@ import {
 import type {
 	AccessIndexState,
 	ApplyRemoteOptions,
+	CollectionPageOptions,
 	CollectionQueryOptions,
 	DeliveredOperation,
 	DeliveryPartitionState,
@@ -2125,6 +2126,21 @@ export class SqliteServerStore implements ServerStore {
 		})
 	}
 
+	async getRecordFoldStates(
+		collection: string,
+		recordIds: readonly string[],
+	): Promise<Map<string, FoldState>> {
+		return this.track(async () => {
+			// SQLite runs in this process: a read per record costs no round trip.
+			const states = new Map<string, FoldState>()
+			for (const recordId of recordIds) {
+				const state = this.readFoldState(this.db, collection, recordId)
+				if (state) states.set(recordId, state)
+			}
+			return states
+		})
+	}
+
 	async registerLiveViewFields(collection: string, fields: readonly string[]): Promise<void> {
 		return this.track(async () => {
 			const schema = this.schema
@@ -3001,6 +3017,49 @@ export class SqliteServerStore implements ServerStore {
 				}
 			}
 			return result
+		})
+	}
+
+	async readCollectionPage(
+		collection: string,
+		options: CollectionPageOptions,
+	): Promise<MaterializedRecord[]> {
+		return this.track(async () => {
+			this.assertSchema()
+			this.assertCollection(collection)
+			const schema = this.schema as SchemaDefinition
+			const collectionDef = schema.collections[collection] as NonNullable<
+				SchemaDefinition['collections'][string]
+			>
+			const { anyOf, after = null, limit } = options
+			if (anyOf?.length === 0) return []
+			const conditions: SQL[] = [sql.raw('_deleted = 0')]
+			if (after !== null) conditions.push(sql`id > ${after}`)
+			if (anyOf) {
+				const branches = anyOf.map((filter) => {
+					const fields = Object.entries(filter).map(([field, values]) => {
+						validateFieldName(collection, field, schema)
+						const descriptor = collectionDef.fields[field]
+						// One parameter however many values: a member of many groups would otherwise
+						// pass the limit on bound parameters.
+						const stored = JSON.stringify(
+							values.map((value) =>
+								descriptor ? serializeSqliteFieldValue(value, descriptor) : value,
+							),
+						)
+						return sql`${sql.raw(quoteIdent(field))} IN (SELECT value FROM json_each(${stored}))`
+					})
+					return fields.length > 0 ? sql`(${sql.join(fields, sql.raw(' AND '))})` : sql.raw('1 = 1')
+				})
+				conditions.push(sql`(${sql.join(branches, sql.raw(' OR '))})`)
+			}
+			const query = sql`SELECT * FROM ${sql.raw(quoteIdent(collection))} WHERE ${sql.join(
+				conditions,
+				sql.raw(' AND '),
+			)} ORDER BY id LIMIT ${limit}`
+			return this.db
+				.all<Record<string, unknown>>(query)
+				.map((row) => this.deserializeRow(row, collectionDef))
 		})
 	}
 

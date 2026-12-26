@@ -5,6 +5,7 @@ import type { ServerMetricsCollector } from './diagnostics/server-metrics-collec
 import type { Logger } from './logging/structured-logger'
 import type { ReadThroughOptions } from './read/read-limits'
 import type { OperationsCommittedHandler } from './server/operations-committed'
+import type { FullDownloadLimits } from './session/download-turns'
 import type { ServerStore } from './store/server-store'
 
 /**
@@ -170,6 +171,18 @@ export interface KoraSyncServerConfig {
 	 * 2 MiB; 0 disables the bound.
 	 */
 	deliveryMaxUnackedBytes?: number
+	/**
+	 * Most bytes of operations in one delivery batch, and in one page of a full download (what a
+	 * new device gets under access rules). `batchSize` bounds a batch by count as well. A single
+	 * larger operation is sent on its own. Defaults to 1 MiB. Keep it well below
+	 * `maxBufferedBytes`.
+	 */
+	deliveryBatchBytes?: number
+	/**
+	 * How many full downloads this server sends at once; the rest wait in turn. Defaults to 4. A
+	 * server made by `createSharedServer` uses its own `fullDownloads` for all its runtimes.
+	 */
+	fullDownloads?: FullDownloadLimits
 	/**
 	 * WebSocket permessage-deflate compression. `true` (the default) compresses messages
 	 * of 1 KiB or more without keeping a compression context between messages, which

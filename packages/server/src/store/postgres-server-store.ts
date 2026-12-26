@@ -202,6 +202,7 @@ import {
 import type {
 	AccessIndexState,
 	ApplyRemoteOptions,
+	CollectionPageOptions,
 	CollectionQueryOptions,
 	ConditionalApplyInput,
 	ConditionalApplyResult,
@@ -357,6 +358,16 @@ interface FoldedRecordWrite {
 	state: FoldState | null
 	coveredSeq: number
 	coveredOpId: string
+}
+
+/** A row of `kora_fold_state` with the record's last stored operation. */
+interface StoredFoldRow {
+	state: string
+	covered_seq: string | number
+	covered_op_id: string
+	plan: string | null
+	last_id: string | null
+	last_seq: string | number | null
 }
 
 /**
@@ -2120,6 +2131,47 @@ export class PostgresServerStore implements ServerStore {
 		return this.readFoldState(this.db, collection, recordId)
 	}
 
+	async getRecordFoldStates(
+		collection: string,
+		recordIds: readonly string[],
+	): Promise<Map<string, FoldState>> {
+		this.assertOpen()
+		await this.ready
+		const states = new Map<string, FoldState>()
+		if (recordIds.length === 0) return states
+		const missing = new Set(recordIds)
+		if ((this.schema ?? EMPTY_FOLD_SCHEMA).collections[collection]) {
+			const ids = [...missing]
+			for (let i = 0; i < ids.length; i += 1000) {
+				const chunk = ids.slice(i, i + 1000).map((id) => sql`${id}`)
+				const rows = (await this.db.execute(
+					sql`SELECT f.record_id, f.state, f.covered_seq, f.covered_op_id, f.plan,
+						l.id AS last_id, l.delivery_seq AS last_seq
+						FROM kora_fold_state f
+						LEFT JOIN LATERAL (
+							SELECT o.id, o.delivery_seq FROM operations o
+							WHERE o.collection = f.collection AND o.record_id = f.record_id
+							ORDER BY o.delivery_seq DESC LIMIT 1
+						) l ON TRUE
+						WHERE f.collection = ${collection} AND f.record_id IN (${sql.join(chunk, sql.raw(', '))})`,
+				)) as unknown as (StoredFoldRow & { record_id: string })[]
+				for (const row of rows) {
+					const { state, current } = this.judgeStoredFoldState(row, collection, row.record_id)
+					if (!state || !current) continue
+					states.set(row.record_id, state)
+					missing.delete(row.record_id)
+				}
+			}
+		}
+		// A state that is absent, or older than the record's last operation, is rebuilt one record
+		// at a time: the few written while this runs, or by an instance on another fold plan.
+		for (const recordId of missing) {
+			const state = await this.readFoldState(this.db, collection, recordId)
+			if (state) states.set(recordId, state)
+		}
+		return states
+	}
+
 	async getRecordOperations(collection: string, recordId: string): Promise<Operation[]> {
 		this.assertOpen()
 		await this.ready
@@ -3488,6 +3540,46 @@ export class PostgresServerStore implements ServerStore {
 		return result
 	}
 
+	async readCollectionPage(
+		collection: string,
+		options: CollectionPageOptions,
+	): Promise<MaterializedRecord[]> {
+		this.assertOpen()
+		await this.ready
+		this.assertSchema()
+		this.assertCollection(collection)
+		const schema = this.schema as SchemaDefinition
+		const collectionDef = schema.collections[collection] as NonNullable<
+			SchemaDefinition['collections'][string]
+		>
+		const { anyOf, after = null, limit } = options
+		if (anyOf?.length === 0) return []
+		const conditions: SQL[] = [sql.raw('_deleted = 0')]
+		if (after !== null) conditions.push(sql`id > ${after}`)
+		if (anyOf) {
+			const branches = anyOf.map((filter) => {
+				const fields = Object.entries(filter).map(([field, values]) => {
+					validateFieldName(collection, field, schema)
+					const descriptor = collectionDef.fields[field]
+					// One parameter however many values: a member of many groups would otherwise
+					// pass the limit on bound parameters.
+					const stored = JSON.stringify(
+						values.map((value) => (descriptor ? serializePgFieldValue(value, descriptor) : value)),
+					)
+					return sql`${sql.raw(quoteIdent(field))} IN (SELECT jsonb_array_elements_text(${stored}::jsonb))`
+				})
+				return fields.length > 0 ? sql`(${sql.join(fields, sql.raw(' AND '))})` : sql.raw('1 = 1')
+			})
+			conditions.push(sql`(${sql.join(branches, sql.raw(' OR '))})`)
+		}
+		const query = sql`SELECT * FROM ${sql.raw(quoteIdent(collection))} WHERE ${sql.join(
+			conditions,
+			sql.raw(' AND '),
+		)} ORDER BY id LIMIT ${limit}`
+		const rows = (await this.db.execute(query)) as unknown as Record<string, unknown>[]
+		return rows.map((row) => this.deserializeRow(row, collectionDef))
+	}
+
 	async recordsWithEncryptedOperations(
 		collection: string,
 		ids: readonly string[],
@@ -4554,32 +4646,36 @@ export class PostgresServerStore implements ServerStore {
 						ORDER BY o.delivery_seq DESC LIMIT 1
 					) l ON TRUE
 					WHERE f.collection = ${collection} AND f.record_id = ${recordId}`,
-			)) as unknown as {
-				state: string
-				covered_seq: string | number
-				covered_op_id: string
-				plan: string | null
-				last_id: string | null
-				last_seq: string | number | null
-			}[]
-			const stored = rows[0]
-			// As in mergeIntoRecord: '' is a state from before plans were recorded.
-			const samePlan = isActivePlanStamp(this.planStamps(), collection, stored?.plan)
-			const parsed =
-				stored && samePlan ? parseStoredFoldState(stored.state, collection, recordId) : null
-			if (
-				parsed &&
-				Number(stored?.covered_seq) === Number(stored?.last_seq ?? 0) &&
-				stored?.covered_op_id === (stored?.last_id ?? '')
-			) {
-				return parsed
-			}
+			)) as unknown as StoredFoldRow[]
+			const { state: parsed, current } = this.judgeStoredFoldState(rows[0], collection, recordId)
+			if (parsed && current) return parsed
 			if (isQuarantineAffected(this.quarantine, collection, recordId)) {
 				return this.rebuildAffected(txOrDb, collection, recordId, parsed)
 			}
 		}
 		const ops = await this.readRecordOperations(txOrDb, collection, recordId, 0)
 		return ops.length > 0 ? refoldRecord(ops, schema, this.foldOptions) : null
+	}
+
+	/**
+	 * A stored fold state, if this instance's fold plan made it, and whether it covers the
+	 * record's last operation.
+	 */
+	private judgeStoredFoldState(
+		stored: StoredFoldRow | undefined,
+		collection: string,
+		recordId: string,
+	): { state: FoldState | null; current: boolean } {
+		// As in mergeIntoRecord: '' is a state from before plans were recorded.
+		if (!stored || !isActivePlanStamp(this.planStamps(), collection, stored.plan)) {
+			return { state: null, current: false }
+		}
+		return {
+			state: parseStoredFoldState(stored.state, collection, recordId),
+			current:
+				Number(stored.covered_seq) === Number(stored.last_seq ?? 0) &&
+				stored.covered_op_id === (stored.last_id ?? ''),
+		}
 	}
 
 	/** A record's operations stored after `afterDeliverySeq`, in delivery order. */

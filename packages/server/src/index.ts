@@ -18,6 +18,7 @@ export type {
 	ApplyRemoteOptions,
 	ServerStore,
 	MaterializedRecord,
+	CollectionPageOptions,
 	CollectionQueryOptions,
 	ServerSchemaOptions,
 	AccessIndexState,
@@ -226,3 +227,4 @@ export { createSqliteServerStore } from './store/sqlite-server-store'
 import { registerAccessCompiler } from '@korajs/core'
 registerAccessCompiler()
 export { InvalidServerConfigError } from './server/server-config-error'
+export type { FullDownloadLimits } from './session/download-turns'

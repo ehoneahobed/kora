@@ -34,6 +34,7 @@ import { BlobAccessIndex } from '../richtext/blob-access-index'
 import { BlobChunkRelay, type BlobChunkRelayStats } from '../richtext/blob-chunk-relay'
 import { YjsDocRelay } from '../richtext/yjs-doc-relay'
 import { type AwarenessCursorTarget, ClientSession } from '../session/client-session'
+import { DownloadTurns, type StoreDownloadTurns } from '../session/download-turns'
 import {
 	CombinedRateLimiter,
 	DEFAULT_MAX_OPS_PER_MINUTE,
@@ -285,6 +286,8 @@ export class KoraSyncServer {
 	private readonly maxBufferedBytes: number
 	private readonly deliveryHighWaterBytes: number | undefined
 	private readonly deliveryMaxUnackedBytes: number | undefined
+	private readonly deliveryBatchBytes: number | undefined
+	private downloadTurns: StoreDownloadTurns
 	private readonly perMessageDeflate: false | Record<string, unknown>
 	/**
 	 * Ingest rate limiters by device node id, shared by that node's sessions so a
@@ -519,6 +522,16 @@ export class KoraSyncServer {
 		this.maxBufferedBytes = config.maxBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES
 		this.deliveryHighWaterBytes = config.deliveryHighWaterBytes
 		this.deliveryMaxUnackedBytes = config.deliveryMaxUnackedBytes
+		if (
+			config.deliveryBatchBytes !== undefined &&
+			(!Number.isSafeInteger(config.deliveryBatchBytes) || config.deliveryBatchBytes < 1)
+		) {
+			throw new SyncError('deliveryBatchBytes must be a positive integer', {
+				deliveryBatchBytes: config.deliveryBatchBytes,
+			})
+		}
+		this.deliveryBatchBytes = config.deliveryBatchBytes
+		this.downloadTurns = new DownloadTurns(config.fullDownloads).forStore('')
 		this.perMessageDeflate = resolvePerMessageDeflate(config.perMessageDeflate)
 		this.persistBlobChunk = config.persistBlobChunk ?? null
 		this.maxOperationBytes = config.maxOperationBytes
@@ -882,6 +895,15 @@ export class KoraSyncServer {
 				})
 			})
 		}
+	}
+
+	/**
+	 * Take turns for full downloads together with other servers of this process.
+	 *
+	 * @internal For `createSharedServer`, before the server takes a connection.
+	 */
+	shareDownloadTurns(turns: StoreDownloadTurns): void {
+		this.downloadTurns = turns
 	}
 
 	/**
@@ -2084,6 +2106,10 @@ export class KoraSyncServer {
 			...(this.deliveryMaxUnackedBytes !== undefined
 				? { deliveryMaxUnackedBytes: this.deliveryMaxUnackedBytes }
 				: {}),
+			...(this.deliveryBatchBytes !== undefined
+				? { deliveryBatchBytes: this.deliveryBatchBytes }
+				: {}),
+			downloadTurns: this.downloadTurns,
 			onClose: (sid) => {
 				this.handleSessionClose(sid)
 			},

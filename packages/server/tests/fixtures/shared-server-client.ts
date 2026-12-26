@@ -1,7 +1,12 @@
 import { once } from 'node:events'
 import { connect } from 'node:net'
 import type { Operation } from '@korajs/core'
-import { JsonMessageSerializer, SYNC_PROTOCOL_VERSION, type SyncMessage } from '@korajs/sync'
+import {
+	type HandshakeMessage,
+	JsonMessageSerializer,
+	SYNC_PROTOCOL_VERSION,
+	type SyncMessage,
+} from '@korajs/sync'
 import { WebSocket } from 'ws'
 import type { AuthProvider } from '../../src/types'
 
@@ -125,6 +130,7 @@ export class WireClient {
 		host: string,
 		nodeId: string,
 		authToken?: string,
+		capabilities: Partial<HandshakeMessage> = {},
 	): Promise<WireClient> {
 		const ws = new WebSocket(`ws://127.0.0.1:${port}/kora-sync`, { headers: { Host: host } })
 		const client = new WireClient(ws, nodeId)
@@ -137,6 +143,7 @@ export class WireClient {
 			schemaVersion: 1,
 			protocolVersion: SYNC_PROTOCOL_VERSION,
 			...(authToken !== undefined ? { authToken } : {}),
+			...capabilities,
 		})
 		return client
 	}

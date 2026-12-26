@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type {
 	AccessDefinition,
+	FoldState,
 	HLCTimestamp,
 	KoraEventEmitter,
 	Operation,
@@ -73,7 +74,13 @@ import {
 	versionVectorToWire,
 	wireToVersionVector,
 } from '@korajs/sync'
-import { scopeViewKey, verifyInboundOperation } from '@korajs/sync/internal'
+import {
+	NO_COLLECTION_NARROWING,
+	RESTART_RULES_KEY,
+	isProvisionalRulesKey,
+	scopeViewKey,
+	verifyInboundOperation,
+} from '@korajs/sync/internal'
 import {
 	type AccessPrincipal,
 	accessReadGrant,
@@ -87,7 +94,6 @@ import {
 	liveIntervals,
 	operationTouchesMemberships,
 	rescopeBasis,
-	sameGrant,
 } from '../access/access-delivery'
 import {
 	type ValidAccessGrant,
@@ -174,6 +180,7 @@ import { RELEASED_NODE_OWNER, SEQUENCE_CONFLICT_CODE } from '../store/server-sto
 import { readStoredRow } from '../store/stored-row'
 import { CLOSE_CODE_SERVICE_RESTART, type ServerTransport } from '../transport/server-transport'
 import type { AuthContext, AuthProvider, SessionRevocation } from '../types'
+import type { DownloadTurn, StoreDownloadTurns } from './download-turns'
 import {
 	FORGED_DUPLICATE_CODE,
 	isRewrittenEcho,
@@ -181,6 +188,14 @@ import {
 } from './duplicate-identity'
 import { isOperationTimestampValid } from './operation-validation'
 import { cutPreviousData, rebaseRetractions } from './payload-gate'
+import { type RescopeEntry, RescopePager } from './rescope-pager'
+import {
+	type RescopeCursor,
+	type RescopeProgress,
+	decodeRescopeProgress,
+	encodeRescopeProgress,
+	rescopeDigest,
+} from './rescope-token'
 import { SCOPE_ENTRY_NODE_ID, buildScopeEntryOperation } from './scope-entry'
 import {
 	BATCH_LOOKUP_RATE_COST,
@@ -234,6 +249,22 @@ export const DEFAULT_DELIVERY_HIGH_WATER_BYTES = 1024 * 1024
  * still allows about 53 Mbps.
  */
 export const DEFAULT_DELIVERY_MAX_UNACKED_BYTES = 2 * 1024 * 1024
+/**
+ * Default most bytes of operations in one delivery batch, and in one page of a full download.
+ * Far below what a transport holds for a slow client, and small enough that a phone applies it
+ * at once.
+ */
+export const DEFAULT_DELIVERY_BATCH_BYTES = 1024 * 1024
+/** Operations a stream reads first, before it knows how large they are. */
+const FIRST_SCAN_OPERATIONS = 100
+/** How much of the log one read may hold, in batches of the byte bound. */
+const SCAN_BATCHES = 4
+/** Shortest wait before a download page that was not acknowledged is sent again. */
+const PAGE_RESEND_MS = 5_000
+/** A download that waits this long for its device gives up its turn while others wait. */
+const PAGE_TURN_STALL_MS = 10_000
+/** Longest wait for a client to store what precedes a unit that has to go out in pages. */
+const PAGED_UNIT_FLUSH_MS = 30_000
 /** How often a paused delivery stream re-checks the transport's queued bytes. */
 const DELIVERY_DRAIN_POLL_MS = 25
 /**
@@ -257,6 +288,8 @@ const TOMBSTONE_HOLD_MAX_MS = 15_000
 const TOMBSTONE_HOLD_RETRY_MS = 500
 /** The retry delay doubles while a write stays held, up to this (see scheduleTombstoneRetry). */
 const TOMBSTONE_HOLD_RETRY_MAX_MS = 5_000
+/** How far a device's clock may be ahead when its writes are told apart by age (`ownWriteToReturn`). */
+const OWN_WRITE_CLOCK_TOLERANCE_MS = 5 * 60_000
 /** Most held writes a session tracks (beyond: the oldest holds start over). */
 const MAX_TOMBSTONE_HOLDS = 1024
 /** setTimeout's largest delay; longer credential lifetimes are re-armed in steps. */
@@ -707,6 +740,10 @@ export interface ClientSessionOptions {
 	 * for its acknowledgments. Defaults to 2 MiB; 0 disables the bound.
 	 */
 	deliveryMaxUnackedBytes?: number
+	/** See `KoraSyncServerConfig.deliveryBatchBytes`. Defaults to 1 MiB. */
+	deliveryBatchBytes?: number
+	/** Turns for full downloads that take more than one page. Without it none waits. */
+	downloadTurns?: StoreDownloadTurns
 	/**
 	 * The ingest rate limiter for a node, shared across that node's sessions so a
 	 * reconnect does not reset it (SRV-6). Called once the handshake binds the node,
@@ -886,6 +923,18 @@ export class ClientSession {
 	/** The access read rules' key the client was last fully re-scoped under. */
 	private clientAccessRulesKey: string | null = null
 	/**
+	 * The re-scope unit this session sent at the client's watermark. Until the client is past
+	 * `through`, a pass that starts over again (a re-send) must take the client as holding what
+	 * the unit gave it, not only what its watermark tells.
+	 */
+	private baseUnit: BaseUnit | null = null
+	/** The rules key the client is owed, see {@link OwedRulesKey}. */
+	private owedKey: OwedRulesKey | null = null
+	/** The download page the client has not acknowledged yet. */
+	private pageInFlight: { readonly messageId: string; readonly acked: () => void } | null = null
+	/** Pages sent in this session: their acknowledgments say nothing about the watermark. */
+	private readonly pageMessageIds = new Set<string>()
+	/**
 	 * The highest delivery sequence this client has ACKNOWLEDGED (its confirmed
 	 * watermark, as reported in acks). A retransmission rewinds the send cursor to here,
 	 * so a dropped or unapplied batch is always re-included by a re-scan from the
@@ -993,6 +1042,10 @@ export class ClientSession {
 	 */
 	private readonly deliveryHighWaterBytes: number
 	private readonly deliveryMaxUnackedBytes: number
+	private readonly deliveryBatchBytes: number
+	private readonly downloadTurns: StoreDownloadTurns | null
+	/** Aborted when the session ends: a download waiting for its turn leaves the line. */
+	private readonly ended = new AbortController()
 	private readonly handshakeTimeoutMs: number
 	private handshakeTimer: ReturnType<typeof setTimeout> | null = null
 	private handshakeReceived = false
@@ -1146,6 +1199,8 @@ export class ClientSession {
 	 * a retraction whose record has an earlier operation in the batch.
 	 */
 	private clientOrderedRetractions = false
+	/** The client stores download pages directly without being told to (`pagedDownload`). */
+	private clientPagedDownload = false
 	private readonly authoritativeNodeIds: readonly string[] | null
 	/** Hash version an undeclared uploaded id was verified as (RT-64), by operation object. */
 	private readonly matchedHashVersions = new WeakMap<Operation, 1 | 2>()
@@ -1229,6 +1284,8 @@ export class ClientSession {
 			options.deliveryHighWaterBytes ?? DEFAULT_DELIVERY_HIGH_WATER_BYTES
 		this.deliveryMaxUnackedBytes =
 			options.deliveryMaxUnackedBytes ?? DEFAULT_DELIVERY_MAX_UNACKED_BYTES
+		this.deliveryBatchBytes = options.deliveryBatchBytes ?? DEFAULT_DELIVERY_BATCH_BYTES
+		this.downloadTurns = options.downloadTurns ?? null
 		this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
 		this.rateLimiterFor = options.rateLimiterFor ?? null
 		this.appHeartbeatIntervalMs = options.appHeartbeatIntervalMs ?? 0
@@ -1337,10 +1394,13 @@ export class ClientSession {
 					// Earlier transmissions can no longer be matched to their acks (Karn).
 					this.clearUnackedBatches()
 				}
+				// A unit sent at the client's watermark that may have been lost goes out again:
+				// nothing else in the stream would.
+				const unitLost = mode === 'rewind' && this.baseUnit?.base === this.lastSentDeliverySeq
 				await this.streamDelivery(
 					this.lastSentDeliverySeq,
 					initial || this.deliveryFinalizeOwed,
-					initial,
+					initial || unitLost,
 				)
 				this.deliveryFinalizeOwed = false
 				this.deliveryRetryDelayMs = DELIVERY_RETRY_MS
@@ -1853,6 +1913,7 @@ export class ClientSession {
 	close(reason?: string, code = 1000): void {
 		if (this.state === 'closed') return
 		this.state = 'closed'
+		this.ended.abort()
 		this.clearSessionTimers()
 		this.flushOrphanedRelays()
 
@@ -2479,6 +2540,13 @@ export class ClientSession {
 				if (this.historyEpoch !== null && message.historyEpoch === this.historyEpoch) {
 					this.historyState = 'followed'
 				}
+				if (this.pageMessageIds.has(message.acknowledgedMessageId)) {
+					if (this.pageInFlight?.messageId === message.acknowledgedMessageId) {
+						this.pageInFlight.acked()
+					}
+					break
+				}
+				if (this.owedKey?.sentWith.has(message.acknowledgedMessageId)) this.owedKey = null
 				const ackedDelivery = deliveryWatermarkField(message.deliverySequence)
 				if (ackedDelivery !== null) {
 					// Advance the confirmed watermark (a retransmission rewinds to it). It never
@@ -3081,6 +3149,7 @@ export class ClientSession {
 		}
 		this.clientSupportsScopeDisjunction = msg.supportsScopeDisjunction === true
 		this.clientOrderedRetractions = msg.orderedRetractions === true
+		this.clientPagedDownload = msg.pagedDownload === true
 
 		// Node ids in the `kora:` namespace belong to Kora itself (scope-entry
 		// operations use `kora:scope-entry`, RT-19); no device may use one.
@@ -4031,73 +4100,456 @@ export class ClientSession {
 		await this.refreshAccessGrant()
 	}
 
-	/**
-	 * The re-scope unit at delivery sequence `seq` (see {@link rescopeBasis}): first the
-	 * narrowing the client applies to its own records, then scope entries (current
-	 * values) for the records the client may read now and may not hold in full. Every
-	 * item but the last is marked as an entry, so no batch ends inside the unit, and
-	 * the stream starts a batch with it (the narrowing must apply to the client's state
-	 * just before `seq`).
-	 */
-	private async rescopeUnit(
-		basis: RescopeBasis,
-		seq: number,
+	/** Reads the records of a re-scope unit, one bounded page at a time. */
+	private rescopePager(
+		access: AccessDefinition,
+		basis: Pick<RescopeBasis, 'held' | 'current'>,
+		formerAccess: readonly string[],
 		triggerId: string,
-		full: Pick<AccessStreamRun, 'rulesKey' | 'formerAccess'> | null = null,
-	): Promise<DeliverableOperation[]> {
+	): RescopePager | null {
+		const schema = this.store.getSchema()
+		if (!schema) return null
+		const subsets = this.syncQuerySubsets
+		return new RescopePager({
+			store: this.store,
+			schema,
+			held: basis.held,
+			current: basis.current,
+			collections: [...Object.keys(access.collections), ...formerAccess],
+			maxBytes: this.deliveryBatchBytes,
+			entryFor: async (collection, row, foldState): Promise<RescopeEntry | null> => {
+				const entry = await this.scopeEntryForRecord(
+					triggerId,
+					collection,
+					row.id,
+					row,
+					foldState ?? undefined,
+				)
+				if (!entry) return null
+				// The client's query view narrows what it is sent, entries included.
+				if (subsets.length > 0 && !operationMatchesQuerySubsets(entry, subsets, row)) return null
+				return { operation: entry, ...this.encodeForWire(entry) }
+			},
+		})
+	}
+
+	/**
+	 * Bring the client's own records in line with what it may read now, at the watermark it
+	 * handshook with, before the ordinary stream goes on from there. The unit is a narrowing the
+	 * client applies to what it holds, then the current state of every record it gained.
+	 *
+	 * Why it is special: the narrowing speaks of the client's state exactly at the watermark, the
+	 * watermark must not move for it (it would claim operations the client never got), and the
+	 * rules key says that all of it arrived. So a unit that fits one batch is returned to go out
+	 * in the stream's first batch. A larger one goes out here, in pages:
+	 *
+	 * - every page is a batch that starts and ends at the watermark, so the client applies it
+	 *   whole and stays where it is;
+	 * - with every page the client stores how far it got, in place of the real rules key
+	 *   (`rescope-token.ts`), so a cut connection or a restarted server costs one page;
+	 * - a page is sent only when the one before was acknowledged, so none can be missing;
+	 * - before each page the grant is checked again. If anything the plan rests on changed, the
+	 *   session ends and the client is re-scoped from the start. A group joined meanwhile does
+	 *   not count: it comes with the stream.
+	 *
+	 * What changes while pages go out has a later sequence than `through`, and the stream that
+	 * follows starts at the watermark, below it, so nothing is missed.
+	 *
+	 * @returns The unit to send with the stream's first batch, or null when the session ended
+	 */
+	private async rescopeAtWatermark(
+		run: AccessStreamRun,
+		watermark: number,
+		index: AccessIndexState,
+	): Promise<DeliverableOperation[] | null> {
+		// Everything is planned from memberships read after `through`, so none it should know
+		// of is missing.
+		if ((await this.store.getMaxDeliverySequence()) > this.accessRefreshedAtSeq) {
+			await this.refreshAccessGrant()
+		}
 		const access = this.store.getSchema()?.access
+		if (this.isClosed()) return null
 		if (!access) return []
+		// A rules deploy keeps the client's view and watermark (access collections look
+		// unrestricted to it), so the handshake is where it catches up: the client names the
+		// rules it was last narrowed under, and any other rules (a deploy, or another instance
+		// mid-rollout) re-scope it in full. A backup restore rebuilt the index (new
+		// generation): what the device held cannot be rebuilt from it, so it is re-scoped in
+		// full too. So is a device whose capability grants changed while it was away.
+		const rulesKey = accessSessionRulesKey(
+			access,
+			index.generation,
+			accessGrantsKey(this.grantedIntervals),
+		)
+		const reported = this.clientAccessRulesKey
+		const progress = this.usableProgress(rulesKey, watermark)
+		const caughtUp = progress?.cursor === 'done' && watermark >= progress.through
+		const full = progress !== null && !caughtUp ? progress.full : reported !== rulesKey && !caughtUp
+		const base = progress !== null && !caughtUp ? progress.base : watermark
+		const through = progress !== null && !caughtUp ? progress.through : this.accessRefreshedAtSeq
+		const formerAccess = full
+			? index.accessCollectionsEver.filter(
+					(collection) =>
+						!Object.prototype.hasOwnProperty.call(access.collections, collection) &&
+						Object.prototype.hasOwnProperty.call(
+							this.store.getSchema()?.collections ?? {},
+							collection,
+						),
+				)
+			: []
+		const now = Date.now()
+		const live = liveIntervals(this.accessIntervals, now).filter((i) => i.joinedSeq <= through)
+		const basis = this.withFormerAccess(
+			rescopeBasis(
+				access,
+				this.accessPrincipal,
+				intervalsAsOf(this.accessIntervals, base),
+				live,
+				now,
+				base,
+				full,
+				full && progress === null ? this.leftoversUpTo(rulesKey, base) : null,
+			),
+			formerAccess,
+		)
+		const unit: BaseUnit = {
+			base: watermark,
+			through,
+			held: live,
+			entries: { held: basis.held, current: basis.current, throughSeq: through },
+			narrowed: basis.narrowing !== null || progress !== null,
+			sentAt: now,
+		}
+		const plan: RescopeProgress = {
+			digest: this.rescopePlanDigest(rulesKey, base, through, full),
+			rulesKey,
+			base,
+			through,
+			full,
+			forced: this.confirmFullResync !== null,
+			cursor: 'done',
+		}
+		const tail = encodeRescopeProgress(plan)
+		const settled = (): void => {
+			this.baseUnit = unit
+			run.held = unit.held
+			run.asOfSeq = null
+			run.entryBases = [unit.entries]
+			run.committedThrough = through
+		}
+		if (progress !== null && !caughtUp && progress.cursor === 'done') {
+			// Every page is on the device; what is left of the unit is the way up to `through`.
+			settled()
+			this.owedKey = { key: rulesKey, until: through, meanwhile: tail, sentWith: new Set() }
+			return []
+		}
+		const pager = this.rescopePager(
+			access,
+			basis,
+			formerAccess,
+			`kora:rescope:${base}:${through}:${this.accessPrincipal.userId ?? 'anonymous'}`,
+		)
+		if (!pager) return []
+		const resumed = progress !== null && !caughtUp && progress.cursor !== 'done' ? progress : null
+		const first = resumed ? null : await pager.page(null)
+		if (first && first.next === null) {
+			settled()
+			// A group joined above the watermark arrives with this unit, before the operation that
+			// says so. Until the client's watermark is past that one, a device that is cut off and
+			// loses the group while away would look, by its watermark, as if it never had it, and
+			// keep its records. So it does not get the real key before.
+			const lastJoined = Math.max(0, ...live.map((i) => i.joinedSeq))
+			if (full || reported !== rulesKey || lastJoined > watermark) {
+				this.owedKey = {
+					key: rulesKey,
+					until: Math.max(lastJoined, watermark),
+					meanwhile: tail,
+					sentWith: new Set(),
+				}
+			}
+			return rescopeItems(watermark, basis.narrowing, first.entries)
+		}
+		const stored = await this.sendRescopePages(pager, plan, watermark, basis.narrowing, resumed)
+		if (!stored) return null
+		this.clientAccessRulesKey = tail
+		settled()
+		this.owedKey = { key: rulesKey, until: through, meanwhile: tail, sentWith: new Set() }
+		return []
+	}
+
+	/**
+	 * The sequence an abandoned download was planned at, when the client may hold part of one, or
+	 * null. Under other rules or a rebuilt membership index the client's word says nothing about
+	 * today's memberships, so then only what it can hold by its watermark counts.
+	 */
+	private leftoversUpTo(rulesKey: string, watermark: number): number | null {
+		const reported = this.clientAccessRulesKey
+		if (reported === null || !isProvisionalRulesKey(reported)) return null
+		const abandoned = decodeRescopeProgress(reported)
+		return abandoned?.rulesKey === rulesKey ? abandoned.through : watermark
+	}
+
+	/** The progress the client reported, if the unit it belongs to can go on. */
+	private usableProgress(rulesKey: string, watermark: number): RescopeProgress | null {
+		const progress = decodeRescopeProgress(this.clientAccessRulesKey)
+		if (progress === null || progress.rulesKey !== rulesKey) return null
+		// An operator asked for a full resync after these pages went out: they do not count.
+		if (this.confirmFullResync !== null && !progress.forced) return null
+		if (progress.through > this.accessRefreshedAtSeq) return null
+		if (progress.cursor === 'done' && watermark >= progress.through) return progress
+		const inPlace =
+			progress.cursor === 'done' ? watermark >= progress.base : watermark === progress.base
+		if (!inPlace) return null
+		const { base, through, full } = progress
+		return this.rescopePlanDigest(rulesKey, base, through, full) === progress.digest
+			? progress
+			: null
+	}
+
+	/** The digest of a unit planned now with these bounds (see {@link rescopeDigest}). */
+	private rescopePlanDigest(
+		rulesKey: string,
+		base: number,
+		through: number,
+		full: boolean,
+	): string {
+		return rescopeDigest({
+			rulesKey,
+			viewKey: this.deliveryViewKey(),
+			userId: this.accessPrincipal.userId,
+			historyEpoch: this.historyEpoch,
+			schemaVersion: this.schemaVersion,
+			base,
+			through,
+			full,
+			held: intervalsAsOf(this.accessIntervals, base),
+			current: liveIntervals(this.accessIntervals, Date.now()).filter(
+				(i) => i.joinedSeq <= through,
+			),
+		})
+	}
+
+	/**
+	 * Collections whose rules were dropped: the client may hold what the old rules admitted and
+	 * lack what they denied, so it narrows to the session's own scope for them and is sent
+	 * everything in it.
+	 */
+	private withFormerAccess(basis: RescopeBasis, formerAccess: readonly string[]): RescopeBasis {
+		if (formerAccess.length === 0) return basis
 		const held = { ...basis.held }
 		const current = { ...basis.current }
-		let narrowing = basis.narrowing
-		// Collections whose rules were dropped: the client may hold what the old rules
-		// admitted and lack what they denied, so it narrows to the session's own scope for
-		// them and is sent everything in it.
-		for (const collection of full?.formerAccess ?? []) {
+		const narrowing = { ...(basis.narrowing ?? {}) }
+		for (const collection of formerAccess) {
 			const scope = this.sessionDownlinkScope(collection)
-			narrowing = { ...(narrowing ?? {}), [collection]: scope }
+			narrowing[collection] = scope
 			if (scope !== null) current[collection] = scope
 			delete held[collection]
 		}
-		if (narrowing === null && sameGrant(held, current)) return []
-		const unit: DeliverableOperation[] = []
-		if (narrowing !== null) {
-			unit.push({
-				operation: { id: triggerId, collection: '', recordId: '' } as Operation,
-				deliverySequence: seq,
-				scopeEntry: true,
-				accessNarrowing: narrowing,
-				...(full?.rulesKey ? { accessRulesKey: full.rulesKey } : {}),
-			})
+		return { held, current, narrowing }
+	}
+
+	/**
+	 * Send a unit in pages, from where the client got to. Runs on the delivery chain, so nothing
+	 * else of the stream goes out meanwhile; the client's own uploads are handled as always.
+	 *
+	 * @returns False when the session ended before the last page was acknowledged
+	 */
+	private async sendRescopePages(
+		pager: RescopePager,
+		plan: RescopeProgress,
+		watermark: number,
+		narrowing: RescopeBasis['narrowing'],
+		resumed: RescopeProgress | null,
+	): Promise<boolean> {
+		let turn = await this.takeDownloadTurn()
+		try {
+			let cursor: RescopeCursor | null = null
+			if (resumed && resumed.cursor !== 'done') {
+				cursor = resumed.cursor
+			} else {
+				// The narrowing goes first and alone: with it the device drops what it may no longer
+				// read, however long the rest takes, and from then on it says that it is not complete.
+				if (!(await this.rescopePlanStands(plan))) return false
+				turn = await this.deliverPage(
+					rescopeItems(watermark, narrowing ?? { [NO_COLLECTION_NARROWING]: null }, []),
+					encodeRescopeProgress({ ...plan, cursor: null }),
+					watermark,
+					turn,
+				)
+				if (this.isClosed()) return false
+			}
+			for (;;) {
+				const page = await pager.page(cursor)
+				// After the page was read, so nothing goes out that a change made since took away.
+				if (!(await this.rescopePlanStands(plan))) return false
+				turn = await this.deliverPage(
+					rescopeItems(watermark, null, page.entries),
+					encodeRescopeProgress({ ...plan, cursor: page.next ?? 'done' }),
+					watermark,
+					turn,
+				)
+				if (this.isClosed()) return false
+				if (page.next === null) return true
+				cursor = page.next
+			}
+		} finally {
+			turn?.release()
 		}
-		const subsets = this.syncQuerySubsets
-		const collections = new Set([...Object.keys(access.collections), ...(full?.formerAccess ?? [])])
-		for (const collection of collections) {
-			const before = Object.prototype.hasOwnProperty.call(held, collection)
-				? held[collection]
-				: undefined
-			const after = Object.prototype.hasOwnProperty.call(current, collection)
-				? current[collection]
-				: undefined
-			if (after === undefined) continue
-			if (sameGrant({ g: before ?? null }, { g: after })) continue
-			for (const row of await this.recordsMatching(collection, after)) {
-				const recordId = String(row.id)
-				const values = { ...row, id: recordId }
-				if (before !== undefined && recordMatchesCollectionScope(values, before)) continue
-				const entry = await this.scopeEntryForRecord(triggerId, collection, recordId, row)
-				if (!entry) continue
-				// The client's query view narrows what it is sent, entries included.
-				if (subsets.length > 0 && !operationMatchesQuerySubsets(entry, subsets, row)) continue
-				unit.push({
-					operation: entry,
-					deliverySequence: seq,
-					scopeEntry: true,
-					synthesized: true,
+	}
+
+	/**
+	 * Whether a unit planned earlier is still what the client should get. Reads the memberships
+	 * again when the log moved on. When it is not, the session ends: the client comes back at
+	 * once and gets a new one.
+	 */
+	private async rescopePlanStands(plan: RescopeProgress): Promise<boolean> {
+		if (this.isClosed() || !this.transport.isConnected()) return false
+		if ((await this.store.getMaxDeliverySequence()) > this.accessRefreshedAtSeq) {
+			await this.refreshAccessGrant()
+		}
+		if (this.isClosed() || this.refuseIfAccessUnenforceable()) return false
+		if (this.rescopePlanDigest(plan.rulesKey, plan.base, plan.through, plan.full) === plan.digest) {
+			return true
+		}
+		this.terminate('SCOPE_CHANGED')
+		return false
+	}
+
+	private async takeDownloadTurn(): Promise<DownloadTurn | null> {
+		return (await this.downloadTurns?.take(this.ended.signal)) ?? null
+	}
+
+	/**
+	 * Send one page and wait until the client stored it. A page that gets no answer is sent again
+	 * with growing pauses: the client may be unable to store it, or a relay may have lost it. A
+	 * client that takes long gives its turn to the next one waiting, and takes a new one before
+	 * its next page.
+	 *
+	 * @returns The turn held afterwards
+	 */
+	private async deliverPage(
+		items: DeliverableOperation[],
+		progressKey: string,
+		watermark: number,
+		held: DownloadTurn | null,
+	): Promise<DownloadTurn | null> {
+		let turn = held
+		let answered = false
+		let answer = (): void => {}
+		const acked = new Promise<void>((resolve) => {
+			answer = (): void => {
+				answered = true
+				resolve()
+			}
+		})
+		this.ended.signal.addEventListener('abort', answer, { once: true })
+		const messageId = generateUUIDv7()
+		this.pageMessageIds.add(messageId)
+		this.pageInFlight = { messageId, acked: answer }
+		const send = (): SyncMessage | null =>
+			this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
+				messageId,
+				rulesKey: progressKey,
+			})
+		const startedAt = Date.now()
+		let sentAt = startedAt
+		let resendAfterMs = Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
+		let resends = 0
+		const message = send()
+		while (!answered && !this.isClosed()) {
+			let timer: ReturnType<typeof setTimeout> | undefined
+			const tick = new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, 250)
+				timer.unref?.()
+			})
+			await Promise.race([acked, tick])
+			clearTimeout(timer)
+			if (answered || this.isClosed()) break
+			const now = Date.now()
+			if (
+				turn !== null &&
+				now - startedAt > PAGE_TURN_STALL_MS &&
+				this.downloadTurns?.contended()
+			) {
+				turn.release()
+				turn = null
+			}
+			// Still on its way out of a slow socket: not lost.
+			if (this.transportBufferedAmount() > 0) sentAt = now
+			if (now - sentAt < resendAfterMs || message === null) continue
+			sentAt = now
+			resendAfterMs = Math.min(resendAfterMs * 2, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
+			resends += 1
+			this.sendToClient(message)
+			if (resends >= 3) {
+				this.emitter?.emit({
+					type: 'sync:delivery-stalled',
+					sessionId: this.sessionId,
+					watermark,
+					outstandingMaxDeliverySequence: watermark,
+					repeatCount: resends,
+					reason: 'unacknowledged-delivery',
 				})
 			}
 		}
-		return unit
+		this.pageInFlight = null
+		this.ended.signal.removeEventListener('abort', answer)
+		if (this.isClosed()) return turn
+		this.clientAccessRulesKey = progressKey
+		if (turn === null && this.downloadTurns !== null) turn = await this.takeDownloadTurn()
+		return turn
+	}
+
+	/**
+	 * A membership change in the middle of the stream gave the client more than one batch holds.
+	 * Such a unit goes out in pages at a handshake, so the session ends once the client stored
+	 * what comes before; it reconnects at once and goes on from there.
+	 */
+	private async endForPagedUnit(): Promise<void> {
+		const deadline = Date.now() + PAGED_UNIT_FLUSH_MS
+		while (
+			!this.isClosed() &&
+			this.lastAckedDeliverySeq < this.lastSentDeliverySeq &&
+			Date.now() < deadline
+		) {
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, DELIVERY_DRAIN_POLL_MS)
+				;(timer as { unref?: () => void }).unref?.()
+			})
+		}
+		if (this.isClosed()) return
+		if (this.owedKey !== null && this.lastAckedDeliverySeq < this.owedKey.until) {
+			// The client is still on its way up from an earlier unit, and would come back to that
+			// one and stop here again. It starts over instead, with both in one.
+			this.sendDeliveryBatch(
+				[],
+				this.lastAckedDeliverySeq,
+				this.lastAckedDeliverySeq,
+				0,
+				false,
+				null,
+				{ messageId: undefined, rulesKey: RESTART_RULES_KEY },
+			)
+		}
+		this.terminate('SCOPE_CHANGED')
+	}
+
+	/** An operation as it goes on the wire, with its size. */
+	private encodeForWire(operation: Operation): { encoded: SerializedOperation; bytes: number } {
+		const encoded = this.serializer.encodeOperation(operation)
+		return { encoded, bytes: Buffer.byteLength(JSON.stringify(encoded)) }
+	}
+
+	/** {@link encodeForWire} of an item of the stream, worked out once. */
+	private wireOf(item: DeliverableOperation): { encoded: SerializedOperation; bytes: number } {
+		if (item.wire?.operation === item.operation) return item.wire
+		item.wire = { operation: item.operation, ...this.encodeForWire(item.operation) }
+		return item.wire
+	}
+
+	/** What an item adds to a batch. A narrowing and a retraction carry no operation. */
+	private wireBytes(item: DeliverableOperation): number {
+		return item.retraction || item.accessNarrowing !== undefined ? 0 : this.wireOf(item).bytes
 	}
 
 	/**
@@ -5326,8 +5778,6 @@ export class ClientSession {
 
 		const sorted = topologicalSort(missing)
 		const afterCursor = sliceOperationsAfterCursor(sorted, this.resumeDeltaCursor)
-		const totalBatches = Math.ceil(afterCursor.length / this.batchSize)
-
 		if (afterCursor.length === 0) {
 			const emptyBatch: SyncMessage = {
 				type: 'operation-batch',
@@ -5341,9 +5791,25 @@ export class ClientSession {
 			return
 		}
 
-		for (let i = 0; i < totalBatches; i++) {
-			const start = i * this.batchSize
-			const batchOps = afterCursor.slice(start, start + this.batchSize)
+		const batches: Operation[][] = []
+		let batchBytes = 0
+		for (const operation of afterCursor) {
+			const { bytes } = this.encodeForWire(operation)
+			const batch = batches[batches.length - 1]
+			if (
+				!batch ||
+				batch.length >= this.batchSize ||
+				batchBytes + bytes > this.deliveryBatchBytes
+			) {
+				batches.push([operation])
+				batchBytes = bytes
+			} else {
+				batch.push(operation)
+				batchBytes += bytes
+			}
+		}
+		const totalBatches = batches.length
+		for (const [i, batchOps] of batches.entries()) {
 			const serializedOps = batchOps.map((op) => this.serializer.encodeOperation(op))
 			const batchCursor = createDeltaCursorFromBatch(batchOps, i)
 
@@ -5398,6 +5864,9 @@ export class ClientSession {
 	): Promise<{ sentOperations: number; maxScanned: number }> {
 		const batchSize = Math.max(this.batchSize, 1)
 		const scanChunk = batchSize * 5
+		// How much of the log is read at once follows the size of what is read: a few large
+		// records must not fill the server's memory where many small ones would not.
+		let scanLimit = Math.min(scanChunk, FIRST_SCAN_OPERATIONS)
 		// Writes the previous pass held (see undeterminedTombstone): a pass that continues
 		// right below the lowest resumes after what that pass already went through and
 		// judges the held writes again. Any other start (a rewind re-sends from the
@@ -5425,7 +5894,7 @@ export class ClientSession {
 		// unit at its base: there the base is the client's own watermark. A continued or
 		// re-sent stream may start below what the client already applied, where a batch
 		// would be discarded; its differences go out at the membership operations met.
-		const run: AccessStreamRun = { held: null, asOfSeq: null, rulesChanged: false }
+		const run: AccessStreamRun = { held: null, asOfSeq: null }
 		const access = this.store.getSchema()?.access
 		// Sequences index reconciles took without an operation: the final batch may claim
 		// the highest, so a client does not stay below a reconcile it has caught up with.
@@ -5438,44 +5907,26 @@ export class ClientSession {
 			reservedFrontier = indexState.frontier
 			run.held = intervalsAsOf(this.accessIntervals, resumeFrom)
 			run.asOfSeq = resumeFrom
+			const unit = this.baseUnit
 			if (rescopeAtBase) {
-				// A rules deploy keeps the client's view and watermark (access collections
-				// look unrestricted to it), so the handshake is where it catches up: the
-				// client names the rules it was last narrowed under, and any other rules
-				// (a deploy, or another instance mid-rollout) re-scope it in full.
-				// A backup restore rebuilt the index (new generation): what the device held
-				// cannot be rebuilt from it, so it is re-scoped in full too.
-				const rulesKey = accessSessionRulesKey(
-					access,
-					indexState.generation,
-					// The grants of groups that exist: a group deleted (or restored) while the
-					// device was away re-scopes it in full.
-					accessGrantsKey(this.grantedIntervals),
-				)
-				if (this.clientAccessRulesKey !== rulesKey) {
-					run.rulesChanged = true
-					run.rulesKey = rulesKey
-					run.formerAccess = indexState.accessCollectionsEver.filter(
-						(collection) =>
-							!Object.prototype.hasOwnProperty.call(access.collections, collection) &&
-							Object.prototype.hasOwnProperty.call(
-								this.store.getSchema()?.collections ?? {},
-								collection,
-							),
-					)
-				}
-				const unit = await this.rescopeUnitFor(
-					run,
-					fromDeliverySeq,
-					`kora:rescope:${fromDeliverySeq}:${this.accessPrincipal.userId ?? 'anonymous'}`,
-				)
-				endUnit(unit)
-				pending.push(...unit)
+				const items = await this.rescopeAtWatermarkOrEnd(run, fromDeliverySeq, indexState)
+				if (items === null) return { sentOperations, maxScanned }
+				endUnit(items)
+				pending.push(...items)
+			} else if (unit !== null && resumeFrom >= unit.base && resumeFrom < unit.through) {
+				run.held = unit.held
+				run.asOfSeq = null
+				run.entryBases = [unit.entries]
+				run.committedThrough = unit.through
 			}
 		}
 
 		const live = (): boolean => this.state !== 'closed' && this.transport.isConnected()
-		const send = async (planned: DeliverableOperation[], isFinal: boolean): Promise<void> => {
+		const send = async (
+			planned: DeliverableOperation[],
+			isFinal: boolean,
+			reached?: number,
+		): Promise<void> => {
 			// The last gate before the wire (see cutUnprovablePayloads). The batch's position
 			// in the chain is that of the planned slice: a withheld operation is skipped like an
 			// out-of-scope one, it does not move the watermark.
@@ -5496,7 +5947,9 @@ export class ClientSession {
 			// claims a sequence at or above the lowest held write.
 			const ceiling = lowestHeld(run) - 1
 			const max = Math.min(
-				isFinal ? Math.max(maxScanned, lastSeq, reservedFrontier) : lastSeq,
+				isFinal
+					? Math.max(maxScanned, lastSeq, reservedFrontier, run.committedThrough ?? 0)
+					: (reached ?? lastSeq),
 				ceiling,
 			)
 			// Every operation at or below `max` is committed (sequences follow commit order), so
@@ -5527,18 +5980,12 @@ export class ClientSession {
 			const before = {
 				held: run.held,
 				asOfSeq: run.asOfSeq,
-				rulesChanged: run.rulesChanged,
-				rulesKey: run.rulesKey,
-				formerAccess: run.formerAccess,
 			}
 			const rechecked = await this.filterDeliveryChunk(recheck, run)
 			if ((run.heldWrites?.size ?? 0) < heldBefore.size) {
 				run.tombstones = undefined
 				run.held = before.held
 				run.asOfSeq = before.asOfSeq
-				run.rulesChanged = before.rulesChanged
-				run.rulesKey = before.rulesKey
-				run.formerAccess = before.formerAccess
 				// A hold resolved, so the watermark is about to move past the operations this
 				// stream sent beyond it, in batches that could not claim them (and may have been
 				// lost: nothing acknowledges what a batch does not cover). They go out again,
@@ -5566,12 +6013,12 @@ export class ClientSession {
 			(access === undefined || this.accessGrant !== null) && heldBefore.size === 0
 				? await this.deliveryIndexSources('stream')
 				: null
-		while (live()) {
+		while (live() && run.pagedUnitAt === undefined) {
 			let chunk: DeliveredOperation[]
 			let scannedTo: number
 			let exhausted: boolean
 			const read = indexed
-				? await this.store.getOperationsAfterDeliveryIn?.(indexed.sources, scanCursor, scanChunk)
+				? await this.store.getOperationsAfterDeliveryIn?.(indexed.sources, scanCursor, scanLimit)
 				: undefined
 			run.splitOnUnit = false
 			run.stoppedAfter = undefined
@@ -5581,17 +6028,18 @@ export class ClientSession {
 				// A full chunk is exhausted only up to its last operation; a short one up to
 				// the covered frontier, above which the global scan reads the tail.
 				const tail = chunk[chunk.length - 1]
-				const full = chunk.length >= scanChunk && tail !== undefined
+				const full = chunk.length >= scanLimit && tail !== undefined
 				scannedTo = full ? tail.deliverySequence : read.coveredThrough
 				exhausted = false
 			} else {
 				indexed = null
-				chunk = await this.store.getOperationsAfterDelivery(scanCursor, scanChunk)
+				chunk = await this.store.getOperationsAfterDelivery(scanCursor, scanLimit)
 				const tail = chunk[chunk.length - 1]
 				if (tail === undefined) break
 				scannedTo = tail.deliverySequence
-				exhausted = chunk.length < scanChunk
+				exhausted = chunk.length < scanLimit
 			}
+			scanLimit = nextScanLimit(chunk, scanLimit, scanChunk, this.deliveryBatchBytes)
 			const deliverable = chunk.length > 0 ? await this.filterDeliveryChunk(chunk, run) : []
 			if (indexed !== null) {
 				if (run.stoppedAfter !== undefined) {
@@ -5625,40 +6073,15 @@ export class ClientSession {
 			}
 			run.splitOnUnit = false
 			pending.push(...deliverable)
-			// Cut full batches. A batch never ends on a scope entry: the entry and the
-			// operation that triggered it share one delivery sequence, and a batch max of
-			// that sequence would claim the trigger was delivered too. (The trigger always
-			// follows its entry in the same chunk, so the extension stays in `pending`.)
-			// A re-scope unit starts a batch: its narrowing applies to the client's state
-			// before the unit, so everything before it is cut off first.
-			// A client without ordered retractions applies a batch's retractions before its
-			// operations: a batch is cut before a retraction whose record has an earlier
-			// operation in it, so the retraction applies after that operation.
 			while (live()) {
-				const unitAt = pending.findIndex(
-					(item, index) => index > 0 && item.accessNarrowing !== undefined,
-				)
-				const retractionAt = this.clientOrderedRetractions
-					? -1
-					: unorderedRetractionCut(pending, batchSize)
-				const cutAt =
-					unitAt > 0 && unitAt <= batchSize && (retractionAt < 0 || unitAt < retractionAt)
-						? unitAt
-						: retractionAt
-				let end: number
-				if (cutAt > 0) {
-					end = cutAt
-				} else {
-					if (pending.length < batchSize) break
-					end = batchSize
-					while (end < pending.length && pending[end - 1]?.scopeEntry === true) end += 1
-					if (pending[end - 1]?.scopeEntry === true) break
-				}
+				const end = this.nextBatchEnd(pending, batchSize)
+				if (end === 0) break
 				const slice = pending.slice(0, end)
 				pending = pending.slice(end)
 				if (held) await send(held, false)
 				held = slice
 			}
+			if (run.pagedUnitAt !== undefined) break
 			scanCursor = scannedTo
 			// maxScanned counts every operation scanned, including excluded (own or
 			// out-of-scope) ones, so the final max advances the watermark past them.
@@ -5666,6 +6089,14 @@ export class ClientSession {
 			if (exhausted) break
 		}
 		if (!live()) return { sentOperations, maxScanned }
+		if (run.pagedUnitAt !== undefined) {
+			if (held) await send(held, false)
+			if (pending.length > 0 || base < run.pagedUnitAt - 1) {
+				await send(pending, false, run.pagedUnitAt - 1)
+			}
+			await this.endForPagedUnit()
+			return { sentOperations, maxScanned }
+		}
 
 		if (held && pending.length > 0) {
 			await send(held, false)
@@ -5693,6 +6124,84 @@ export class ClientSession {
 		this.heldAheadThrough = stillHeld.size > 0 ? maxScanned : 0
 		if (stillHeld.size === 0) this.tombstoneRetryDelayMs = TOMBSTONE_HOLD_RETRY_MS
 		return { sentOperations, maxScanned }
+	}
+
+	/**
+	 * {@link rescopeAtWatermark}, or the end of the session when it fails: the client
+	 * reconnects and the unit is tried again (from its last page), rather than the stream going
+	 * on without it.
+	 */
+	private async rescopeAtWatermarkOrEnd(
+		run: AccessStreamRun,
+		watermark: number,
+		index: AccessIndexState,
+	): Promise<DeliverableOperation[] | null> {
+		try {
+			return await this.rescopeAtWatermark(run, watermark, index)
+		} catch (error) {
+			this.endForFailedRescope(error)
+			throw error
+		}
+	}
+
+	private endForFailedRescope(error: unknown): void {
+		this.logger?.log({
+			timestamp: Date.now(),
+			level: 'error',
+			event: 'session.rescope_failed',
+			sessionId: this.sessionId,
+			nodeId: this.clientNodeId ?? undefined,
+			error: error instanceof Error ? error.message : String(error),
+		})
+		this.sendError(
+			'RESCOPE_FAILED',
+			'The server could not update what this session may read; reconnect to retry.',
+			true,
+		)
+		this.close('rescope failed')
+	}
+
+	/**
+	 * How many of `pending` make the next batch, or 0 when there is not enough for a full one
+	 * yet. A batch is full at the count or the byte bound, whichever comes first; a single item
+	 * over the byte bound goes alone.
+	 *
+	 * - A batch never ends on a scope entry: the entry and the operation that triggered it share
+	 *   one delivery sequence, and a batch max of that sequence would claim the trigger was
+	 *   delivered too. (The trigger always follows its entry in the same chunk, so the rest is
+	 *   already in `pending`.) That can take a batch over the bound by one unit.
+	 * - A re-scope unit starts a batch: its narrowing applies to the client's state before the
+	 *   unit, so everything before it is cut off first.
+	 * - A client without ordered retractions applies a batch's retractions before its
+	 *   operations: a batch is cut before a retraction whose record has an earlier operation in
+	 *   it, so the retraction applies after that operation.
+	 */
+	private nextBatchEnd(pending: readonly DeliverableOperation[], batchSize: number): number {
+		let end = 0
+		let bytes = 0
+		let full = false
+		for (const item of pending) {
+			const size = this.wireBytes(item)
+			if (end > 0 && bytes + size > this.deliveryBatchBytes) {
+				full = true
+				break
+			}
+			bytes += size
+			end += 1
+			if (end >= batchSize || bytes >= this.deliveryBatchBytes) {
+				full = true
+				break
+			}
+		}
+		const unitAt = pending.findIndex((item, index) => index > 0 && item.unitStart === true)
+		const retractionAt = this.clientOrderedRetractions
+			? -1
+			: unorderedRetractionCut(pending, batchSize)
+		const cuts = [unitAt, retractionAt].filter((at) => at > 0 && at <= end)
+		if (cuts.length > 0) return Math.min(...cuts)
+		if (!full) return 0
+		while (end < pending.length && pending[end - 1]?.scopeEntry === true) end += 1
+		return pending[end - 1]?.scopeEntry === true ? 0 : end
 	}
 
 	/**
@@ -5819,7 +6328,7 @@ export class ClientSession {
 	 */
 	private async filterDeliveryChunk(
 		chunk: DeliveredOperation[],
-		run: AccessStreamRun = { held: null, asOfSeq: null, rulesChanged: false },
+		run: AccessStreamRun = { held: null, asOfSeq: null },
 	): Promise<DeliverableOperation[]> {
 		const deliverable: DeliverableOperation[] = []
 		const clientNodeId = this.clientNodeId
@@ -5904,6 +6413,7 @@ export class ClientSession {
 				await this.refreshAccessGrant()
 				if (this.accessGrant !== null) {
 					unit = await this.rescopeUnitFor(run, delivered.deliverySequence, delivered.operation.id)
+					if (run.pagedUnitAt !== undefined) return deliverable
 					deliverable.push(...unit)
 				}
 				if (run.splitOnUnit === true) run.stoppedAfter = delivered.deliverySequence
@@ -5915,6 +6425,15 @@ export class ClientSession {
 				// A record the client created itself is its own data and stays.
 				if (await this.ownWriteLeavesGrant(delivered, rows)) {
 					deliverable.push({ ...delivered, retraction: true })
+					continue
+				}
+				const returned = await this.ownWriteToReturn(delivered.operation, rows)
+				if (returned) {
+					deliverable.push({
+						operation: returned,
+						deliverySequence: delivered.deliverySequence,
+						synthesized: true,
+					})
 				} else {
 					endUnit(unit)
 				}
@@ -5960,8 +6479,18 @@ export class ClientSession {
 			const visible = await this.operationVisibleToClient(delivered.operation, snapshot, rows)
 			const historyOk = visible ? await this.accessHistoryAllows(delivered, rows) : true
 			if (visible && !historyOk) {
-				// Visible now, but written before this user's membership began: nothing is
-				// sent for it (not even a retraction; the user never held that state).
+				// Visible now, but written before this user's membership began: nothing is sent
+				// for it, not even a retraction, if the user never held the record. One that came
+				// from a group the user had already is on the device, with the old group in it: it is
+				// removed here, and the group's join brings it back. Left as it is, it would stay
+				// for good on a device that is cut off before that join and loses the group.
+				if (
+					(await this.accessPreHeld(delivered, rows)) &&
+					!(await this.retractionCoveredByEntry(run, delivered, rows))
+				) {
+					deliverable.push({ ...delivered, retraction: true })
+					continue
+				}
 				endUnit(unit)
 				continue
 			}
@@ -6061,6 +6590,36 @@ export class ClientSession {
 	}
 
 	/**
+	 * After a re-scope unit, the record of a write the client had not sent when the unit reached
+	 * it. The client kept that record for the write alone and removes it once the write is
+	 * accepted, if the narrowing excluded its group (one it left and joined again). The unit
+	 * replaces it, unless its page was read before the write arrived, and a client is not sent
+	 * its own writes. Judged by the write's age: a write made later is not affected, and a client
+	 * that kept the record merges it without effect.
+	 */
+	private async ownWriteToReturn(
+		op: Operation,
+		rows: RecordRows | null,
+	): Promise<Operation | null> {
+		const access = this.store.getSchema()?.access
+		if (
+			!access ||
+			this.baseUnit === null ||
+			!this.baseUnit.narrowed ||
+			op.type === 'delete' ||
+			op.timestamp.wallTime > this.baseUnit.sentAt + OWN_WRITE_CLOCK_TOLERANCE_MS ||
+			!Object.prototype.hasOwnProperty.call(access.collections, op.collection)
+		) {
+			return null
+		}
+		const row = await this.lookupRecordFields(op.collection, op.recordId, rows)
+		const scopes = this.authContext?.downlinkScopes ?? this.authContext?.scopes
+		if (!row || !recordMatchesScopes(op.collection, { ...row, id: op.recordId }, scopes))
+			return null
+		return await this.scopeEntryForRecord(op.id, op.collection, op.recordId, row)
+	}
+
+	/**
 	 * Access rules: a record leaving the grant is retracted only if the client could have
 	 * held it at that point (its values before the operation pass the history gate), so a
 	 * retraction never names a record of a group the user was not yet a member of.
@@ -6123,9 +6682,10 @@ export class ClientSession {
 
 	/**
 	 * Build the re-scope unit at `seq` from what the run holds to what the rules grant
-	 * now, and record that the client holds the current grant afterwards. A failure ends
-	 * the session (the client reconnects and the handshake unit retries) rather than let
-	 * the stream continue without the unit.
+	 * now, and record that the client holds the current grant afterwards. A unit larger than one
+	 * batch is not built: `run.pagedUnitAt` says so. A failure ends the session (the client
+	 * reconnects and the handshake unit retries) rather than let the stream continue without
+	 * the unit.
 	 */
 	private async rescopeUnitFor(
 		run: AccessStreamRun,
@@ -6135,46 +6695,30 @@ export class ClientSession {
 		const access = this.store.getSchema()?.access
 		if (!access || run.held === null) return []
 		const now = Date.now()
-		const intervals = this.accessIntervals
-		const basis = rescopeBasis(
-			access,
-			this.accessPrincipal,
-			run.held,
-			intervals,
-			now,
-			run.asOfSeq,
-			run.rulesChanged,
-		)
+		// A group joined later comes with the operation that says so, not with this one: a client
+		// cut off in between would hold its records with a watermark below the join, and nothing
+		// would tell a later session to remove them if the group were taken away meanwhile.
+		const reached = Math.max(seq, run.committedThrough ?? 0)
+		const current = liveIntervals(this.accessIntervals, now).filter((i) => i.joinedSeq <= reached)
+		const basis = rescopeBasis(access, this.accessPrincipal, run.held, current, now, run.asOfSeq)
 		try {
 			// Read before the entries are built: every operation at or below it is reflected in
 			// the rows the entries carry.
 			const throughSeq = await this.store.getMaxDeliverySequence()
-			const unit = await this.rescopeUnit(basis, seq, triggerId, run.rulesChanged ? run : null)
+			const page = await this.rescopePager(access, basis, [], triggerId)?.page(null)
+			if (page && page.next !== null) {
+				run.pagedUnitAt = seq
+				return []
+			}
 			run.entryBases = [
 				...(run.entryBases ?? []),
 				{ held: basis.held, current: basis.current, throughSeq },
 			]
-			run.held = liveIntervals(intervals, now)
+			run.held = current
 			run.asOfSeq = null
-			run.rulesChanged = false
-			run.rulesKey = undefined
-			run.formerAccess = undefined
-			return unit
+			return rescopeItems(seq, basis.narrowing, page?.entries ?? [])
 		} catch (error) {
-			this.logger?.log({
-				timestamp: Date.now(),
-				level: 'error',
-				event: 'session.rescope_failed',
-				sessionId: this.sessionId,
-				nodeId: this.clientNodeId ?? undefined,
-				error: error instanceof Error ? error.message : String(error),
-			})
-			this.sendError(
-				'RESCOPE_FAILED',
-				'The server could not update what this session may read; reconnect to retry.',
-				true,
-			)
-			this.close('rescope failed')
+			this.endForFailedRescope(error)
 			throw error
 		}
 	}
@@ -6271,12 +6815,25 @@ export class ClientSession {
 		batchIndex: number,
 		isFinal: boolean,
 		anchor: string | null = null,
-	): boolean {
+		page: { readonly messageId: string | undefined; readonly rulesKey: string } | null = null,
+	): SyncMessage | null {
 		// Every delivered batch passes here: rules installed mid-stream stop it.
-		if (this.refuseIfAccessUnenforceable()) return false
+		if (this.refuseIfAccessUnenforceable()) return null
 		let narrowing: Record<string, Record<string, unknown> | null> | null = null
-		let rulesKey: string | undefined
+		const messageId = page?.messageId ?? generateUUIDv7()
+		let rulesKey = page?.rulesKey
+		if (page === null && this.owedKey !== null) {
+			// The real key goes with every batch that takes the client far enough, until one of them
+			// is acknowledged; the others may have been lost.
+			if (max >= this.owedKey.until) {
+				rulesKey = this.owedKey.key
+				this.owedKey.sentWith.add(messageId)
+			} else {
+				rulesKey = this.owedKey.meanwhile
+			}
+		}
 		const operations: SerializedOperation[] = []
+		let bytes = 0
 		const operationSequences: number[] = []
 		// Each retraction carries its stream position (the operations before it), so the
 		// client applies it in order: a record inserted and moved out of scope in one
@@ -6286,7 +6843,6 @@ export class ClientSession {
 		const retractions: ScopeRetraction[] = []
 		for (const item of slice) {
 			if (item.accessNarrowing) narrowing = { ...(narrowing ?? {}), ...item.accessNarrowing }
-			if (item.accessRulesKey) rulesKey = item.accessRulesKey
 			if (item.retraction) {
 				retractions.push({
 					collection: item.operation.collection,
@@ -6295,15 +6851,28 @@ export class ClientSession {
 					deliverySequence: item.deliverySequence,
 				})
 			} else if (item.accessNarrowing === undefined) {
-				operations.push(this.serializer.encodeOperation(item.operation))
+				const wire = this.wireOf(item)
+				operations.push(wire.encoded)
+				bytes += wire.bytes
 				// A scope entry shares its trigger's sequence and comes after a retraction
 				// at that sequence (the record left one view and entered another).
 				operationSequences.push(item.deliverySequence + (item.synthesized ? 0.5 : 0))
 			}
 		}
+		if (
+			narrowing === null &&
+			base === 0 &&
+			!this.clientPagedDownload &&
+			(page !== null || this.owedKey !== null)
+		) {
+			// A client from before paged downloads collects a stream that starts at 0 in a scratch
+			// database until its end, and would lose all of it with the connection. A batch with a
+			// narrowing it stores at once; this one narrows nothing.
+			narrowing = { [NO_COLLECTION_NARROWING]: null }
+		}
 		const batchMsg: SyncMessage = {
 			type: 'operation-batch',
-			messageId: generateUUIDv7(),
+			messageId,
 			operations,
 			...(operations.length > 0 ? { operationSequences } : {}),
 			...(narrowing ? { accessNarrowing: narrowing } : {}),
@@ -6320,8 +6889,8 @@ export class ClientSession {
 		// position (the next push or the retransmit tick), which cannot be defeated by a
 		// buffer eviction. The client re-acks a duplicate and stalls on a gap, so re-sends
 		// are always safe.
-		this.lastDeliveryBatchBytes = JSON.stringify(operations).length
-		const sent = this.sendToClient(batchMsg)
+		this.lastDeliveryBatchBytes = bytes
+		this.sendToClient(batchMsg)
 		const sentOperations = slice.filter(
 			(delivered) => !delivered.retraction && delivered.accessNarrowing === undefined,
 		)
@@ -6332,7 +6901,7 @@ export class ClientSession {
 				batchSize: sentOperations.length,
 			})
 		}
-		return sent
+		return batchMsg
 	}
 
 	/** The scope snapshots of these operations, when the store keeps them (RT-14). */
@@ -7613,9 +8182,21 @@ export class ClientSession {
 		collection: string,
 		recordId: string,
 		row: MaterializedRecord,
+		knownFoldState?: FoldState,
 	): Promise<Operation | null> {
 		const schema = this.store.getSchema()
 		if (!schema || row._deleted === 1 || row._deleted === true) return null
+		if (knownFoldState) {
+			// The state holds the field versions and the newest timestamp too.
+			return buildScopeEntryOperation({
+				trigger: { id: triggerId, collection, recordId } as Operation,
+				row,
+				schema,
+				timestamp: { wallTime: 0, logical: 0, nodeId: SCOPE_ENTRY_NODE_ID },
+				foldState: knownFoldState,
+				schemaVersion: this.schemaVersion,
+			})
+		}
 		let fieldVersions: RecordFieldVersions | null = null
 		if (this.store.getRecordFieldVersions) {
 			try {
@@ -7666,8 +8247,10 @@ export class ClientSession {
 		// An update, or an insert onto a record that already existed (an explicit-id server
 		// write): either can bring an existing record into the scope.
 		if (!scopes || !snapshot || !schema || !changesExistingRecord(op, snapshot)) return null
+		const mayBeMissing = this.mayMissRecordBefore(op, snapshot, scopes)
 		// Cheap pre-check on the snapshot alone; the row is read only for a candidate.
 		if (
+			!mayBeMissing &&
 			!snapshotLacksScopeFields(op.collection, snapshot, scopes) &&
 			!snapshotEntersScopes(op, snapshot, scopes)
 		) {
@@ -7675,7 +8258,7 @@ export class ClientSession {
 		}
 		const current = await this.lookupRecordFields(op.collection, op.recordId, rows)
 		if (!current || current._deleted === 1 || current._deleted === true) return null
-		if (!snapshotEntersScopes(op, snapshot, scopes, current)) return null
+		if (!mayBeMissing && !snapshotEntersScopes(op, snapshot, scopes, current)) return null
 		if (!recordMatchesScopes(op.collection, { ...current, id: op.recordId }, scopes)) return null
 		let fieldVersions: RecordFieldVersions | null = null
 		if (this.store.getRecordFieldVersions) {
@@ -7707,6 +8290,38 @@ export class ClientSession {
 			foldState,
 			schemaVersion: this.schemaVersion,
 		})
+	}
+
+	/**
+	 * Access rules: true when the client may lack a record it could already read before `op`.
+	 * What a client gains with a group it joins is read some time after the join, and shows
+	 * where records are by then. One that has since moved on to a group the client had all along
+	 * is in neither part: not in what it gained, and not in what it held. One that was deleted
+	 * at that moment is missing as well. Nothing but the operation that moved or restored the
+	 * record tells, and it holds only what it changed, so the record goes with it. This looks at
+	 * the operation alone, not at which unit ran when, so it holds across sessions too; a client
+	 * that has the record merges the entry without effect.
+	 */
+	private mayMissRecordBefore(
+		op: Operation,
+		snapshot: OperationScopeSnapshot,
+		scopes: ScopeMap,
+	): boolean {
+		const access = this.store.getSchema()?.access
+		if (
+			!access ||
+			this.accessGrant === null ||
+			!Object.prototype.hasOwnProperty.call(access.collections, op.collection) ||
+			snapshot.post === null
+		) {
+			return false
+		}
+		const { pre, post } = snapshot
+		if (pre === null) return op.type === 'update'
+		const scope = Object.prototype.hasOwnProperty.call(scopes, op.collection)
+			? scopes[op.collection]
+			: undefined
+		return scope !== undefined && scopeFieldNames(scope).some((field) => pre[field] !== post[field])
 	}
 
 	/**
@@ -7925,6 +8540,7 @@ export class ClientSession {
 	private handleTransportClose(): void {
 		if (this.state === 'closed') return
 		this.state = 'closed'
+		this.ended.abort()
 		this.clearSessionTimers()
 		this.flushOrphanedRelays()
 		this.emitter?.emit({ type: 'sync:disconnected', reason: 'transport closed' })
@@ -7990,8 +8606,43 @@ type DeliverableOperation = DeliveredOperation & {
 	synthesized?: boolean
 	/** A re-scope unit's narrowing (sent as the batch's `accessNarrowing`, not an operation). */
 	accessNarrowing?: Record<string, Record<string, unknown> | null>
-	/** The read rules' key the client keeps once it applied the unit (a full re-scope). */
-	accessRulesKey?: string
+	/** The first item of a re-scope unit: a batch starts with it. */
+	unitStart?: boolean
+	/** The operation as it goes on the wire, for the operation it was worked out from. */
+	wire?: { operation: Operation; encoded: SerializedOperation; bytes: number }
+}
+
+/** What a client was given at its watermark, ahead of the stream (see `rescopeAtWatermark`). */
+interface BaseUnit {
+	readonly base: number
+	readonly through: number
+	/** The memberships the client was scoped under. */
+	readonly held: MembershipInterval[]
+	readonly entries: EntryBasis
+	/** The client removed records for it (now, or in the session that began it). */
+	readonly narrowed: boolean
+	/** When it was planned (server clock). */
+	readonly sentAt: number
+}
+
+/**
+ * A rules key the client gets only when its watermark reaches `until`. The key says that the
+ * device holds what the rules admit, so it must not have it while something is still to come.
+ */
+interface OwedRulesKey {
+	readonly key: string
+	readonly until: number
+	/** What it is given instead before that: where to go on from. */
+	readonly meanwhile: string
+	/** The batches that carried the key. */
+	readonly sentWith: Set<string>
+}
+
+/** The grants a unit's entries were chosen by, and what they are known to include. */
+interface EntryBasis {
+	readonly held: Record<string, Record<string, unknown>>
+	readonly current: Record<string, Record<string, unknown>>
+	readonly throughSeq: number
 }
 
 /**
@@ -8037,12 +8688,13 @@ interface AccessStreamRun {
 	 * unknown), or null once a unit has run (then `held` is exactly what was sent).
 	 */
 	asOfSeq: number | null
-	/** The client was last narrowed under other read rules (or never): re-scope in full. */
-	rulesChanged: boolean
-	/** The read rules' key to hand the client with the unit that re-scopes it in full. */
-	rulesKey?: string
-	/** Collections whose access rules were dropped: re-sent under the session's scope. */
-	formerAccess?: string[]
+	/**
+	 * Every operation up to here was stored before this run began reading, so a run that read
+	 * to the end of the log is past it even if the last numbers belong to no operation.
+	 */
+	committedThrough?: number
+	/** Set by the filter: a unit at this sequence is too large for one batch. */
+	pagedUnitAt?: number
 	/** Live-view summaries read and deletes sent during this run (see tombstoneDelivery). */
 	tombstones?: TombstonePass
 	/**
@@ -8064,11 +8716,7 @@ interface AccessStreamRun {
 	 * must not undo an entry (see retractionCoveredByEntry). A later unit with nothing new to
 	 * send must not hide an earlier one, so they accumulate.
 	 */
-	entryBases?: Array<{
-		held: Record<string, Record<string, unknown>>
-		current: Record<string, Record<string, unknown>>
-		throughSeq: number
-	}>
+	entryBases?: EntryBasis[]
 }
 
 /** The lowest delivery sequence this pass holds a write before, or Infinity. */
@@ -8187,6 +8835,64 @@ export function splitRelayForUnorderedRetractions(
 	take(operations.length)
 	segments.push(current)
 	return segments
+}
+
+/**
+ * A re-scope unit as items of the stream at sequence `seq`: the narrowing, then the entries.
+ * Every item but the last is marked so that no batch ends inside the unit.
+ */
+function rescopeItems(
+	seq: number,
+	narrowing: RescopeBasis['narrowing'],
+	entries: readonly RescopeEntry[],
+): DeliverableOperation[] {
+	const items: DeliverableOperation[] = []
+	if (narrowing !== null) {
+		items.push({
+			operation: { id: 'kora:narrowing', collection: '', recordId: '' } as Operation,
+			deliverySequence: seq,
+			scopeEntry: true,
+			accessNarrowing: narrowing,
+		})
+	}
+	for (const entry of entries) {
+		items.push({
+			operation: entry.operation,
+			deliverySequence: seq,
+			scopeEntry: true,
+			synthesized: true,
+			wire: { operation: entry.operation, encoded: entry.encoded, bytes: entry.bytes },
+		})
+	}
+	const first = items[0]
+	if (first) first.unitStart = true
+	return items
+}
+
+/** How many operations to read next, from the size of those just read. */
+function nextScanLimit(
+	chunk: readonly DeliveredOperation[],
+	limit: number,
+	most: number,
+	batchBytes: number,
+): number {
+	if (chunk.length === 0) return limit
+	let bytes = 0
+	for (const { operation } of chunk) {
+		bytes += roughSize(operation.data) + roughSize(operation.previousData) + 200
+	}
+	const fits = Math.floor((SCAN_BATCHES * batchBytes) / (bytes / chunk.length))
+	return Math.max(1, Math.min(fits, most, limit * 5))
+}
+
+/** About how many characters a value takes, without serializing it. */
+function roughSize(value: unknown): number {
+	if (typeof value === 'string') return value.length
+	if (value === null || typeof value !== 'object') return 8
+	if (ArrayBuffer.isView(value)) return value.byteLength
+	let size = 0
+	for (const [key, member] of Object.entries(value)) size += key.length + roughSize(member)
+	return size
 }
 
 /** Let a re-scope unit's last item end a batch (every earlier item is marked as an entry). */
