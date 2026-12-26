@@ -62,6 +62,7 @@ import type {
 } from '../protocol/messages'
 import { MAX_HISTORY_EPOCH_LENGTH, MAX_PROBE_OPERATION_IDS } from '../protocol/messages'
 import { SYNC_PROTOCOL_VERSION, declaredProtocolVersion } from '../protocol/protocol-version'
+import { RESTART_RULES_KEY, isProvisionalRulesKey } from '../protocol/rescope-key'
 import { isSchemaMismatchReject } from '../protocol/schema-version'
 import {
 	JsonMessageSerializer,
@@ -1266,6 +1267,8 @@ export class SyncEngine {
 				supportsScopeDisjunction: true,
 				// Retractions are applied at their stream position within a batch.
 				orderedRetractions: true,
+				// Pages of a full download are stored as they come (see beginStaging).
+				pagedDownload: true,
 				// The server history this device is in step with; a server on another one makes
 				// it rebase before it uploads.
 				supportsHistoryEpoch: true,
@@ -1598,9 +1601,13 @@ export class SyncEngine {
 				this.state === 'streaming' &&
 				!this.hasInFlightDeliveryBatch &&
 				this.blockedFailure === null &&
+				!isProvisionalRulesKey(this.position.rulesKey) &&
 				(this.serverFrontier === null || this.position.watermark >= this.serverFrontier),
 			initialSync: {
-				complete: this.deltaReceiveComplete && this.deltaSendComplete,
+				complete:
+					this.deltaReceiveComplete &&
+					this.deltaSendComplete &&
+					!isProvisionalRulesKey(this.position.rulesKey),
 				receivedBatches: this.deltaBatchesReceived,
 				totalBatches: this.initialSyncTotalBatches || null,
 				progress:
@@ -1636,7 +1643,15 @@ export class SyncEngine {
 			case 'syncing':
 				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'streaming':
-				return { ...base, status: pendingOperations > 0 ? 'syncing' : 'synced' }
+				// While the server has not confirmed the rules key, part of a full download is
+				// still to come: that is never `synced`.
+				return {
+					...base,
+					status:
+						pendingOperations > 0 || isProvisionalRulesKey(this.position.rulesKey)
+							? 'syncing'
+							: 'synced',
+				}
 			case 'error':
 				if (this.clockBlocked) {
 					return { ...base, status: 'clock-error' }
@@ -4099,6 +4114,18 @@ export class SyncEngine {
 			this.hasInFlightDeliveryBatch = false
 			return
 		}
+		// A provisional key names how far a full download got. It is saved after its batch, so the
+		// key from before must stop vouching for this device before the batch is applied: a crash
+		// in between would leave part of the download under a key that says it is complete.
+		if (
+			context !== null &&
+			isProvisionalRulesKey(msg.accessRulesKey) &&
+			!isProvisionalRulesKey(this.position.rulesKey) &&
+			(await this.commitDeliveryProgress(context, { kind: 'distrust' })).status === 'stale'
+		) {
+			this.hasInFlightDeliveryBatch = false
+			return
+		}
 		const outcome =
 			isDeliveryBatch && context !== null
 				? await this.applyBatchIntoStaging(msg, operations, context)
@@ -4409,6 +4436,14 @@ export class SyncEngine {
 		const option = this.config.bulkReplication
 		if (option === false || this.stagingDisabled || narrows || msg.isFinal) return false
 		if (this.state !== 'syncing') return false
+		// A full download that comes in pages is already kept page by page, and the stream after it
+		// goes on top of what the pages stored. A replica would hold it all until the end instead.
+		if (
+			isProvisionalRulesKey(msg.accessRulesKey) ||
+			isProvisionalRulesKey(this.position.rulesKey)
+		) {
+			return false
+		}
 		// Only the whole of a view's stream, from its start: a resumed stream is applied
 		// directly, as its earlier part already is.
 		if ((msg.baseDeliverySequence ?? 0) !== 0 || this.position.watermark !== 0) return false
@@ -5511,6 +5546,8 @@ export class SyncEngine {
 	private findCompleteOfflineMark(): OfflineCompletionMark | null {
 		// Rule 5: no stalled delivery and no batch half-applied in this tab.
 		if (this.blockedFailure !== null || this.hasInFlightDeliveryBatch) return null
+		// Part of a full download is still to come, whatever an earlier mark says.
+		if (isProvisionalRulesKey(this.position.rulesKey)) return null
 		// Offline, the scope the server last accepted is the view this device holds.
 		const scope = this.lastAcceptedScope ?? this.activeScope
 		const scopeKey = scopeViewKey(scope)
@@ -5612,6 +5649,15 @@ export class SyncEngine {
 		switch (change.kind) {
 			case 'check':
 				return stale() ? STALE : COMMITTED
+			case 'distrust': {
+				if (stale()) return STALE
+				await this.syncState?.saveAccessRulesKey?.(RESTART_RULES_KEY)
+				// (the save awaited: the position may have moved)
+				if (stale()) return STALE
+				this.position.writer.adoptKey(RESTART_RULES_KEY)
+				if (context !== null) context.accessRulesKey = RESTART_RULES_KEY
+				return COMMITTED
+			}
 			case 'reack': {
 				if (stale()) return STALE
 				this.sendDeliveryAck(change.messageId, this.position.watermark)
@@ -8373,6 +8419,8 @@ interface DeliveryContext {
 type ProgressChange =
 	/** Only validate the context (nothing is written). */
 	| { kind: 'check' }
+	/** The rules key no longer vouches for what the device holds: a full download begins. */
+	| { kind: 'distrust' }
 	/** Re-acknowledge a retransmitted batch that lies below the watermark. */
 	| { kind: 'reack'; messageId: string }
 	/** The durable advance, inside the apply transaction that carries the batch (live or replica). */

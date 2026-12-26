@@ -152,6 +152,13 @@ export interface HandshakeMessage {
 	 */
 	orderedRetractions?: boolean
 	/**
+	 * Capability: this client stores each page of a paged full download (access rules) in its
+	 * live database as it comes, and says it is still downloading until the last one. A client
+	 * that omits it is sent the same pages, marked so that it stores them directly too. Old
+	 * servers ignore it. Carried over protobuf by the residual field (49).
+	 */
+	pagedDownload?: boolean
+	/**
 	 * Operation ids this client asks the server about (at most
 	 * {@link MAX_PROBE_OPERATION_IDS}): which of them does it store? Sent for the writes of
 	 * a retired local node (a browser shared between accounts: a node another user's
@@ -376,7 +383,8 @@ export interface OperationBatchMessage {
 	/**
 	 * Access rules: the key of the read rules this batch's narrowing re-scoped the client
 	 * under. The client keeps it once the batch is applied and sends it at its next
-	 * handshake.
+	 * handshake. Opaque: while a full download goes out in pages it is a provisional key
+	 * (`rescope-key.ts`) that names the last page the client stored.
 	 */
 	accessRulesKey?: string
 	/** True if this is the last batch in the delta exchange phase */

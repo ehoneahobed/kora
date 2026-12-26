@@ -41,7 +41,7 @@ const SOURCE = readFileSync(join(ROOT, ENGINE), 'utf8')
 /** `rule @ file @ member` -> number of sites. */
 const EXPECTED: Record<string, number> = {
 	// ---- Position fields reappearing on the engine (it holds none: the state is private to DeliveryPosition)
-	'assign:accessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 1,
+	'assign:accessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 2,
 	// ---- Writes of the state that decides what a batch counts for: owners of session, view, user and replica identity
 	'state:connectionGeneration @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.startInternal': 1,
 	'state:deliveryGeneration @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.dropStaging': 1,
@@ -61,7 +61,7 @@ const EXPECTED: Record<string, number> = {
 	'state:staging @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 1,
 	'state:staging @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.dropStaging': 1,
 	// ---- Who changes the delivery position: owners (start, view switches, full resync, dropping a replica) and the single batch writer (advance, adoptKey, writer)
-	'position:adoptKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 1,
+	'position:adoptKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 2,
 	'position:adoptRulesKey @ packages/sync/src/engine/delivery-position.ts @ PositionWriter.adoptKey': 1,
 	'position:adoptRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.startInternal': 1,
 	'position:advance @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 2,
@@ -76,14 +76,14 @@ const EXPECTED: Record<string, number> = {
 	'position:moveTo @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.switchDeliveryViewWithInheritance': 1,
 	'position:preloadView @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.startInternal': 3,
 	'position:recordView @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.setViewWatermark': 1,
-	'position:writer @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 3,
+	'position:writer @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 4,
 	// ---- Durable writes of the position: owners, the single writer, and capability checks that only read the method
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.handleHandshakeResponse': 1,
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.resetDeliveryForFullResync': 1,
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.switchDeliveryView': 1,
 	'persist:persistDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.switchDeliveryViewWithInheritance': 1,
 	'persist:saveAccessRulesKey @ kora/src/store-sync-state.ts @ StoreSyncStatePersistence.saveAccessRulesKey': 1,
-	'persist:saveAccessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 1,
+	'persist:saveAccessRulesKey @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.commitDeliveryProgress': 2,
 	'persist:saveDeliveryWatermark @ kora/src/merge-aware-sync-store.ts @ MergeAwareSyncStore.applyDeliveryBatch': 1,
 	'persist:saveDeliveryWatermark @ kora/src/store-sync-state.ts @ StoreSyncStatePersistence.saveDeliveryWatermark': 1,
 	'persist:saveDeliveryWatermark @ packages/sync/src/engine/sync-engine.ts @ SyncEngine.applyBatchInOneTransaction': 1,

@@ -11,6 +11,14 @@ export {
 } from './scopes/scope-snapshot'
 export { scopeViewKey } from './scopes/scope-view-key'
 export {
+	CATCHING_UP_RULES_KEY_PREFIX,
+	NO_COLLECTION_NARROWING,
+	PAGING_RULES_KEY_PREFIX,
+	RESTART_RULES_KEY,
+	isPagingRulesKey,
+	isProvisionalRulesKey,
+} from './protocol/rescope-key'
+export {
 	operationIdMatches,
 	restoreUndefinedFromPrevious,
 	verifyInboundOperation,
