@@ -107,11 +107,43 @@ describe('a server put back from an older copy', () => {
 	const countedOnce = async (id: string, stock: number, before: string[]): Promise<void> => {
 		for (const each of devices) await each.synced()
 		await settle(200)
+		const counts = await Promise.all(devices.map((each) => each.get('items', id)))
+		expect(counts.map((row) => row?.stock)).toEqual(devices.map(() => stock))
 		for (const each of devices) {
-			expect((await each.get('items', id))?.stock, each.name).toBe(stock)
 			expect(await sales(each), each.name).toEqual(expect.arrayContaining(before))
 		}
 	}
+
+	test.each(epochs)(
+		'%s: one write of a fast clock waits beside them',
+		async (_name, first, second) => {
+			boot(first)
+			const a = await device('a')
+			const b = await device('b')
+			const item = await a.insert('items', { stock: 10 })
+			await shows(b, item.id, 'stock', 10)
+			await halt()
+			copy(join(dir, 'server.db'), join(dir, 'copy.db'))
+			boot(first)
+			for (const each of devices) each.online(true)
+			await a.update('items', item.id, { stock: op.increment(-1) })
+			await a.update('items', item.id, { stock: op.increment(-2) })
+			await shows(b, item.id, 'stock', 7)
+			await a.synced()
+			const before = await sales(a)
+			await halt()
+			copy(join(dir, 'copy.db'), join(dir, 'server.db'))
+			a.world.offset = 10 * MINUTE
+			await a.restart()
+			await a.insert('sales', { n: 1 })
+			a.world.offset = 0
+			await a.restart()
+			boot(second)
+			for (const each of devices) each.online(true)
+			await countedOnce(item.id, 7, before)
+		},
+		30_000,
+	)
 
 	test.each(epochs)(
 		'%s: a clock that ran ahead meanwhile',
