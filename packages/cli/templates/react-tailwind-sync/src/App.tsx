@@ -292,7 +292,7 @@ function ClockErrorBanner({
 		clockWarning?: 'fast' | 'slow' | null
 	}
 }) {
-	if (!status.clockWarning && status.status !== 'clock-error') return null
+	if (!status.clockWarning) return null
 	const minutes = Math.round(Math.abs(status.clockSkewMs ?? 0) / 60000)
 	const direction = status.clockWarning === 'slow' ? 'behind' : 'ahead'
 	return (
