@@ -5,22 +5,25 @@ import type { OperationRow, StorageAdapter } from '../types'
 /** How a queue entry names its operation. */
 interface QueuedPayload {
 	node_id?: unknown
+	type?: unknown
+	record_id?: unknown
 	sequence_number?: unknown
 	_collection?: unknown
 }
 
 /**
- * Make the durable outbound queue name only operations the log holds.
+ * Make the durable outbound queue follow operations the log has renamed.
  *
  * Earlier releases re-stamped operations in the log first and renamed them in the queue after:
  * an app that stopped in between came back to entries whose operations no longer exist. Sent,
  * they are refused, or stored a second time beside their re-stamped copy, and devices differ
- * for good. The log is right: an entry becomes the operation that has its node and sequence
- * number now, and goes when there is none.
+ * for good. Re-stamping keeps an operation's node and sequence number, so an entry becomes the
+ * operation that has them now. An entry without one is left alone: it was not renamed, and may be
+ * the only copy of a write (one queued here under another node, say).
  *
  * @param adapter - The open database
  * @param collections - The schema's collections; entries of others are left alone
- * @returns How many entries were changed or removed
+ * @returns How many entries were changed
  */
 export async function repairQueue(
 	adapter: StorageAdapter,
@@ -48,15 +51,15 @@ export async function repairQueue(
 					`SELECT * FROM ${table} WHERE node_id = ? AND sequence_number = ?`,
 					[entry.node_id, entry.sequence_number],
 				)
+				// An old sequence conflict can hold another write under the same number.
+				const row = rows.find((r) => r.record_id === entry.record_id && r.type === entry.type)
+				if (!row) continue
+				const operation = deserializeOperationWithCollection(row, collection)
 				await tx.execute('DELETE FROM _kora_sync_queue WHERE id = ?', [id])
-				const row = rows[0]
-				if (row) {
-					const operation = deserializeOperationWithCollection(row, collection)
-					await tx.execute('INSERT OR IGNORE INTO _kora_sync_queue (id, payload) VALUES (?, ?)', [
-						operation.id,
-						JSON.stringify({ ...serializeOperation(operation), _collection: collection }),
-					])
-				}
+				await tx.execute('INSERT OR IGNORE INTO _kora_sync_queue (id, payload) VALUES (?, ?)', [
+					operation.id,
+					JSON.stringify({ ...serializeOperation(operation), _collection: collection }),
+				])
 				repaired++
 			}
 		}

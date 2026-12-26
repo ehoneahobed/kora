@@ -341,11 +341,21 @@ describe('the time of changes made before the server could be asked', () => {
 		const [first, second] = await log()
 		if (!first || !second) throw new Error('two operations expected')
 		await enqueue(second)
-		// What an earlier release left: one entry under an old id, one of no operation at all.
+		// What an earlier release left: an entry under an old id.
 		await enqueue({ ...first, id: 'before-the-restamp' })
-		await enqueue({ ...first, id: 'gone', sequenceNumber: 99 })
 		await restart()
 		expect(await queuedIds()).toEqual([first.id, second.id].sort())
+	})
+
+	test('a queued write the log does not hold is never dropped when the store opens', async () => {
+		await sale(1)
+		const [op] = await log()
+		if (!op) throw new Error('one operation expected')
+		// The queue has the only copy of these: no such number, and a number another write has.
+		await enqueue({ ...op, id: 'no-such-number', sequenceNumber: 99 })
+		await enqueue({ ...op, id: 'number-taken', recordId: 'another-record' })
+		await restart()
+		expect(await queuedIds()).toEqual(['no-such-number', 'number-taken'])
 	})
 
 	test('changes an earlier release queued get the times today’s clock gives them', async () => {
