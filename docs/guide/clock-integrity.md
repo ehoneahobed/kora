@@ -73,8 +73,19 @@ app.events.on('sync:clock-skew', (event) => {
 `status: 'clock-error'` (event `severity: 'fast-blocked'`) remains for these cases:
 
 - The **server's** clock is behind, and this device's own clock agrees with timestamps the server holds from later than that. Following the server would stamp new work before the values it replaces, so the device waits. `clockWarning` stays `null`: the person's clock need not be the wrong one.
+- This device holds a change that other devices may hold too, stamped later than the server accepts yet. That happens after a server whose clock ran ahead was put back from an older copy. The change must keep its timestamp and id, so it waits until the server's time gets there.
 - The server refuses this device's timestamps twice in a row although they were corrected.
 - A custom store cannot correct its clock or re-stamp its operations.
+
+`status.reason` says which:
+
+| `reason` | Meaning |
+|----------|---------|
+| `'change-from-future'` | A change waits for the server's time. `status.waitsUntil` is when it goes on, in milliseconds. |
+| `'server-clock-behind'` | The server's clock is behind what it holds. Set the server's clock. |
+| `'timestamps-refused'` | The server refuses the timestamps, or the store cannot correct them. |
+
+While it waits, everything this device wrote after that change waits with it; what other devices write still arrives. The server knows what it holds of a device by the highest sequence number, so a later change sent first would make it, and every device that asks it, believe the waiting one had arrived. The templates show a banner with the time, and `summarizeSyncStatus` says it in words.
 
 Sync then checks the clock again by itself with every retry and continues as soon as the server accepts; `clearClockBlock()` is not needed.
 
@@ -107,7 +118,9 @@ What is guaranteed:
 
 - **Always:** changes made on one device keep the order they were made in, also across people who share the device and across restarts. A change sorts after its causes and after the value it replaced. No change is stamped later than the moment it was sent.
 - **Exact, to about a second:** the time of every change made in the run that reaches the server, however wrong the clock is and in either direction. The same holds for earlier runs while the device's clock stayed as wrong as it was when last measured, or, on a device that never reached a server, as wrong as it is now.
-- **Within bounds:** when the clock was changed while the app was closed, or right after a sleep, and changed again before the device reached a server, nothing tells how wrong it was in between. Such changes are placed between the last contact with the server and the next run whose time is known, with their distances kept where they fit.
+- **Within bounds:** when the clock was changed while the app was closed, or right after a sleep, and the app was started again before the device reached a server, nothing tells whether the changes in between were made by the old clock or the new one. One change of the clock and one restart are enough. Such changes keep the time the last measurement gives them if that lies between the last contact with the server and the next start; otherwise they are placed in between, with their distances kept where they fit. So a change made with a clock that was set a day ahead, in an app that was then closed for three days, can count as a day later than it was made.
+
+- **Changes of an older release**, also after going back to it, carry only the timestamp that release gave them. They are found in the log when the store opens, up to what the server acknowledged, and are corrected by today's clock error where the result fits between the last contact and the next start. Their order is kept. Changes made by that release while it was connected with a fast clock were stamped right already and can end up too early by the clock's error.
 
 So of two offline edits to one field on two devices, the really later one wins, whichever is sent first, except where the third case applies.
 

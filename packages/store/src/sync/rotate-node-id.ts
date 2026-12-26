@@ -4,7 +4,7 @@ import { parseFieldVersions, serializeFieldVersions } from '../lww/field-version
 import { serializeRowVersion } from '../lww/row-version'
 import { buildInsertQuery } from '../query/sql-builder'
 import { deserializeOperationWithCollection, serializeOperation } from '../serialization/serializer'
-import { CLOCK_PENDING_TABLE } from '../store/device-time'
+import { CLOCK_PENDING_TABLE, noteTimedThrough } from '../store/device-time'
 import { allocateNextSequenceInTransaction } from '../store/sequence-allocator'
 import type { OperationRow, RawCollectionRow, StorageAdapter, Transaction } from '../types'
 import { rehashOperation } from './rehash-operation'
@@ -270,6 +270,8 @@ export async function rotateUnsyncedOperationsInLog(
 				[newNodeId, rewritten.length],
 			)
 		}
+		const last = rewritten[rewritten.length - 1]
+		if (last) await noteTimedThrough(tx, newNodeId, last.sequenceNumber)
 		// The old node's counter is left as it is, never lowered: a rotated operation
 		// may have reached the server unacknowledged, and a writer still on the old id
 		// (another tab) must not reuse its number for different content. The numbers the

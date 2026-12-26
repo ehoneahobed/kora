@@ -9,6 +9,7 @@ import {
 	CLOCK_NOISE_MS,
 	CLOCK_PENDING_TABLE,
 	CLOCK_RUNS_TABLE,
+	LEGACY_CLOCK_RUN,
 	saveMeasuredClock,
 } from '../store/device-time'
 import type { OperationRow, RawCollectionRow, StorageAdapter, Transaction } from '../types'
@@ -27,6 +28,11 @@ export interface ClockRebaseResult {
 	rebasedCount: number
 	/** Highest timestamp assigned during the rebase, or null when nothing was rebased. */
 	newMaxTimestamp: HLCTimestamp | null
+	/**
+	 * The newest stamp beyond what the server accepts on an operation that must keep it, because
+	 * other devices may hold it: the server takes it once its time gets there. Else null.
+	 */
+	waitsForStamp: number | null
 }
 
 /**
@@ -36,7 +42,13 @@ export interface ClockRebaseResult {
 export const SERVER_FUTURE_TOLERANCE_MS = 60_000
 
 function emptyResult(): ClockRebaseResult {
-	return { operations: [], idMapping: {}, rebasedCount: 0, newMaxTimestamp: null }
+	return {
+		operations: [],
+		idMapping: {},
+		rebasedCount: 0,
+		newMaxTimestamp: null,
+		waitsForStamp: null,
+	}
 }
 
 /** What the caller of `Store.rebaseUnsyncedOperations` knows of the server's state. */
@@ -119,7 +131,14 @@ export async function rebaseUnsyncedOperationsInLog(
 		const candidates = causesFirst(found)
 		const times = timesMadeAt(candidates, context, await readRuns(tx))
 		const ordered = candidates.map((candidate) => candidate.op)
-		const newTimestamps = await restamp(tx, schema, candidates, times, horizon, sharedAhead)
+		const newTimestamps = await restamp(
+			tx,
+			schema,
+			candidates,
+			times,
+			horizon,
+			new Set(sharedAhead.map(HybridLogicalClock.serialize)),
+		)
 
 		// Recompute content-addressed ids in the original (causal) order. A version-2 id
 		// (protocol v2, CORE-1) covers causalDeps, so each dependency's new id must be known
@@ -229,6 +248,10 @@ export async function rebaseUnsyncedOperationsInLog(
 					max === null || HybridLogicalClock.compare(op.timestamp, max) > 0 ? op.timestamp : max,
 				null,
 			),
+			waitsForStamp: sharedAhead.reduce<number | null>(
+				(latest, stamp) => Math.max(latest ?? 0, stamp.wallTime),
+				null,
+			),
 		}
 	})
 	return result
@@ -248,7 +271,7 @@ async function readCandidates(
 	schema: SchemaDefinition,
 	context: RebaseContext,
 	horizon: number,
-): Promise<{ found: Candidate[]; sharedAhead: Set<string> }> {
+): Promise<{ found: Candidate[]; sharedAhead: HLCTimestamp[] }> {
 	const nodes = context.nodeIds.map(() => '?').join(', ')
 	const named = new Set(context.unsyncedOpIds)
 	const found = new Map<string, Candidate>()
@@ -256,7 +279,7 @@ async function readCandidates(
 	for (const nodeId of context.nodeIds) {
 		sharedThrough.set(nodeId, await loadOwnSharedThrough(tx, nodeId))
 	}
-	const sharedAhead = new Set<string>()
+	const sharedAhead: HLCTimestamp[] = []
 	const shared = (op: Operation): boolean =>
 		op.sequenceNumber <= (sharedThrough.get(op.nodeId) ?? 0)
 	const stored = (op: Operation): boolean =>
@@ -280,7 +303,10 @@ async function readCandidates(
 			for (const row of rows) {
 				const op = deserializeOperationWithCollection(row, collection)
 				const sent = context.sentOpIds?.has(op.id) === true && op.timestamp.wallTime <= horizon
-				if (sent || shared(op) || stored(op)) continue
+				// Of an older release's write even the queue does not tell that it was never sent.
+				const legacy = row._run.startsWith(LEGACY_CLOCK_RUN)
+				const held = op.sequenceNumber <= (context.serverVector?.get(op.nodeId) ?? 0)
+				if (sent || shared(op) || (legacy ? held : stored(op))) continue
 				found.set(op.id, { op, run: row._run, at: Number(row._at), after: parseStamp(row._after) })
 			}
 		}
@@ -291,15 +317,39 @@ async function readCandidates(
 		for (const row of ahead) {
 			if (found.has(row.id)) continue
 			const op = deserializeOperationWithCollection(row, collection)
-			if (shared(op)) sharedAhead.add(HybridLogicalClock.serialize(op.timestamp))
+			if (shared(op)) sharedAhead.push(op.timestamp)
 			else if (!stored(op))
 				found.set(op.id, { op, run: null, at: op.timestamp.wallTime, after: null })
 		}
 	}
-	const inOrder = [...found.values()].sort((a, b) =>
-		HybridLogicalClock.compare(a.op.timestamp, b.op.timestamp),
+	return { found: inOrderMade([...found.values()]), sharedAhead }
+}
+
+/**
+ * By stamp: this release never stamps a write before one the device made earlier. An older one
+ * did when the clock had been set back, so its writes also follow what their node numbered
+ * before them.
+ */
+function inOrderMade(candidates: Candidate[]): Candidate[] {
+	const newest = new Map<string, HLCTimestamp>()
+	const place = new Map<Candidate, HLCTimestamp>()
+	for (const candidate of [...candidates].sort(
+		(a, b) => a.op.sequenceNumber - b.op.sequenceNumber,
+	)) {
+		const { nodeId, timestamp } = candidate.op
+		const before = newest.get(nodeId)
+		const later = !before || HybridLogicalClock.compare(timestamp, before) > 0
+		if (later) newest.set(nodeId, timestamp)
+		const behind = !later && candidate.run?.startsWith(LEGACY_CLOCK_RUN)
+		place.set(candidate, behind && before ? before : timestamp)
+	}
+	const placeOf = (candidate: Candidate): HLCTimestamp =>
+		place.get(candidate) ?? candidate.op.timestamp
+	return candidates.sort(
+		(a, b) =>
+			HybridLogicalClock.compare(placeOf(a), placeOf(b)) ||
+			a.op.sequenceNumber - b.op.sequenceNumber,
 	)
-	return { found: inOrder, sharedAhead }
 }
 
 interface RecordedRun {

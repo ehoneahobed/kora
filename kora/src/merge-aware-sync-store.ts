@@ -301,7 +301,7 @@ export class MergeAwareSyncStore implements SyncStore {
 		ids: string[],
 		correctedNowMs: number,
 		options?: RebaseOptions,
-	): Promise<{ operations: Operation[]; idMapping: Record<string, string>; rebasedCount: number }> {
+	): ReturnType<Store['rebaseUnsyncedOperations']> {
 		return this.store.rebaseUnsyncedOperations(ids, correctedNowMs, options)
 	}
 }

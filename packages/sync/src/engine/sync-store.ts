@@ -358,7 +358,13 @@ export interface SyncStore {
 			sentOpIds?: ReadonlySet<string>
 			acceptsThroughMs?: number
 		},
-	): Promise<{ operations: Operation[]; idMapping: Record<string, string>; rebasedCount: number }>
+	): Promise<{
+		operations: Operation[]
+		idMapping: Record<string, string>
+		rebasedCount: number
+		/** The newest stamp the server does not accept yet on an operation that must keep it. */
+		waitsForStamp?: number | null
+	}>
 
 	/**
 	 * Optional (W7): the server's node ids whose writes win `merge('server-

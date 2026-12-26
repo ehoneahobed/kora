@@ -10,7 +10,7 @@ import { KoraError } from '@korajs/core'
 import type { RecordFolder } from '../fold/record-folder'
 import type { RelationEnforcer } from '../relations/relation-enforcer'
 import { CLOCK_MARK_SUBQUERY, parseStamp, raiseClockMark } from '../store/clock-floor'
-import { CLOCK_PENDING_TABLE, type DeviceTime } from '../store/device-time'
+import { CLOCK_PENDING_TABLE, type DeviceTime, noteTimedThrough } from '../store/device-time'
 import { WriteBehindTransaction } from '../transaction/write-behind'
 import type { Transaction } from '../types'
 
@@ -222,6 +222,7 @@ export class SequenceBlock {
 		}
 		if (this.time !== null) {
 			await this.time.save(this.tx, this.times.length > 0)
+			if (this.last !== null) await noteTimedThrough(this.tx, this.nodeId, this.last)
 			this.time = null
 			while (this.times.length > 0) {
 				const rows = this.times.splice(0, TIMES_PER_STATEMENT)
