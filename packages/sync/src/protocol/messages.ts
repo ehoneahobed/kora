@@ -483,6 +483,12 @@ export interface AcknowledgmentMessage {
 	 * protobuf by the residual field (49).
 	 */
 	historyEpoch?: string
+	/**
+	 * On the acknowledgment of a delivery batch that narrowed what this client holds: its newest
+	 * own write by then. The narrowing cannot have met a later one, so the server need not send
+	 * the record of such a write back. Carried over protobuf by the residual field (49).
+	 */
+	ownSequence?: number
 }
 
 /** Most operation ids one {@link HistoryOfferMessage} may name. */

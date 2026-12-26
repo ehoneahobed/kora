@@ -4236,6 +4236,9 @@ export class SyncEngine {
 				...anchorOf(msg, watermark),
 				...(outcome?.merged ? { mergedFrom: outcome.staging } : {}),
 				...(outcome && !outcome.merged ? { stagedInto: outcome.staging } : {}),
+				...(msg.accessNarrowing
+					? { ownSequence: this.store.getVersionVector().get(this.store.getNodeId()) ?? 0 }
+					: {}),
 			})
 			if (published.status === 'stale') {
 				// The position moved after the batch was durable: the cache records what is
@@ -5861,6 +5864,7 @@ export class SyncEngine {
 					acknowledgedMessageId: change.ack.messageId,
 					lastSequenceNumber: change.ack.lastSequenceNumber,
 					...(change.watermark !== null ? { deliverySequence: change.watermark } : {}),
+					...(change.ownSequence !== undefined ? { ownSequence: change.ownSequence } : {}),
 				})
 				this.emitter?.emit({
 					type: 'sync:acknowledged',
@@ -8515,6 +8519,8 @@ type ProgressChange =
 			accessRulesKey?: string | null
 			anchor?: string
 			isFinal: boolean
+			/** The device's newest own write, once the batch narrowed its view. */
+			ownSequence?: number
 			ack: { messageId: string; lastSequenceNumber: number }
 	  }
 

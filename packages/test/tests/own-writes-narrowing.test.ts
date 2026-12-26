@@ -444,3 +444,128 @@ describe('a record the device made, in a group its user has lost since', () => {
 		expect(device.refused.size).toBe(0)
 	}, 40_000)
 })
+
+describe('a write the server takes long to judge', () => {
+	/** What the server's store does with each write of `device`, before or after it is stored. */
+	const judging = (
+		device: Device,
+		judge: (store: () => Promise<unknown>) => Promise<unknown>,
+	): void => {
+		const store = (world as World).store as unknown as Record<
+			string,
+			(...args: unknown[]) => Promise<unknown>
+		>
+		const original = store.applyRemoteOperation as (...args: unknown[]) => Promise<unknown>
+		store.applyRemoteOperation = (...args) => {
+			const go = (): Promise<unknown> => original.apply(store, args)
+			return (args[0] as { nodeId: string }).nodeId === device.store.getNodeId() ? judge(go) : go()
+		}
+	}
+	/** Connected and up to date, with d1 (which he may edit) and `others`. */
+	const connected = async (...others: string[]): Promise<Device> => {
+		const device = await setup(1024 * 1024)
+		await grant('d1', 'edit')
+		for (const id of others) await grant(id)
+		await device.catchUp()
+		return device
+	}
+	const holds = async (device: Device, id: string): Promise<boolean> =>
+		(await device.rows('comments')).some(({ documentId }) => documentId === id)
+	const gate = (): { opened: Promise<void>; open: () => void } => {
+		let open = (): void => {}
+		const opened = new Promise<void>((resolve) => {
+			open = resolve
+		})
+		return { opened, open }
+	}
+
+	test('does not keep what its user lost in view, and comes through afterwards', async () => {
+		const device = await connected('d2')
+		const { opened, open } = gate()
+		let asked = false
+		judging(device, async (go) => {
+			asked = true
+			await opened
+			return go()
+		})
+		await device.store.collection('comments').update('d1-1', { body: 'mine' })
+		await vi.waitFor(() => expect(asked).toBe(true))
+		await revoke('d2')
+		await vi.waitFor(async () => expect(await holds(device, 'd2')).toBe(false), 2_000)
+		// A session that begins meanwhile is no different.
+		await grant('d3')
+		await device.disconnect()
+		await revoke('d3')
+		await device.connect()
+		await vi.waitFor(async () => expect(await holds(device, 'd3')).toBe(false), 2_000)
+		open()
+		expect((await expectAll(device)).find(({ id }) => id === 'd1-1')?.body).toBe('mine')
+	}, 30_000)
+
+	test('nothing of a group given and taken away meanwhile is sent after it is gone', async () => {
+		const device = await connected()
+		const { opened, open } = gate()
+		judging(device, async (go) => {
+			await opened
+			return go()
+		})
+		await device.store.collection('comments').update('d1-1', { body: 'mine' })
+		await grant('d2')
+		await vi.waitFor(async () => expect(await holds(device, 'd2')).toBe(true), 2_000)
+		await revoke('d2')
+		const told = device.received.length
+		await apply('update', 'comments', 'd2-1', { body: 'secret' })
+		await vi.waitFor(async () => expect(await holds(device, 'd2')).toBe(false), 2_000)
+		open()
+		await expectAll(device)
+		const since = device.received.slice(told).flatMap(({ operations }) => operations)
+		expect(since.filter(({ recordId }) => recordId.startsWith('d2'))).toEqual([])
+	}, 30_000)
+
+	test('is stored, and its record leaves the view before the device has the answer', async () => {
+		const device = await connected()
+		await grant('d3', 'edit')
+		await device.catchUp()
+		await vi.waitFor(async () => expect(await holds(device, 'd3')).toBe(true))
+		const { opened, open } = gate()
+		let stored = false
+		judging(device, async (go) => {
+			const result = await go()
+			stored = true
+			await opened
+			return result
+		})
+		await device.store.collection('comments').update('d3-1', { body: 'mine' })
+		await vi.waitFor(() => expect(stored).toBe(true))
+		await revoke('d3')
+		await vi.waitFor(async () => {
+			const left = (await device.rows('comments')).filter(({ documentId }) => documentId === 'd3')
+			expect(left.length).toBeLessThanOrEqual(1)
+		}, 2_000)
+		open()
+		await vi.waitFor(async () => expect(await holds(device, 'd3')).toBe(false), 5_000)
+		await expectAll(device)
+	}, 30_000)
+
+	test('many small edits after a narrowing cost one copy of the record at most', async () => {
+		const device = await connected('d3')
+		await apply('insert', 'comments', 'big', comment('d1', 'b'.repeat(20_000)))
+		await device.catchUp()
+		await revoke('d3')
+		await vi.waitFor(async () => expect(await holds(device, 'd3')).toBe(false), 5_000)
+		await vi.waitFor(async () => expect(await device.rows('comments')).toHaveLength(13), 5_000)
+		const told = device.received.length
+		for (let i = 0; i < 40; i++) {
+			await device.store.collection('comments').update('big', { labelId: `l${i}` })
+			await new Promise((resolve) => setTimeout(resolve, 5))
+		}
+		await expectAll(device)
+		const writes = await (world as World).store.getRecordOperations?.('comments', 'big')
+		expect(writes).toHaveLength(41)
+		const back = device.received.slice(told).flatMap(({ operations }) => operations)
+		// A released client does not say which of its writes the narrowing can have met.
+		expect(back.filter(({ recordId }) => recordId === 'big').length).toBeLessThanOrEqual(
+			CLIENT_FROM === undefined ? 0 : 1,
+		)
+	}, 30_000)
+})

@@ -938,10 +938,10 @@ export class ClientSession {
 	 * the unit gave it, not only what its watermark tells.
 	 */
 	private baseUnit: BaseUnit | null = null
-	/** Settles when the upload being applied is answered. Uploads never wait for the stream. */
-	private uploadInHand: Promise<void> = Promise.resolve()
-	/** When this session last sent the client a narrowing, at the start or in the stream. */
-	private narrowingSentAt: number | null = null
+	/** The writes of the upload being applied, until the client has its answer. */
+	private unansweredUpload: readonly Operation[] = []
+	/** The client's last narrowing, at the start or in the stream (see `ownWriteToReturn`). */
+	private lastNarrowing: LastNarrowing | null = null
 	/** The rules key the client is owed, see {@link OwedRulesKey}. */
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
@@ -2565,6 +2565,12 @@ export class ClientSession {
 				}
 				if (this.historyEpoch !== null && message.historyEpoch === this.historyEpoch) {
 					this.historyState = 'followed'
+				}
+				if (
+					this.lastNarrowing?.messageId === message.acknowledgedMessageId &&
+					Number.isSafeInteger(message.ownSequence)
+				) {
+					this.lastNarrowing.ownSequence = message.ownSequence ?? null
 				}
 				if (this.pageMessageIds.has(message.acknowledgedMessageId)) {
 					if (this.pageInFlight?.messageId === message.acknowledgedMessageId) {
@@ -4299,8 +4305,8 @@ export class ClientSession {
 			held: live,
 			entries: { held: basis.held, current: basis.current, throughSeq: through },
 			narrowed: basis.narrowing !== null || progress !== null,
-			sentAt: now,
 		}
+		if (unit.narrowed) this.lastNarrowing = newNarrowing()
 		const plan: RescopeProgress = {
 			digest: await this.rescopePlanDigest(rulesKey, base, through, full),
 			rulesKey,
@@ -4986,14 +4992,10 @@ export class ClientSession {
 
 	private async handleOperationBatch(msg: OperationBatchMessage): Promise<void> {
 		const applied: Operation[] = []
-		let answered = (): void => {}
-		this.uploadInHand = new Promise((resolve) => {
-			answered = resolve
-		})
 		try {
 			await this.ingestOperationBatch(msg, applied)
 		} finally {
-			answered()
+			this.unansweredUpload = []
 			// Relay only newly applied operations to other sessions (and hand them to the
 			// server's onOperationsCommitted handlers). Also when the batch stopped early (the
 			// session ended because a grant went away, or a store call failed): what it
@@ -5063,6 +5065,7 @@ export class ClientSession {
 			} = this.serializer.decodeOperation(s)
 			return op
 		})
+		this.unansweredUpload = operations
 		let acknowledgedThrough = 0
 		let canAdvanceAck = true
 		let uniqueOperations = 0
@@ -6133,7 +6136,10 @@ export class ClientSession {
 		rescopeAtBase = finalizeWhenEmpty,
 		besideDownloadTo: number | null = null,
 	): Promise<{ sentOperations: number; maxScanned: number }> {
-		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) this.deviceRecords().forget()
+		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) {
+			this.deviceRecords().forget()
+			this.lastNarrowing?.returned.clear()
+		}
 		// Until this pass ends well, nobody knows how much of it the client got.
 		this.namedRecordsUpTo = null
 		const batchSize = Math.max(this.batchSize, 1)
@@ -6235,9 +6241,6 @@ export class ClientSession {
 			// Every operation at or below `max` is committed (sequences follow commit order), so
 			// the newest one there is fixed: the client's proof of which log it is in step with.
 			const anchor = this.store.getDeliveryAnchor ? await this.store.getDeliveryAnchor(max) : null
-			// A write accepted before its author lost the group is acknowledged before they hear of
-			// the loss: a client keeps the records whose writes it takes for unsent.
-			if (slice.some((item) => item.accessNarrowing !== undefined)) await this.uploadInHand
 			this.sendDeliveryBatch(
 				slice,
 				base,
@@ -6284,6 +6287,7 @@ export class ClientSession {
 				maxScanned = fromDeliverySeq
 				run.heldWrites = undefined
 				this.deviceRecords().forget()
+				this.lastNarrowing?.returned.clear()
 				if (run.asOfSeq !== null) {
 					run.held = intervalsAsOf(this.accessIntervals, fromDeliverySeq)
 					run.asOfSeq = fromDeliverySeq
@@ -6707,6 +6711,10 @@ export class ClientSession {
 				if (this.accessGrant !== null) {
 					unit = await this.rescopeUnitFor(run, delivered.deliverySequence, delivered.operation.id)
 					if (run.pagedUnitAt !== undefined) return deliverable
+					if (unit.some((item) => item.accessNarrowing !== undefined)) {
+						this.lastNarrowing = newNarrowing()
+						unit.push(...(await this.unansweredWritesLeaving(delivered.deliverySequence)))
+					}
 					deliverable.push(...unit)
 				}
 				if (run.splitOnUnit === true) run.stoppedAfter = delivered.deliverySequence
@@ -7004,30 +7012,65 @@ export class ClientSession {
 	 * replaces it, unless its page was read before the write arrived, and a client is not sent
 	 * its own writes. A narrowing in the middle of the stream is no different (a connected client
 	 * joins a group, and has another by the time it hears of it), and a released client may also
-	 * hide a record written in the very moment it narrows. Judged by the write's age: a write made
-	 * later is not affected, and a client that kept the record merges it without effect.
+	 * hide a record written in the very moment it narrows.
+	 *
+	 * Only a write made before the client narrowed can be affected. A client says up to which of
+	 * its writes that was; one that does not (a released one, or before it answered) is judged by
+	 * the write's age. And each record goes back once: it is whole, and later writes to it stay.
 	 */
 	private async ownWriteToReturn(
 		op: Operation,
 		rows: RecordRows | null,
 	): Promise<Operation | null> {
 		const access = this.store.getSchema()?.access
-		const narrowedAt =
-			this.narrowingSentAt ?? (this.baseUnit?.narrowed ? this.baseUnit.sentAt : null)
+		const narrowing = this.lastNarrowing
 		if (
 			!access ||
-			narrowedAt === null ||
+			narrowing === null ||
 			op.type === 'delete' ||
-			op.timestamp.wallTime > narrowedAt + OWN_WRITE_CLOCK_TOLERANCE_MS ||
+			(narrowing.ownSequence !== null
+				? op.sequenceNumber > narrowing.ownSequence
+				: op.timestamp.wallTime > narrowing.at + OWN_WRITE_CLOCK_TOLERANCE_MS) ||
 			!Object.prototype.hasOwnProperty.call(access.collections, op.collection)
 		) {
 			return null
 		}
+		const key = recordCacheKey(op.collection, op.recordId)
+		if (narrowing.returned.has(key)) return null
 		const row = await this.lookupRecordFields(op.collection, op.recordId, rows)
 		const scopes = this.authContext?.downlinkScopes ?? this.authContext?.scopes
 		if (!row || !recordMatchesScopes(op.collection, { ...row, id: op.recordId }, scopes))
 			return null
-		return await this.scopeEntryForRecord(op.id, op.collection, op.recordId, row)
+		const entry = await this.scopeEntryForRecord(op.id, op.collection, op.recordId, row)
+		if (entry) narrowing.returned.add(key)
+		return entry
+	}
+
+	/**
+	 * Retractions, at `seq`, of the records that leave the grant there and that the upload being
+	 * applied has already written to. The client takes these writes for unsent and keeps the
+	 * records through the narrowing. No later part of the stream would name them, for the writes
+	 * come before `seq`. (Those still to be stored come after it, and are judged there.) So the
+	 * narrowing waits for no upload, however long an app takes to judge one.
+	 */
+	private async unansweredWritesLeaving(seq: number): Promise<DeliverableOperation[]> {
+		const upload = this.unansweredUpload
+		if (upload.length === 0) return []
+		const known = await this.lookupStoredOperations([...upload])
+		const stored = upload.filter((op) => {
+			const at = known.get(op.id)?.deliverySequence
+			return typeof at === 'number' && at <= seq
+		})
+		const snapshots = await this.scopeSnapshotsFor(stored)
+		const leaving: DeliverableOperation[] = []
+		for (const operation of stored) {
+			const deliverySequence = known.get(operation.id)?.deliverySequence ?? seq
+			const scopeSnapshot = snapshots.get(operation.id) ?? null
+			if (await this.ownWriteLeavesGrant({ operation, deliverySequence, scopeSnapshot }, null)) {
+				leaving.push({ operation, deliverySequence: seq, scopeEntry: true, retraction: true })
+			}
+		}
+		return leaving
 	}
 
 	/**
@@ -7275,7 +7318,10 @@ export class ClientSession {
 				)
 			}
 		}
-		if (narrowing !== null) this.narrowingSentAt = Date.now()
+		if (narrowing !== null) {
+			this.lastNarrowing ??= newNarrowing()
+			this.lastNarrowing.messageId = messageId
+		}
 		if (
 			narrowing === null &&
 			base === 0 &&
@@ -9041,8 +9087,6 @@ interface BaseUnit {
 	readonly entries: EntryBasis
 	/** The client removed records for it (now, or in the session that began it). */
 	readonly narrowed: boolean
-	/** When it was planned (server clock). */
-	readonly sentAt: number
 }
 
 /**
@@ -9059,6 +9103,21 @@ interface OwedRulesKey {
 }
 
 /** A turn to send a full download, and since when it is held. */
+/** What a session remembers of the narrowing it sent last. */
+interface LastNarrowing {
+	readonly at: number
+	/** The batch that carries it, once sent. */
+	messageId: string | null
+	/** The client's newest own write when it had narrowed, if it says so. */
+	ownSequence: number | null
+	/** Records sent back since because the client wrote to them. */
+	readonly returned: Set<string>
+}
+
+function newNarrowing(): LastNarrowing {
+	return { at: Date.now(), messageId: null, ownSequence: null, returned: new Set() }
+}
+
 interface HeldTurn extends DownloadTurn {
 	readonly since: number
 }
