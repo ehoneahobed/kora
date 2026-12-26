@@ -187,9 +187,14 @@ import {
 	isSameOperationAsStored,
 } from './duplicate-identity'
 import { isOperationTimestampValid } from './operation-validation'
+import {
+	NamedRecords,
+	buildParentPlaceholder,
+	isParentPlaceholder,
+	parentsFirst,
+} from './parent-placeholder'
 import { cutPreviousData, rebaseRetractions } from './payload-gate'
-import { type RescopeEntry, RescopePager, readRecordsById } from './rescope-pager'
-import { RescopeParents, parentsFirst } from './rescope-parents'
+import { type RescopeEntry, RescopePager } from './rescope-pager'
 import {
 	type RescopeCursor,
 	type RescopeProgress,
@@ -260,12 +265,14 @@ export const DEFAULT_DELIVERY_BATCH_BYTES = 1024 * 1024
 const FIRST_SCAN_OPERATIONS = 100
 /** How much of the log one read may hold, in batches of the byte bound. */
 const SCAN_BATCHES = 4
+/** The rules key of a device that is complete under a schema without access rules. */
+const NO_RULES_KEY = 'none'
 /** Shortest wait before a download page that was not acknowledged is sent again. */
 const PAGE_RESEND_MS = 5_000
-/** Resends of a page with records the device may be unable to store, before it goes without them. */
-const UNSURE_PAGE_RESENDS = 1
 /** A download that waits this long for its device gives up its turn while others wait. */
 const PAGE_TURN_STALL_MS = 10_000
+/** Longest turn while others wait, however well it goes. The download then goes to the back. */
+const PAGE_TURN_MAX_MS = 30_000
 /** Longest wait for a client to store what precedes a unit that has to go out in pages. */
 const PAGED_UNIT_FLUSH_MS = 30_000
 /** How often a paused delivery stream re-checks the transport's queued bytes. */
@@ -935,8 +942,17 @@ export class ClientSession {
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
 	private pageInFlight: { readonly messageId: string; readonly acked: () => void } | null = null
-	/** The last page went unanswered for as long as it was to be tried (`deliverPage`). */
-	private pageRefused = false
+	/** Set while a full download has the delivery chain: new operations arrived. */
+	private wakeDownload: (() => void) | null = null
+	/**
+	 * The ordinary stream met a membership change that needs a full download of its own while one
+	 * was going on. It waits below this sequence until that one is done.
+	 */
+	private streamWaitsAt: number | null = null
+	/** What the device has a row for: see {@link withPlaceholders}. */
+	private namedRecords: NamedRecords | null = null
+	/** The end of the last pass of the stream: {@link namedRecords} holds for one that goes on. */
+	private namedRecordsUpTo: number | null = null
 	/** Pages sent in this session: their acknowledgments say nothing about the watermark. */
 	private readonly pageMessageIds = new Set<string>()
 	/**
@@ -1382,6 +1398,7 @@ export class ClientSession {
 	 */
 	private pushDeliveryStream(mode: 'continue' | 'rewind' | 'initial' = 'continue'): void {
 		if (mode === 'continue') {
+			this.wakeDownload?.()
 			if (this.deliveryPushQueued) return
 			this.deliveryPushQueued = true
 		}
@@ -3541,6 +3558,43 @@ export class ClientSession {
 			}
 		}
 
+		// The rules were taken away while a full download was half way. The client dropped what it
+		// may not have been allowed to read and got part of it back, and no unit will bring the
+		// rest: there is nothing to scope any more. The log has all of it, so it starts over there.
+		const abandoned = this.store.getSchema()?.access ? null : this.clientAccessRulesKey
+		if (abandoned !== null && isProvisionalRulesKey(abandoned) && clientUsesWatermark) {
+			const going = decodeRescopeProgress(abandoned)
+			const through = Math.min(
+				going?.rulesKey === NO_RULES_KEY ? going.through : serverMaxDelivery,
+				serverMaxDelivery,
+			)
+			if (going?.rulesKey !== NO_RULES_KEY || this.clientDeliveryWatermark === 0) {
+				const reported = [
+					msg.lastDeliverySequence,
+					msg.acceptedScopeWatermark,
+					this.clientDeliveryWatermark,
+				].filter((value): value is number => typeof value === 'number' && value > 0)
+				if (reported.length > 0) {
+					advertisedMaxDelivery = Math.min(advertisedMaxDelivery, Math.min(...reported) - 1)
+				}
+				this.clientDeliveryWatermark = 0
+			}
+			this.owedKey = {
+				key: NO_RULES_KEY,
+				until: through,
+				meanwhile: encodeRescopeProgress({
+					digest: '',
+					rulesKey: NO_RULES_KEY,
+					base: 0,
+					through,
+					full: true,
+					forced: false,
+					cursor: 'done',
+				}),
+				sentWith: new Set(),
+			}
+		}
+
 		// A watermark within the frontier can still belong to another log: one rewound by a
 		// restore (Kora's, or a database-level one Kora never saw) and then written past the
 		// client's position again. The newest operation at or below the watermark tells them
@@ -4118,7 +4172,7 @@ export class ClientSession {
 		basis: Pick<RescopeBasis, 'held' | 'current'>,
 		formerAccess: readonly string[],
 		triggerId: string,
-		positions: { base: number; through: number },
+		after: RescopeCursor | null = null,
 	): RescopePager | null {
 		const schema = this.store.getSchema()
 		if (!schema) return null
@@ -4128,12 +4182,9 @@ export class ClientSession {
 			held: basis.held,
 			current: basis.current,
 			collections: [...Object.keys(access.collections), ...formerAccess],
-			...positions,
-			inView: (collection, row) => this.inQueryView(collection, row),
-			scopeOutside: (collection) =>
-				Object.prototype.hasOwnProperty.call(access.collections, collection)
-					? null
-					: this.sessionDownlinkScope(collection),
+			after,
+			named: this.deviceRecords(),
+			stopped: () => this.isClosed(),
 			maxBytes: this.deliveryBatchBytes,
 			entryFor: async (collection, row, foldState): Promise<RescopeEntry | null> => {
 				const entry = await this.scopeEntryForRecord(
@@ -4168,18 +4219,21 @@ export class ClientSession {
 	 * - a page is sent only when the one before was acknowledged, so none can be missing;
 	 * - before each page the grant is checked again. If anything the plan rests on changed, the
 	 *   session ends and the client is re-scoped from the start. A group joined meanwhile does
-	 *   not count: it comes with the stream.
+	 *   not count: it comes with the stream;
+	 * - between pages, and while the download waits for its turn, the ordinary stream goes on for
+	 *   a client that held something before (`streamAlongside`).
 	 *
-	 * What changes while pages go out has a later sequence than `through`, and the stream that
-	 * follows starts at the watermark, below it, so nothing is missed.
+	 * What changes while pages go out has a later sequence than the client's watermark, so the
+	 * stream brings it and nothing is missed.
 	 *
-	 * @returns The unit to send with the stream's first batch, or null when the session ended
+	 * @returns The unit to send with the stream's first batch, `'paged'` when it went out already,
+	 *   or null when the session ended
 	 */
 	private async rescopeAtWatermark(
 		run: AccessStreamRun,
 		watermark: number,
 		index: AccessIndexState,
-	): Promise<DeliverableOperation[] | null> {
+	): Promise<DeliverableOperation[] | 'paged' | null> {
 		// Everything is planned from memberships read after `through`, so none it should know
 		// of is missing.
 		if ((await this.store.getMaxDeliverySequence()) > this.accessRefreshedAtSeq) {
@@ -4266,17 +4320,19 @@ export class ClientSession {
 			this.owedKey = { key: rulesKey, until: through, meanwhile: tail, sentWith: new Set() }
 			return []
 		}
-		const pager = this.rescopePager(
-			access,
-			basis,
-			formerAccess,
-			`kora:rescope:${base}:${through}:${this.accessPrincipal.userId ?? 'anonymous'}`,
-			{ base, through },
-		)
-		if (!pager) return []
+		const pagerFrom = (after: RescopeCursor | null): RescopePager | null =>
+			this.rescopePager(
+				access,
+				basis,
+				formerAccess,
+				`kora:rescope:${base}:${through}:${this.accessPrincipal.userId ?? 'anonymous'}`,
+				after,
+			)
 		const resumed = progress !== null && !caughtUp && progress.cursor !== 'done' ? progress : null
-		const first = resumed ? null : await pager.page(null)
-		if (first && first.next === null) {
+		const pager = pagerFrom(resumed?.cursor === 'done' ? null : (resumed?.cursor ?? null))
+		if (!pager) return []
+		const first = resumed ? null : await pager.page()
+		if (first?.last) {
 			settled()
 			// A group joined above the watermark arrives with this unit, before the operation that
 			// says so. Until the client's watermark is past that one, a device that is cut off and
@@ -4293,12 +4349,14 @@ export class ClientSession {
 			}
 			return rescopeItems(watermark, basis.narrowing, first.entries)
 		}
-		const stored = await this.sendRescopePages(pager, plan, watermark, basis.narrowing, resumed)
-		if (!stored) return null
+		this.baseUnit = unit
+		// The page read to see whether one is enough is read again when its turn comes.
+		const fresh = resumed ? pager : pagerFrom(null)
+		if (!fresh || !(await this.sendRescopePages(fresh, plan, watermark, basis.narrowing, !resumed)))
+			return null
 		this.clientAccessRulesKey = tail
-		settled()
 		this.owedKey = { key: rulesKey, until: through, meanwhile: tail, sentWith: new Set() }
-		return []
+		return 'paged'
 	}
 
 	/**
@@ -4324,9 +4382,8 @@ export class ClientSession {
 		if (this.confirmFullResync !== null && !progress.forced) return null
 		if (progress.through > this.accessRefreshedAtSeq) return null
 		if (progress.cursor === 'done' && watermark >= progress.through) return progress
-		const inPlace =
-			progress.cursor === 'done' ? watermark >= progress.base : watermark === progress.base
-		if (!inPlace) return null
+		// The stream goes on beside the pages, so the watermark may be anywhere from the base on.
+		if (watermark < progress.base) return null
 		const { base, through, full } = progress
 		return (await this.rescopePlanDigest(rulesKey, base, through, full)) === progress.digest
 			? progress
@@ -4379,9 +4436,10 @@ export class ClientSession {
 	}
 
 	/**
-	 * Send a unit in pages, from where the client got to. Runs on the delivery chain, so nothing
-	 * else of the stream goes out meanwhile; the client's own uploads are handled as always.
+	 * Send a unit in pages. Runs on the delivery chain, so nothing else of the stream goes out
+	 * except what {@link streamAlongside} sends; the client's own uploads are handled as always.
 	 *
+	 * @param begin - The client has nothing of the unit yet
 	 * @returns False when the session ended before the last page was acknowledged
 	 */
 	private async sendRescopePages(
@@ -4389,50 +4447,38 @@ export class ClientSession {
 		plan: RescopeProgress,
 		watermark: number,
 		narrowing: RescopeBasis['narrowing'],
-		resumed: RescopeProgress | null,
+		begin: boolean,
 	): Promise<boolean> {
-		let turn = await this.takeDownloadTurn()
+		// A new device has nothing the stream could keep up to date, and the whole log to come.
+		const alongside = watermark > 0
+		if (begin) {
+			// The narrowing goes first, alone, and waits for no turn: with it the device drops what
+			// it may no longer read, however long the rest takes, and from then on it says that it is
+			// not complete.
+			if (!(await this.rescopePlanStands(plan))) return false
+			await this.deliverPage(
+				rescopeItems(watermark, narrowing ?? { [NO_COLLECTION_NARROWING]: null }, []),
+				{ ...plan, cursor: null },
+				null,
+			)
+			if (this.isClosed()) return false
+		}
+		let turn: HeldTurn | null = null
 		try {
-			let cursor: RescopeCursor | null = null
-			if (resumed && resumed.cursor !== 'done') {
-				cursor = resumed.cursor
-			} else {
-				// The narrowing goes first and alone: with it the device drops what it may no longer
-				// read, however long the rest takes, and from then on it says that it is not complete.
-				if (!(await this.rescopePlanStands(plan))) return false
-				turn = await this.deliverPage(
-					rescopeItems(watermark, narrowing ?? { [NO_COLLECTION_NARROWING]: null }, []),
-					encodeRescopeProgress({ ...plan, cursor: null }),
-					watermark,
-					turn,
-				)
-				if (this.isClosed()) return false
-			}
-			// Whether records that may name one the device lacks are left out too: once it failed to
-			// store a page that has some.
-			let onlySure = false
 			for (;;) {
-				const page = await pager.page(cursor)
+				turn = await this.nextDownloadTurn(turn, alongside)
+				if (this.isClosed()) return false
+				const page = await pager.page()
 				// After the page was read, so nothing goes out that a change made since took away.
 				if (!(await this.rescopePlanStands(plan))) return false
-				const storable = page.entries.filter(
-					({ broken }) => !broken || (broken === 'unsure' && !onlySure),
-				)
+				if (page.entries.length === 0 && !page.last) continue
 				turn = await this.deliverPage(
-					rescopeItems(watermark, null, storable),
-					encodeRescopeProgress({ ...plan, cursor: page.next ?? 'done' }),
-					watermark,
+					this.withPlaceholders(rescopeItems(this.lastSentDeliverySeq, null, page.entries)),
+					{ ...plan, cursor: page.last ? 'done' : page.cursor },
 					turn,
-					storable.some(({ broken }) => broken) ? UNSURE_PAGE_RESENDS : undefined,
 				)
 				if (this.isClosed()) return false
-				if (this.pageRefused) {
-					onlySure = true
-					continue
-				}
-				this.reportLeftOut(page.entries.filter((entry) => !storable.includes(entry)))
-				if (page.next === null) return true
-				cursor = page.next
+				if (page.last) return true
 			}
 		} finally {
 			turn?.release()
@@ -4440,25 +4486,149 @@ export class ClientSession {
 	}
 
 	/**
-	 * Records left out of a download because one they name is deleted or not the device's to
-	 * read: its database would refuse them, and it would never get past the page. They still
-	 * come with the ordinary stream when the device may see their history.
+	 * The turn for the next page: the one held, unless others wait and it lasted long enough.
+	 * With `alongside` the client gets what else is new before each page and while it waits.
 	 */
-	private reportLeftOut(entries: readonly RescopeEntry[]): void {
-		if (entries.length === 0) return
-		this.logger?.log({
-			timestamp: Date.now(),
-			level: 'warn',
-			event: 'rescope.records_left_out',
-			sessionId: this.sessionId,
-			count: entries.length,
-			details: {
-				reason: 'They name a record that is deleted or that this user may not read.',
-				records: entries
-					.slice(0, 10)
-					.map(({ operation }) => `${operation.collection}/${operation.recordId}`),
-			},
+	private async nextDownloadTurn(
+		held: HeldTurn | null,
+		alongside: boolean,
+	): Promise<HeldTurn | null> {
+		let turn = held
+		if (
+			turn !== null &&
+			Date.now() - turn.since > PAGE_TURN_MAX_MS &&
+			this.downloadTurns?.contended()
+		) {
+			turn.release()
+			turn = null
+		}
+		if (alongside) await this.streamAlongside()
+		if (turn !== null || this.downloadTurns === null || this.isClosed()) return turn
+		let given: DownloadTurn | null | undefined
+		const taken = this.downloadTurns.take(this.ended.signal).then((got) => {
+			given = got
 		})
+		try {
+			while (given === undefined) {
+				const woken = new Promise<void>((resolve) => {
+					this.wakeDownload = resolve
+				})
+				await Promise.race(alongside ? [taken, woken] : [taken])
+				if (alongside && given === undefined) await this.streamAlongside()
+			}
+		} catch (error) {
+			void taken.then(() => given?.release())
+			throw error
+		} finally {
+			this.wakeDownload = null
+		}
+		const got = given
+		return got === null ? null : { since: Date.now(), release: () => got.release() }
+	}
+
+	/**
+	 * The ordinary stream, for a client that is getting a full download and held something before:
+	 * what is new in the groups it had all along must not wait until the download is done.
+	 *
+	 * It is safe between two pages. A page speaks of the records themselves, as they are when it
+	 * is read, and not of a point in the stream; so it does not matter where between them the
+	 * client's watermark moves. What the stream tells of a record whose page is still to come is
+	 * merged with it like any other write. Each page starts where the client stands, so all of
+	 * the stream is acknowledged before the next one.
+	 */
+	private async streamAlongside(): Promise<void> {
+		while (!this.isClosed() && this.transport.isConnected()) {
+			const caughtUp =
+				this.lastSentDeliverySeq >= (await this.store.getMaxDeliverySequence()) ||
+				(this.streamWaitsAt !== null && this.lastSentDeliverySeq >= this.streamWaitsAt - 1)
+			if (caughtUp && this.lastAckedDeliverySeq >= this.lastSentDeliverySeq) return
+			const before = this.lastSentDeliverySeq
+			let lost = false
+			try {
+				if (!caughtUp) {
+					await this.streamDelivery(before, false, false, true)
+					this.namedRecordsUpTo = this.lastSentDeliverySeq
+				}
+				lost = !(await this.streamAcknowledged())
+			} catch (error) {
+				if (!(error instanceof DeliveryStreamInterrupted)) throw error
+				lost = true
+			}
+			if (lost) {
+				// What a queued retransmission would do; it cannot run while the download does.
+				this.deliveryRewindRequested = false
+				this.lastSentDeliverySeq = this.lastAckedDeliverySeq
+				this.lastDeliveryProgressAtMs = Date.now()
+				this.clearUnackedBatches()
+				this.namedRecordsUpTo = null
+			} else if (this.lastSentDeliverySeq === before) {
+				// Nothing more can go out now (a held write): the stream after the download has it.
+				return
+			}
+		}
+	}
+
+	/** Wait until the client stored all it was sent. False when some of it has to go out again. */
+	private async streamAcknowledged(): Promise<boolean> {
+		while (!this.isClosed() && this.lastAckedDeliverySeq < this.lastSentDeliverySeq) {
+			if (this.deliveryRewindRequested) return false
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, DELIVERY_DRAIN_POLL_MS)
+				;(timer as { unref?: () => void }).unref?.()
+			})
+		}
+		return true
+	}
+
+	/** What this client has a row for, as far as this session knows. */
+	private deviceRecords(): NamedRecords {
+		this.namedRecords ??= new NamedRecords(this.store.getSchema())
+		return this.namedRecords
+	}
+
+	/**
+	 * `items` with a placeholder before each one that names a record the client may have no row
+	 * for (`parent-placeholder.ts`). Everything the client is sent on its watermark stream goes
+	 * through here, so there is one answer to a record that is deleted, not this user's to read or
+	 * still to come, however the record that names it travels. Whether it is any of these is not
+	 * asked: a placeholder for a record the client has does nothing, and it gets each one once.
+	 */
+	private withPlaceholders(items: DeliverableOperation[]): DeliverableOperation[] {
+		const known = this.deviceRecords()
+		const result: DeliverableOperation[] = []
+		for (const item of items) {
+			if (item.retraction || item.accessNarrowing !== undefined) {
+				result.push(item)
+				continue
+			}
+			for (const parent of known.unknownParents(this.asRead(item.operation))) {
+				known.add(parent)
+				result.push({
+					operation: buildParentPlaceholder(parent, this.schemaVersion),
+					deliverySequence: item.deliverySequence,
+					scopeEntry: true,
+					synthesized: true,
+				})
+			}
+			if (item.operation.type === 'insert') known.add(item.operation)
+			result.push(item)
+		}
+		const first = result[0]
+		if (first && items[0]?.unitStart && first !== items[0]) {
+			first.unitStart = true
+			items[0].unitStart = false
+		}
+		return result
+	}
+
+	/** An operation as this server's schema reads it, or as it is when it cannot be read so. */
+	private asRead(op: Operation): Operation {
+		if (op.schemaVersion === this.schemaVersion) return op
+		try {
+			return operationSchemaView(op, this.schemaVersion, this.operationTransforms) ?? op
+		} catch {
+			return op
+		}
 	}
 
 	/**
@@ -4478,28 +4648,19 @@ export class ClientSession {
 		return false
 	}
 
-	private async takeDownloadTurn(): Promise<DownloadTurn | null> {
-		return (await this.downloadTurns?.take(this.ended.signal)) ?? null
-	}
-
 	/**
 	 * Send one page and wait until the client stored it. A page that gets no answer is sent again
 	 * with growing pauses: the client may be unable to store it, or a relay may have lost it. A
-	 * client that takes long gives its turn to the next one waiting, and takes a new one before
-	 * its next page. With `giveUpAfter`, that many resends without an answer end the wait, and
-	 * {@link pageRefused} says so.
+	 * client that takes long gives its turn to the next one waiting.
 	 *
-	 * @returns The turn held afterwards
+	 * @returns The turn if it is still held
 	 */
 	private async deliverPage(
 		items: DeliverableOperation[],
-		progressKey: string,
-		watermark: number,
-		held: DownloadTurn | null,
-		giveUpAfter?: number,
-	): Promise<DownloadTurn | null> {
+		progress: RescopeProgress,
+		held: HeldTurn | null,
+	): Promise<HeldTurn | null> {
 		let turn = held
-		this.pageRefused = false
 		let answered = false
 		let answer = (): void => {}
 		const acked = new Promise<void>((resolve) => {
@@ -4509,19 +4670,19 @@ export class ClientSession {
 			}
 		})
 		this.ended.signal.addEventListener('abort', answer, { once: true })
+		const watermark = this.lastSentDeliverySeq
+		const progressKey = encodeRescopeProgress(progress)
 		const messageId = generateUUIDv7()
 		this.pageMessageIds.add(messageId)
 		this.pageInFlight = { messageId, acked: answer }
-		const send = (): SyncMessage | null =>
-			this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
-				messageId,
-				rulesKey: progressKey,
-			})
 		const startedAt = Date.now()
 		let sentAt = startedAt
 		let resendAfterMs = Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
 		let resends = 0
-		const message = send()
+		const message = this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
+			messageId,
+			rulesKey: progressKey,
+		})
 		while (!answered && !this.isClosed()) {
 			let timer: ReturnType<typeof setTimeout> | undefined
 			const tick = new Promise<void>((resolve) => {
@@ -4534,7 +4695,7 @@ export class ClientSession {
 			const now = Date.now()
 			if (
 				turn !== null &&
-				now - startedAt > PAGE_TURN_STALL_MS &&
+				(now - startedAt > PAGE_TURN_STALL_MS || now - turn.since > PAGE_TURN_MAX_MS) &&
 				this.downloadTurns?.contended()
 			) {
 				turn.release()
@@ -4543,11 +4704,10 @@ export class ClientSession {
 			// Still on its way out of a slow socket: not lost.
 			if (this.transportBufferedAmount() > 0) sentAt = now
 			if (now - sentAt < resendAfterMs || message === null) continue
-			if (giveUpAfter !== undefined && resends >= giveUpAfter) {
-				this.pageRefused = true
-				break
-			}
-			sentAt = now
+			// The page was read a while ago: what it holds may not be the client's to read any more.
+			if (!(await this.rescopePlanStands(progress))) break
+			if (answered) break
+			sentAt = Date.now()
 			resendAfterMs = Math.min(resendAfterMs * 2, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
 			resends += 1
 			this.sendToClient(message)
@@ -4564,9 +4724,7 @@ export class ClientSession {
 		}
 		this.pageInFlight = null
 		this.ended.signal.removeEventListener('abort', answer)
-		if (this.isClosed()) return turn
-		if (!this.pageRefused) this.clientAccessRulesKey = progressKey
-		if (turn === null && this.downloadTurns !== null) turn = await this.takeDownloadTurn()
+		if (!this.isClosed()) this.clientAccessRulesKey = progressKey
 		return turn
 	}
 
@@ -5926,12 +6084,19 @@ export class ClientSession {
 	 * @param fromDeliverySeq - The chain base: the client's watermark or the send cursor
 	 * @param finalizeWhenEmpty - Send an empty final batch even when nothing new was
 	 *   scanned (the handshake stream, so the client completes initial sync)
+	 * @param rescopeAtBase - Bring the client in line with its access rules first
+	 * @param besideDownload - A full download is going on ({@link streamAlongside}): no batch is
+	 *   marked final, and a unit that needs pages of its own waits
 	 */
 	private async streamDelivery(
 		fromDeliverySeq: number,
 		finalizeWhenEmpty: boolean,
 		rescopeAtBase = finalizeWhenEmpty,
+		besideDownload = false,
 	): Promise<{ sentOperations: number; maxScanned: number }> {
+		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) this.deviceRecords().forget()
+		// Until this pass ends well, nobody knows how much of it the client got.
+		this.namedRecordsUpTo = null
 		const batchSize = Math.max(this.batchSize, 1)
 		const scanChunk = batchSize * 5
 		// How much of the log is read at once follows the size of what is read: a few large
@@ -5981,8 +6146,14 @@ export class ClientSession {
 			if (rescopeAtBase) {
 				const items = await this.rescopeAtWatermarkOrEnd(run, fromDeliverySeq, indexState)
 				if (items === null) return { sentOperations, maxScanned }
+				if (items === 'paged') {
+					// The client's watermark may have moved meanwhile: go on from where it is.
+					this.streamWaitsAt = null
+					this.namedRecordsUpTo = this.lastSentDeliverySeq
+					return this.streamDelivery(this.lastSentDeliverySeq, finalizeWhenEmpty, false)
+				}
 				endUnit(items)
-				pending.push(...items)
+				pending.push(...this.withPlaceholders(items))
 			} else if (unit !== null && resumeFrom >= unit.base && resumeFrom < unit.through) {
 				run.held = unit.held
 				run.asOfSeq = null
@@ -6025,7 +6196,7 @@ export class ClientSession {
 			// Every operation at or below `max` is committed (sequences follow commit order), so
 			// the newest one there is fixed: the client's proof of which log it is in step with.
 			const anchor = this.store.getDeliveryAnchor ? await this.store.getDeliveryAnchor(max) : null
-			this.sendDeliveryBatch(slice, base, max, batchIndex, isFinal, anchor)
+			this.sendDeliveryBatch(slice, base, max, batchIndex, isFinal && !besideDownload, anchor)
 			batchIndex += 1
 			base = max
 			sentOperations += slice.filter(
@@ -6063,12 +6234,13 @@ export class ClientSession {
 				scanCursor = fromDeliverySeq
 				maxScanned = fromDeliverySeq
 				run.heldWrites = undefined
+				this.deviceRecords().forget()
 				if (run.asOfSeq !== null) {
 					run.held = intervalsAsOf(this.accessIntervals, fromDeliverySeq)
 					run.asOfSeq = fromDeliverySeq
 				}
 			} else {
-				pending.push(...rechecked)
+				pending.push(...this.withPlaceholders(rechecked))
 			}
 		}
 
@@ -6142,7 +6314,7 @@ export class ClientSession {
 				}
 			}
 			run.splitOnUnit = false
-			pending.push(...deliverable)
+			pending.push(...this.withPlaceholders(deliverable))
 			while (live()) {
 				const end = this.nextBatchEnd(pending, batchSize)
 				if (end === 0) break
@@ -6164,7 +6336,8 @@ export class ClientSession {
 			if (pending.length > 0 || base < run.pagedUnitAt - 1) {
 				await send(pending, false, run.pagedUnitAt - 1)
 			}
-			await this.endForPagedUnit()
+			if (besideDownload) this.streamWaitsAt = run.pagedUnitAt
+			else await this.endForPagedUnit()
 			return { sentOperations, maxScanned }
 		}
 
@@ -6193,6 +6366,7 @@ export class ClientSession {
 		this.heldWrites = stillHeld
 		this.heldAheadThrough = stillHeld.size > 0 ? maxScanned : 0
 		if (stillHeld.size === 0) this.tombstoneRetryDelayMs = TOMBSTONE_HOLD_RETRY_MS
+		this.namedRecordsUpTo = this.lastSentDeliverySeq
 		return { sentOperations, maxScanned }
 	}
 
@@ -6205,7 +6379,7 @@ export class ClientSession {
 		run: AccessStreamRun,
 		watermark: number,
 		index: AccessIndexState,
-	): Promise<DeliverableOperation[] | null> {
+	): Promise<DeliverableOperation[] | 'paged' | null> {
 		try {
 			return await this.rescopeAtWatermark(run, watermark, index)
 		} catch (error) {
@@ -6499,7 +6673,6 @@ export class ClientSession {
 				}
 				const returned = await this.ownWriteToReturn(delivered.operation, rows)
 				if (returned) {
-					deliverable.push(...(await this.parentsAhead(returned, delivered, run)))
 					deliverable.push({
 						operation: returned,
 						deliverySequence: delivered.deliverySequence,
@@ -6576,7 +6749,6 @@ export class ClientSession {
 					await this.scopeEntryFor(delivered.operation, snapshot, rows),
 				)
 				if (entry && this.entryIsDue(entry, delivered, run)) {
-					deliverable.push(...(await this.parentsAhead(entry, delivered, run)))
 					deliverable.push({
 						operation: entry,
 						deliverySequence: delivered.deliverySequence,
@@ -6636,61 +6808,6 @@ export class ClientSession {
 			seq,
 			Date.now(),
 		)
-	}
-
-	/**
-	 * The records an entry names that may come later in the stream than the entry does: it shows
-	 * the record as it is now, and it named others when `delivered` was written. The client's
-	 * database refuses a record that names one it does not have.
-	 */
-	private async parentsAhead(
-		entry: Operation,
-		delivered: DeliveredOperation,
-		run: AccessStreamRun,
-	): Promise<DeliverableOperation[]> {
-		const schema = this.store.getSchema()
-		const values: Record<string, unknown> = entry.data ?? {}
-		const then = delivered.scopeSnapshot?.post
-		const renamed = Object.values(schema?.relations ?? {}).some(
-			({ from, field }) =>
-				from === entry.collection &&
-				typeof values[field] === 'string' &&
-				values[field] !== then?.[field],
-		)
-		if (!schema || !renamed) return []
-		const seq = Math.max(delivered.deliverySequence, run.committedThrough ?? 0)
-		const scopes = this.authContext?.downlinkScopes ?? this.authContext?.scopes
-		const parents = new RescopeParents({
-			schema,
-			// Nothing is known to have been sent.
-			order: [],
-			base: 0,
-			through: Number.POSITIVE_INFINITY,
-			heldAtBase: () => false,
-			readable: (collection, row) =>
-				recordMatchesScopes(collection, { ...row, id: row.id }, scopes) &&
-				this.readableAt(collection, { ...row, id: row.id }, seq) &&
-				this.inQueryView(collection, row),
-			readRecords: (collection, ids) => readRecordsById(this.store, collection, ids),
-			headSequence: async () => 0,
-			changesAfter: async () => [],
-		})
-		const record = { ...values, id: entry.recordId } as MaterializedRecord
-		const { parentsOf, read } = await parents.lookAhead(entry.collection, [record])
-		const ahead: DeliverableOperation[] = []
-		for (const name of (await parentsOf(record)).missing) {
-			const row = await read(name)
-			const operation =
-				row && (await this.scopeEntryForRecord(entry.id, name.collection, name.recordId, row))
-			if (!operation) continue
-			ahead.push({
-				operation,
-				deliverySequence: delivered.deliverySequence,
-				scopeEntry: true,
-				synthesized: true,
-			})
-		}
-		return ahead
 	}
 
 	/** Whether the client's query view takes a record. */
@@ -6884,12 +7001,8 @@ export class ClientSession {
 			// Read before the entries are built: every operation at or below it is reflected in
 			// the rows the entries carry.
 			const throughSeq = await this.store.getMaxDeliverySequence()
-			const page = await this.rescopePager(access, basis, [], triggerId, {
-				// The operation at `seq` comes with the unit, not before it.
-				base: seq - 1,
-				through: throughSeq,
-			})?.page(null)
-			if (page && page.next !== null) {
+			const page = await this.rescopePager(access, basis, [], triggerId)?.page()
+			if (page && !page.last) {
 				run.pagedUnitAt = seq
 				return []
 			}
@@ -7039,7 +7152,12 @@ export class ClientSession {
 				bytes += wire.bytes
 				// A scope entry shares its trigger's sequence and comes after a retraction
 				// at that sequence (the record left one view and entered another).
-				operationSequences.push(item.deliverySequence + (item.synthesized ? 0.5 : 0))
+				// A placeholder comes before everything, so it never shows a hidden record.
+				operationSequences.push(
+					isParentPlaceholder(item.operation)
+						? 0
+						: item.deliverySequence + (item.synthesized ? 0.5 : 0),
+				)
 			}
 		}
 		if (
@@ -7075,7 +7193,10 @@ export class ClientSession {
 		this.lastDeliveryBatchBytes = bytes
 		this.sendToClient(batchMsg)
 		const sentOperations = slice.filter(
-			(delivered) => !delivered.retraction && delivered.accessNarrowing === undefined,
+			(delivered) =>
+				!delivered.retraction &&
+				delivered.accessNarrowing === undefined &&
+				!isParentPlaceholder(delivered.operation),
 		)
 		if (sentOperations.length > 0) {
 			this.emitter?.emit({
@@ -7439,7 +7560,7 @@ export class ClientSession {
 		for (const op of operations) {
 			const key = recordCacheKey(op.collection, op.recordId)
 			if (op.nodeId === SCOPE_ENTRY_NODE_ID) {
-				entered.add(key)
+				if (!isParentPlaceholder(op)) entered.add(key)
 				result.push(op)
 			} else if (deletes.has(op.id)) {
 				result.push(
@@ -8819,6 +8940,11 @@ interface OwedRulesKey {
 	readonly meanwhile: string
 	/** The batches that carried the key. */
 	readonly sentWith: Set<string>
+}
+
+/** A turn to send a full download, and since when it is held. */
+interface HeldTurn extends DownloadTurn {
+	readonly since: number
 }
 
 /** The grants a unit's entries were chosen by, and what they are known to include. */

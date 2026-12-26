@@ -633,7 +633,8 @@ describe('downloads take turns', () => {
 		])
 		// The connected device gets the change while both downloads are under way.
 		await vi.waitFor(() => expect(holds(settled)).toContain('comments/d1-live'))
-		expect(batchesOf(waiting.messages)).toHaveLength(0)
+		// Only what tells it to drop what it may not read, and that more is to come.
+		expect(batchesOf(waiting.messages).flatMap((m) => m.operations)).toEqual([])
 		slow.client.disconnect()
 		await finished(waiting)
 		expect(holds(next)).toEqual(holds(settled))
@@ -647,7 +648,8 @@ describe('downloads take turns', () => {
 		await vi.waitFor(() => expect(batchesOf(slow.messages)).toHaveLength(2))
 		const waiting = connect(harness, newDevice('next'))
 		await new Promise((resolve) => setTimeout(resolve, 100))
-		expect(batchesOf(waiting.messages)).toHaveLength(0)
+		// Only what tells it to drop what it may not read, and that more is to come.
+		expect(batchesOf(waiting.messages).flatMap((m) => m.operations)).toEqual([])
 		clock.advance(11_000)
 		await finished(waiting)
 	})

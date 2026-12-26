@@ -11,476 +11,45 @@
  * from another built checkout (a released version), to test it against this server.
  * `KORA_CONVERGENCE_STORE=sqlite|postgres` picks the server's store (Postgres: KORA_PG_TEST_URL).
  */
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { anyone, defineSchema, member, memberOfKey, owner, t } from '@korajs/core'
-import type { KoraEvent, Operation, SchemaDefinition } from '@korajs/core'
-import { SimpleEventEmitter } from '@korajs/core/internal'
-import {
-	KoraSyncServer,
-	MemoryServerStore,
-	type ServerStore,
-	TokenAuthProvider,
-	createPostgresServerStore,
-	createSqliteServerStore,
-} from '@korajs/server'
-import { createServerTransportPair } from '@korajs/server/internal'
-import type { SyncMessage, SyncTransport } from '@korajs/sync'
+import type { KoraSyncServer } from '@korajs/server'
 import { describe, expect, test } from 'vitest'
+import {
+	CLIENT_FROM,
+	type ClientPackages,
+	Device,
+	FileStore,
+	ROLES,
+	type Row,
+	STORE,
+	World,
+	clientPackages,
+	openStore,
+	random,
+	turn,
+	until,
+} from './fixtures/paged-world'
 
 const RUNS = Number(process.env.KORA_CONVERGENCE_RUNS ?? 40)
 const FIRST_SEED = Number(process.env.KORA_CONVERGENCE_SEED ?? 1)
-const CLIENT_FROM = process.env.KORA_CONVERGENCE_CLIENT
-const STORE = process.env.KORA_CONVERGENCE_STORE ?? 'memory'
 const ONE_SEED =
 	process.env.KORA_CONVERGENCE_SEED !== undefined && !process.env.KORA_CONVERGENCE_RUNS
 
-/**
- * The rules, in the forms a deploy switches between. With `related` the collections name each
- * other's records, and a device's database refuses a record that names one it does not have.
- */
-function makeSchema(commentsRole: 'view' | 'edit', related: boolean): SchemaDefinition {
-	const names = (from: string, field: string, to: string) =>
-		({ from, field, to, type: 'many-to-one', onDelete: 'no-action' }) as const
-	return defineSchema({
-		version: 1,
-		...(related
-			? {
-					relations: {
-						commentDocument: names('comments', 'documentId', 'documents'),
-						commentReply: names('comments', 'replyTo', 'comments'),
-						commentLabel: names('comments', 'labelId', 'labels'),
-						commentKind: names('comments', 'kindId', 'kinds'),
-						labelKind: names('labels', 'kindId', 'kinds'),
-						kindKind: names('kinds', 'partOf', 'kinds'),
-						draftDocument: names('drafts', 'documentId', 'documents'),
-					},
-				}
-			: {}),
-		access: {
-			memberships: 'members',
-			roles: ['view', 'edit', 'manage'],
-			groups: { documents: { owner: 'ownerId', role: 'manage' } },
-		},
-		collections: {
-			members: {
-				fields: { userId: t.string(), group: t.string(), role: t.string() },
-				access: { read: memberOfKey('group', 'manage') },
-			},
-			documents: {
-				fields: { title: t.string(), ownerId: t.string().stamp('userId') },
-				access: {
-					read: member('id'),
-					create: owner('ownerId'),
-					update: member('id', 'edit'),
-					delete: member('id', 'manage'),
-				},
-			},
-			comments: {
-				fields: {
-					documentId: t.string(),
-					body: t.string(),
-					replyTo: t.string().optional(),
-					labelId: t.string().optional(),
-					kindId: t.string().optional(),
-				},
-				access: {
-					read: member('documentId', commentsRole, { group: 'documents' }),
-					create: member('documentId', 'view', { group: 'documents' }),
-					update: member('documentId', 'view', { group: 'documents' }),
-					delete: member('documentId', 'view', { group: 'documents' }),
-				},
-			},
-			drafts: {
-				fields: { documentId: t.string(), body: t.string() },
-				access: {
-					read: member('documentId', 'edit', { group: 'documents' }),
-					create: member('documentId', 'edit', { group: 'documents' }),
-					update: anyone({ writes: true }),
-				},
-			},
-			// No access rules: it comes with the ordinary stream, after the pages.
-			labels: { fields: { name: t.string(), kindId: t.string().optional() } },
-			// Everyone reads it, so joining a group changes nothing about it.
-			kinds: {
-				fields: { name: t.string(), partOf: t.string().optional() },
-				access: { read: anyone(), write: anyone({ writes: true }) },
-			},
-		},
-	})
-}
-
-const ROLES = ['view', 'edit', 'manage'] as const
-type Role = (typeof ROLES)[number]
-type Row = Record<string, unknown> & { id: string }
-
-interface ClientPackages {
-	Store: typeof import('@korajs/store').Store
-	BetterSqlite3Adapter: typeof import('@korajs/store/better-sqlite3').BetterSqlite3Adapter
-	SyncEngine: typeof import('@korajs/sync').SyncEngine
-	ApplyPipeline: typeof import('korajs/testing').ApplyPipeline
-	MergeAwareSyncStore: typeof import('korajs/testing').MergeAwareSyncStore
-	StoreQueueStorage: typeof import('korajs/testing').StoreQueueStorage
-	StoreSyncStatePersistence: typeof import('korajs/testing').StoreSyncStatePersistence
-}
-
-async function clientPackages(): Promise<ClientPackages> {
-	if (!CLIENT_FROM) {
-		return {
-			...(await import('@korajs/store')),
-			...(await import('@korajs/store/better-sqlite3')),
-			...(await import('@korajs/sync')),
-			...(await import('korajs/testing')),
-		}
-	}
-	const load = (path: string): Promise<Partial<ClientPackages>> =>
-		import(/* @vite-ignore */ pathToFileURL(join(CLIENT_FROM, path)).href)
-	return {
-		...(await load('packages/store/dist/index.js')),
-		...(await load('packages/store/dist/adapters/better-sqlite3.js')),
-		...(await load('packages/sync/dist/index.js')),
-		...(await load('kora/dist/testing.js')),
-	} as ClientPackages
-}
-
-/** A small, fast, seeded generator (mulberry32). */
-function random(seed: number): () => number {
-	let state = seed >>> 0
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0
-		let z = state
-		z = Math.imul(z ^ (z >>> 15), z | 1)
-		z ^= z + Math.imul(z ^ (z >>> 7), z | 61)
-		return ((z ^ (z >>> 14)) >>> 0) / 4294967296
-	}
-}
-
-const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
-async function until(done: () => boolean, what: string, ms = 10_000): Promise<void> {
-	const deadline = Date.now() + ms
-	while (!done()) {
-		if (Date.now() > deadline) throw new Error(`Timed out: ${what}`)
-		await new Promise((resolve) => setTimeout(resolve, 1))
-	}
-}
-
-const LEFT_OUT = 'rescope.records_left_out'
-
-let pgSchemas = 0
-/** Run one statement on the Postgres test database. */
-async function administer(statement: string): Promise<void> {
-	const serverRequire = createRequire(createRequire(import.meta.url).resolve('@korajs/server'))
-	const { default: postgres } = serverRequire('postgres') as {
-		default: (
-			url: string,
-			options: { max: number; onnotice: () => void },
-		) => {
-			unsafe(query: string): Promise<unknown>
-			end(): Promise<void>
-		}
-	}
-	const sql = postgres(process.env.KORA_PG_TEST_URL ?? '', { max: 1, onnotice: () => {} })
-	try {
-		await sql.unsafe(statement)
-	} finally {
-		await sql.end()
-	}
-}
-
-/** An empty store of the kind under test. */
-async function openStore(): Promise<ServerStore> {
-	if (STORE === 'sqlite') return createSqliteServerStore({ filename: ':memory:' })
-	if (STORE === 'postgres') {
-		// Each history has a schema of its own, dropped with the store.
-		const name = `paged_${process.pid}_${++pgSchemas}`
-		await administer(`CREATE SCHEMA ${name}`)
-		const url = new URL(process.env.KORA_PG_TEST_URL ?? '')
-		url.searchParams.set('search_path', name)
-		const store = await createPostgresServerStore({ connectionString: url.href })
-		const close = store.close.bind(store)
-		store.close = async () => {
-			await close()
-			await administer(`DROP SCHEMA ${name} CASCADE`)
-		}
-		return store
-	}
-	return new MemoryServerStore()
-}
-
-/** A store in a file, which can be put back from a copy. */
-class FileStore {
-	private readonly dir = mkdtempSync(join(tmpdir(), 'kora-paged-'))
-	private readonly file = join(this.dir, 'server.db')
-	private readonly copy = join(this.dir, 'copy.db')
-
-	open(): ServerStore {
-		return createSqliteServerStore({ filename: this.file })
-	}
-
-	/** Both only while the store is closed: then the file is all there is. */
-	keepCopy(): void {
-		copyFileSync(this.file, this.copy)
-	}
-	putBack(): void {
-		for (const suffix of ['-wal', '-shm']) rmSync(`${this.file}${suffix}`, { force: true })
-		copyFileSync(this.copy, this.file)
-	}
-	remove(): void {
-		rmSync(this.dir, { recursive: true, force: true })
-	}
-}
-
-class World {
-	readonly devices: Device[] = []
-	schema: SchemaDefinition
-	commentsRole: Role = 'view'
-	server: KoraSyncServer
-	/** What went wrong on the way. */
-	readonly faults: string[] = []
-	pages = 0
-	/** What the server says it kept back. */
-	readonly leftOut: { count?: number; details?: Record<string, unknown> }[] = []
-
-	constructor(
-		readonly client: ClientPackages,
-		public store: ServerStore,
-		readonly settings: {
-			deliveryBatchBytes: number
-			batchSize: number
-			deliveryPollIntervalMs?: number
-		},
-		readonly related: boolean,
-		private readonly file: FileStore | null = null,
-	) {
-		this.schema = makeSchema('view', related)
-		this.server = this.serve()
-	}
-
-	private serve(): KoraSyncServer {
-		return new KoraSyncServer({
-			store: this.store,
-			schemaVersion: 1,
-			supportedSchemaVersions: { min: 1, max: 1 },
-			auth: new TokenAuthProvider({ validate: async (token) => ({ userId: token }) }),
-			deliveryPollIntervalMs: 20,
-			fullDownloads: { maxConcurrent: 2 },
-			maxOpsPerMinute: 1_000_000,
-			logger: { log: (entry) => void (entry.event === LEFT_OUT && this.leftOut.push(entry)) },
-			...this.settings,
-		})
-	}
-
-	/** Stop the server and start another on the same data, perhaps with other rules. */
-	async restart(commentsRole = this.commentsRole): Promise<void> {
-		for (const device of this.devices) await device.disconnect()
-		await this.server.stop()
-		if (commentsRole !== this.commentsRole) {
-			this.commentsRole = commentsRole
-			this.schema = makeSchema(commentsRole as 'view' | 'edit', this.related)
-			await this.store.setSchema(this.schema)
-		}
-		this.server = this.serve()
-	}
-
-	/** Stop, copy the database or put it back from the copy, and start again without saying so. */
-	async stopAnd(work: 'keepCopy' | 'putBack'): Promise<void> {
-		if (!this.file) throw new Error('This world has no file')
-		for (const device of this.devices) await device.disconnect()
-		await this.server.stop()
-		await this.store.close()
-		this.file[work]()
-		this.store = this.file.open()
-		await this.store.setSchema(this.schema)
-		this.server = this.serve()
-	}
-
-	/** Another server on the same data: what is written there reaches this one when it looks. */
-	another(): KoraSyncServer {
-		return this.serve()
-	}
-
-	async rows(collection: string): Promise<Row[]> {
-		return (await this.store.queryCollection(collection)) as Row[]
-	}
-
-	/** What `user` may read now, worked out from the stored rows and nothing else. */
-	async readable(user: string): Promise<Record<string, Row[]>> {
-		const documents = await this.rows('documents')
-		const roles = new Map<string, number>()
-		for (const document of documents) {
-			if (document.ownerId === user) roles.set(document.id, ROLES.indexOf('manage'))
-		}
-		const live = new Set(documents.map((document) => document.id))
-		const members = await this.rows('members')
-		for (const row of members) {
-			const id = String(row.group).slice('documents:'.length)
-			if (row.userId !== user || !live.has(id)) continue
-			roles.set(id, Math.max(roles.get(id) ?? -1, ROLES.indexOf(row.role as Role)))
-		}
-		const may = (id: unknown, role: Role): boolean =>
-			(roles.get(String(id)) ?? -1) >= ROLES.indexOf(role)
-		return {
-			documents: documents.filter((row) => may(row.id, 'view')),
-			comments: (await this.rows('comments')).filter((row) =>
-				may(row.documentId, this.commentsRole),
-			),
-			drafts: (await this.rows('drafts')).filter((row) => may(row.documentId, 'edit')),
-			labels: await this.rows('labels'),
-			kinds: await this.rows('kinds'),
-		}
-	}
-
-	async close(): Promise<void> {
-		for (const device of this.devices) await device.close()
-		await this.server.stop()
-		await this.store.close()
-		this.file?.remove()
-	}
-}
-
-class Device {
-	private readonly emitter = new SimpleEventEmitter()
-	private readonly adapter
-	readonly store
-	private engine: InstanceType<ClientPackages['SyncEngine']> | null = null
-	private transport: ReturnType<typeof createServerTransportPair>['client'] | null = null
-	/** The app dies each time right after a batch is committed: nothing saved later is kept. */
-	diesAfterCommit = false
-	/** Local writes whose fate the device has not learned. */
-	readonly refused = new Set<string>()
-
-	constructor(
-		private readonly world: World,
-		readonly user: string,
-		readonly name: string,
-	) {
-		const { Store, BetterSqlite3Adapter, ApplyPipeline } = world.client
-		this.adapter = new BetterSqlite3Adapter(':memory:')
-		this.store = new Store({ schema: world.schema, adapter: this.adapter, emitter: this.emitter })
-		this.store.setLocalMutationHandler(
-			new ApplyPipeline({ store: this.store, emitter: this.emitter }),
-		)
-		this.emitter.on('operation:created', (event: { operation: Operation }) => {
-			if (this.connected()) this.engine?.pushOperation(event.operation).catch(() => {})
-		})
-		this.emitter.on(
-			'sync:operation-rejected',
-			(event: Extract<KoraEvent, { type: 'sync:operation-rejected' }>) => {
-				this.refused.add(event.operationId)
-			},
-		)
-	}
-
-	async open(): Promise<void> {
-		await this.store.open()
-		await this.store.bindPrincipal(this.user)
-	}
-
-	connected(): boolean {
-		return this.transport?.isConnected() === true
-	}
-
-	get status(): string {
-		return this.engine?.getStatus().status ?? 'offline'
-	}
-
-	/** Connect; the line is cut after `cutAfter` batches from the server. */
-	async connect(cutAfter = Number.POSITIVE_INFINITY): Promise<void> {
-		await this.disconnect()
-		const { SyncEngine, MergeAwareSyncStore, StoreQueueStorage, StoreSyncStatePersistence } =
-			this.world.client
-		const pair = createServerTransportPair()
-		const { client } = pair
-		let batches = 0
-		const deliver = client._receiveFromServer.bind(client)
-		client._receiveFromServer = (message: SyncMessage) => {
-			// Cut after 0: the answer to the handshake arrives, and nothing of what follows it.
-			if (cutAfter === 0 && message.type === 'operation-batch') {
-				void client.disconnect()
-				return
-			}
-			this.inspect(message)
-			deliver(message)
-			if (message.type === 'operation-batch' && ++batches >= cutAfter) {
-				setImmediate(() => void client.disconnect())
-			}
-		}
-		const syncState = new StoreSyncStatePersistence(this.store)
-		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
-		const engine = new SyncEngine({
-			transport: client as unknown as SyncTransport,
-			store: new MergeAwareSyncStore(this.store, this.emitter),
-			queueStorage: new StoreQueueStorage(this.adapter),
-			syncState,
-			config: { url: 'ws://test', schemaVersion: 1, auth: async () => ({ token: this.user }) },
-			emitter: this.emitter,
-		})
-		this.engine = engine
-		this.transport = client
-		this.world.server.handleConnection(pair.server)
-		await engine.start().catch(() => {})
-	}
-
-	/** Checks every message on its way to the device. */
-	private inspect(message: SyncMessage): void {
-		if (message.type !== 'operation-batch') return
-		if (!message.accessRulesKey?.startsWith('kora:partial:page:')) return
-		this.world.pages += 1
-		if (message.isFinal) this.world.faults.push(`${this.name}: a page was marked final`)
-		if (message.baseDeliverySequence !== message.maxDeliverySequence) {
-			this.world.faults.push(`${this.name}: a page moved the watermark`)
-		}
-	}
-
-	async disconnect(): Promise<void> {
-		const engine = this.engine
-		this.engine = null
-		this.transport = null
-		await engine?.stop().catch(() => {})
-	}
-
-	async rows(collection: string): Promise<Row[]> {
-		return (await this.store.collection(collection).where({}).exec()) as Row[]
-	}
-
-	/** Stay connected until the device says it is up to date, reconnecting as an app would. */
-	async catchUp(): Promise<void> {
-		const deadline = Date.now() + 20_000
-		for (;;) {
-			if (!this.connected()) await this.connect()
-			await until(
-				() => this.status === 'synced' || !this.connected() || Date.now() > deadline,
-				`${this.name} to catch up (${this.status})`,
-				25_000,
-			)
-			if (this.status === 'synced') return
-			if (Date.now() > deadline) throw new Error(`${this.name} does not get past ${this.status}`)
-		}
-	}
-
-	async close(): Promise<void> {
-		await this.disconnect()
-		await this.store.close()
-	}
-}
-
-const comparable = (collection: string, rows: Row[]): string[] =>
+/** Everything the app sees of a record. When it was last touched is each device's own. */
+const comparable = (rows: Row[]): string[] =>
 	rows
-		.map((row) =>
-			collection === 'documents'
-				? `${row.id} ${String(row.title)}`
-				: `${row.id} ${String(row.documentId ?? '-')} ${String(row.body ?? row.name)}`,
-		)
+		.map(({ id, updatedAt: _, _deleted, _updated_at, _created_at, createdAt, ...fields }) => {
+			const values = Object.entries(fields)
+				.filter(([, value]) => value !== null && value !== undefined)
+				.sort(([a], [b]) => (a < b ? -1 : 1))
+			return `${id} ${JSON.stringify([createdAt ?? _created_at, ...values])}`
+		})
 		.sort()
 
 async function runHistory(seed: number, client: ClientPackages): Promise<World> {
 	const next = random(seed)
 	const int = (n: number): number => Math.floor(next() * n)
 	const pick = <T>(list: readonly T[]): T | undefined => list[int(list.length)]
-	const related = seed % 2 === 0
+	const related = seed % 4 !== 0
 	const file = seed % 3 === 0 && STORE !== 'postgres' ? new FileStore() : null
 	const world = new World(
 		client,
@@ -526,23 +95,29 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			await apply('insert', 'labels', id, { name: text(), ...kind })
 			return id
 		}
+		const isComment = ({ collection }: { collection: string }): boolean => collection === 'comments'
+		/** A new label or one that others name already. */
+		const someLabel = async (): Promise<string> =>
+			(next() < 0.5 ? pick(await world.rows('labels'))?.id : undefined) ?? (await newLabel())
 		const newComment = async (documentId: string): Promise<void> => {
 			const names: Record<string, string> = {}
 			if (related && next() < 0.5) {
-				const other = pick(
-					(await world.rows('comments')).filter((row) => row.documentId === documentId),
-				)
+				// Mostly of the same document; one of another may not be readable to who reads this.
+				const all = await world.rows('comments')
+				const same = all.filter((row) => row.documentId === documentId)
+				const other = pick(next() < 0.7 ? same : all) ?? pick(gone.filter(isComment))
 				if (other) names.replyTo = other.id
 			}
-			if (related && next() < 0.4) names.labelId = await newLabel()
+			if (related && next() < 0.4) names.labelId = await someLabel()
 			if (related && next() < 0.2) names.kindId = await newKind()
 			await apply('insert', 'comments', newId('c'), { documentId, body: text(), ...names })
 		}
-		/** Whether taking `id` out of its document leaves no record naming one that is not there. */
-		const free = async (id: string): Promise<boolean> =>
-			(await world.rows('comments')).every(
-				(row) => row.replyTo !== id && (row.id !== id || !row.replyTo),
-			)
+		/** Records that were deleted, to be restored later. */
+		const gone: { collection: string; id: string }[] = []
+		const remove = async (collection: string, id: string): Promise<void> => {
+			gone.push({ collection, id })
+			await apply('delete', collection, id)
+		}
 		const group = (id: string): ['documents', string] => ['documents', id]
 		for (const id of documents) {
 			await apply('insert', 'documents', id, { title: text(), ownerId: 'ann' })
@@ -569,11 +144,20 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			await device.open()
 			world.devices.push(device)
 		}
+		// One device of each user is there all the time: what the others hold is compared with it.
+		const present: Device[] = []
+		for (const user of users) {
+			const device = new Device(world, user, `${user}-present`)
+			await device.open()
+			world.devices.push(device)
+			present.push(device)
+		}
+		const comeAndGo = world.devices.filter((device) => !present.includes(device))
 
 		const step = async (): Promise<void> => {
 			const document = pick(documents) ?? 'd1'
 			const user = pick(users) ?? 'bob'
-			const device = pick(world.devices) as Device
+			const device = pick(comeAndGo) as Device
 			const dice = next()
 			if (dice < 0.3) {
 				const cut = next() < 0.75 ? 1 + int(12) : Number.POSITIVE_INFINITY
@@ -593,31 +177,41 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				log.push(`new comment in ${document}`)
 				await newComment(document)
 			} else if (dice < 0.86) {
-				const collection = pick(['comments', 'comments', 'drafts']) ?? 'comments'
+				const collection =
+					pick(['comments', 'comments', 'comments', 'drafts', 'labels', 'kinds']) ?? 'comments'
 				const row = pick(await world.rows(collection))
 				if (!row) return
-				if (dice < 0.72) {
+				if (dice < 0.72 || (dice < 0.77 && !('documentId' in row))) {
 					const names: Record<string, string> = {}
 					if (related && collection === 'comments' && next() < 0.5) {
-						names.labelId = await newLabel()
-						// A comment that answers nothing, so that no two ever answer each other.
-						const other = pick(
-							(await world.rows('comments')).filter(
-								(r) => r.documentId === row.documentId && r.id !== row.id && !r.replyTo,
-							),
-						)
-						if (other && (await free(row.id))) names.replyTo = other.id
+						names.labelId = await someLabel()
+						// Perhaps itself, or one that answers this one.
+						const other = pick(await world.rows('comments')) ?? pick(gone.filter(isComment))
+						if (other) names.replyTo = other.id
 					}
 					log.push(`edit ${row.id} ${Object.values(names).join(' ')}`)
-					await apply('update', collection, row.id, { body: text(), ...names })
-				} else if (!(await free(row.id))) {
-					return
-				} else if (dice < 0.8) {
+					const field = collection === 'comments' || collection === 'drafts' ? 'body' : 'name'
+					await apply('update', collection, row.id, { [field]: text(), ...names })
+				} else if (dice < 0.77) {
 					log.push(`move ${row.id} to ${document}`)
 					await apply('update', collection, row.id, { documentId: document })
-				} else {
+				} else if (dice < 0.82) {
 					log.push(`delete ${row.id}`)
-					await apply('delete', collection, row.id)
+					await remove(collection, row.id)
+				} else {
+					const back = pick(gone)
+					if (!back) return
+					const isGone = (await world.rows(back.collection)).every(({ id }) => id !== back.id)
+					const operations = await world.store.getRecordOperations(back.collection, back.id)
+					// A server put back from a copy may never have heard of it.
+					if (!isGone || !operations.some((op) => op.type === 'insert')) return
+					log.push(`restore ${back.id}`)
+					const move = 'c' === back.id[0] && next() < 0.3 ? { documentId: document } : {}
+					await apply('update', back.collection, back.id, {
+						[back.collection === 'comments' || back.collection === 'drafts' ? 'body' : 'name']:
+							text(),
+						...move,
+					})
 				}
 			} else if (dice < 0.88) {
 				const role = next() < 0.5 ? 'view' : 'edit'
@@ -629,20 +223,6 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			} else if (dice < 0.92) {
 				const exists = (await world.rows('documents')).some((row) => row.id === document)
 				log.push(`${exists ? 'delete' : 'restore'} ${document}`)
-				if (exists && related) {
-					// Nothing may name a document that is gone: a new device could not store it.
-					for (;;) {
-						const inside = (await world.rows('comments')).filter((r) => r.documentId === document)
-						if (inside.length === 0) break
-						for (const row of inside) {
-							if (inside.every((r) => r.replyTo !== row.id))
-								await apply('delete', 'comments', row.id)
-						}
-					}
-					for (const row of await world.rows('drafts')) {
-						if (row.documentId === document) await apply('delete', 'drafts', row.id)
-					}
-				}
 				await apply(
 					exists ? 'delete' : 'update',
 					'documents',
@@ -654,9 +234,12 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				const target = pick(readable)
 				if (!target) return
 				log.push(`${device.name} writes a comment in ${target}`)
-				const row = (await device.store
-					.collection('comments')
-					.insert({ documentId: target, body: text() })) as Row
+				const answered = related && next() < 0.4 ? pick(await device.rows('comments')) : undefined
+				const row = (await device.store.collection('comments').insert({
+					documentId: target,
+					body: text(),
+					...(answered ? { replyTo: answered.id } : {}),
+				})) as Row
 				own.push({ device, collection: 'comments', id: row.id })
 			}
 		}
@@ -673,6 +256,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				await world.stopAnd('putBack')
 				copied = false
 			}
+			for (const device of present) if (!device.connected()) await device.connect()
 			await step()
 			for (let wait = int(6); wait > 0; wait--) await turn()
 			for (const device of world.devices) {
@@ -690,8 +274,8 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			for (const device of world.devices) {
 				const may = await world.readable(device.user)
 				for (const [collection, rows] of Object.entries(may)) {
-					const expected = comparable(collection, rows)
-					const got = comparable(collection, await device.rows(collection))
+					const expected = comparable(rows)
+					const got = comparable(await device.rows(collection))
 					// The server forgot these writes, and a device that saw them has not.
 					const forgotten = (row: string): boolean =>
 						lost.has(`${collection}/${row.slice(0, row.indexOf(' '))}`)
@@ -707,7 +291,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 					)
 					if (missing.length + extra.length > 0) {
 						wrong.push(
-							`${device.name} ${collection}: missing [${missing.map((r) => r.slice(0, 40)).join('; ')}] extra [${extra.map((r) => r.slice(0, 40)).join('; ')}]`,
+							`${device.name} ${collection}: missing [${missing.map((r) => r.slice(0, 160)).join('; ')}] extra [${extra.map((r) => r.slice(0, 160)).join('; ')}]`,
 						)
 					}
 				}
@@ -730,6 +314,28 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		for (const device of world.devices) {
 			const key = await device.store.loadAccessRulesKey()
 			if (key !== null && !/^[0-9a-f]{32}$/.test(key)) wrong.push(`${device.name} ends with ${key}`)
+		}
+		// The same as the device that was there all along, whatever either was told on the way.
+		for (const reference of present) {
+			for (const device of comeAndGo.filter(({ user }) => user === reference.user)) {
+				for (const collection of ['documents', 'comments', 'drafts', 'labels', 'kinds']) {
+					const mine = new Set(own.filter((made) => made.device === device).map(({ id }) => id))
+					const held = async (from: Device): Promise<string[]> =>
+						comparable(await from.rows(collection)).filter((row) => {
+							const id = row.slice(0, row.indexOf(' '))
+							return !mine.has(id) && !lost.has(`${collection}/${id}`)
+						})
+					const [there, here] = [await held(reference), await held(device)]
+					const differs = there
+						.filter((row) => !here.includes(row))
+						.concat(here.filter((row) => !there.includes(row)))
+					if (differs.length > 0) {
+						wrong.push(
+							`${device.name} differs from ${reference.name}: ${differs[0]?.slice(0, 160)}`,
+						)
+					}
+				}
+			}
 		}
 		const problems = [...world.faults, ...wrong]
 		if (problems.length > 0) throw new Error(problems.join('\n'))
@@ -828,7 +434,6 @@ describe('a download whose records name each other', () => {
 		const device = await join()
 		expect(await ids(device)).toHaveLength(21)
 		expect(made.pages).toBeGreaterThan(5)
-		expect(made.leftOut).toEqual([])
 		await made.close()
 	}, 60_000)
 
@@ -841,45 +446,6 @@ describe('a download whose records name each other', () => {
 		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
 		const device = await join()
 		expect(await ids(device)).toHaveLength(20)
-		await made.close()
-	}, 60_000)
-
-	test('a record that names a deleted one does not hold up the rest', async () => {
-		const { world: made, apply, join } = await world('ann')
-		await apply('insert', 'labels/gone', { name: 'a label' })
-		await apply('insert', 'comments/c10', comment({ labelId: 'gone' }))
-		await apply('insert', 'comments/c11', comment({ replyTo: 'c10' }))
-		for (let i = 12; i < 30; i++) await apply('insert', `comments/c${i}`, comment())
-		await apply('delete', 'labels/gone')
-		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
-		const device = await join()
-		// Written before bob joined, so their history is not his, and the label cannot be sent.
-		expect(await ids(device)).toEqual(Array.from({ length: 18 }, (_, i) => `c${i + 12}`))
-		expect(made.leftOut.flatMap((entry) => entry.details?.records)).toEqual([
-			'comments/c10',
-			'comments/c11',
-		])
-		await made.close()
-	}, 60_000)
-
-	test('it is sent to a device that may still hold what it names, and left out if not', async () => {
-		const { world: made, apply, join } = await world('ann')
-		await apply('insert', 'labels/old', { name: 'a label' })
-		const before = await join()
-		await before.disconnect()
-		await apply('insert', 'labels/new', { name: 'a label' })
-		await apply('insert', 'comments/c10', comment({ labelId: 'old' }))
-		await apply('insert', 'comments/c11', comment({ labelId: 'new' }))
-		for (let i = 12; i < 30; i++) await apply('insert', `comments/c${i}`, comment())
-		await apply('delete', 'labels/old')
-		await apply('delete', 'labels/new')
-		await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
-		await before.catchUp()
-		// The first page with such records fails as a whole on the device's side.
-		const held = await ids(before)
-		expect(held.filter((id) => id > 'c11')).toHaveLength(18)
-		expect(held).not.toContain('c11')
-		expect(made.leftOut).not.toEqual([])
 		await made.close()
 	}, 60_000)
 

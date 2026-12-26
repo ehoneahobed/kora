@@ -3,7 +3,7 @@ import { recordMatchesCollectionScope, scopeBranches } from '@korajs/core/intern
 import type { SerializedOperation } from '@korajs/sync'
 import { type RescopeBasis, sameGrant } from '../access/access-delivery'
 import type { CollectionPageOptions, MaterializedRecord, ServerStore } from '../store/server-store'
-import { type ParentsOf, RescopeParents, parentsFirst } from './rescope-parents'
+import { type NamedRecords, parentsFirst } from './parent-placeholder'
 import type { RescopeCursor } from './rescope-token'
 
 /** Most entries in one page, whatever their size: a client applies a page in one go. */
@@ -23,15 +23,18 @@ export interface RescopeEntry {
 	/** The operation as it goes on the wire, and its size there. */
 	readonly encoded: SerializedOperation
 	readonly bytes: number
-	/** A record this one names cannot be sent (see {@link ParentsOf}). */
-	readonly broken?: ParentsOf['broken']
 }
 
 /** A bounded part of a re-scope unit. */
 export interface RescopePage {
 	readonly entries: RescopeEntry[]
-	/** Where the next page starts; null when there is none. */
-	readonly next: RescopeCursor | null
+	/** Nothing is left after this page. */
+	readonly last: boolean
+	/**
+	 * Where a device that stored this page goes on from: the last record it was sent. Never one
+	 * that was only looked at, whose name this user may not know.
+	 */
+	readonly cursor: RescopeCursor | null
 }
 
 /** What a {@link RescopePager} reads and how it turns a record into an entry. */
@@ -42,14 +45,12 @@ export interface RescopePagerOptions {
 	readonly current: RescopeBasis['current']
 	/** The collections of the unit, in any order. */
 	readonly collections: Iterable<string>
-	/** The device's watermark: what it held then is not sent again. */
-	readonly base: number
-	/** Every operation up to this one was stored before the first page is read. */
-	readonly through: number
-	/** What the device may read of a collection that is not part of the unit. */
-	readonly scopeOutside: (collection: string) => Record<string, unknown> | null
-	/** Whether the device's query view takes a record it may read. */
-	readonly inView: (collection: string, row: MaterializedRecord) => boolean
+	/** What the device has a row for: what goes out before an entry counts towards its page. */
+	readonly named: NamedRecords
+	/** Where the device got to before, or null to start at the beginning. */
+	readonly after: RescopeCursor | null
+	/** Whether nobody waits for a page any more. */
+	readonly stopped: () => boolean
 	/** Most bytes in a page; a single larger record is sent on its own. */
 	readonly maxBytes: number
 	/** The entry of a record, or null when this device is not sent it. */
@@ -62,75 +63,48 @@ export interface RescopePagerOptions {
 
 /**
  * Walks the records a re-scope unit sends, collection by collection in the store's `id` order,
- * holding one page at a time. A record goes out after those it names ({@link RescopeParents}). Every page is read when it is asked for: what is sent is the
+ * holding one page at a time. Every page is read when it is asked for: what is sent is the
  * record as it is then, and a record that changes after its page was read reaches the device
  * with the ordinary stream, like any other change.
  */
 export class RescopePager {
 	private readonly collections: string[]
 	private readonly averageBytes = new Map<string, number>()
-	private readonly parents: RescopeParents
-	/** Where the last page built ended. */
-	private reached: RescopeCursor | null = null
+	/** The last record looked at. Kept here only: the device is told of those it was sent. */
+	private at: RescopeCursor | null
+	private sent: RescopeCursor | null
 
 	constructor(private readonly options: RescopePagerOptions) {
-		const { held, current, store, schema } = options
+		const { held, current, schema, after } = options
+		this.at = after
+		this.sent = after
 		this.collections = parentsFirst(schema, options.collections).filter((collection) => {
-			const after = own(current, collection)
-			return after !== undefined && !sameGrant({ g: own(held, collection) ?? null }, { g: after })
-		})
-		const admits = (scope: Record<string, unknown> | null | undefined, row: MaterializedRecord) =>
-			scope !== null &&
-			scope !== undefined &&
-			recordMatchesCollectionScope({ ...row, id: row.id }, scope)
-		this.parents = new RescopeParents({
-			schema,
-			order: this.collections,
-			base: options.base,
-			through: options.through,
-			heldAtBase: (collection, row) => admits(own(held, collection), row),
-			readable: (collection, row) =>
-				admits(own(current, collection) ?? options.scopeOutside(collection), row) &&
-				options.inView(collection, row),
-			readRecords: (collection, ids) => readRecordsById(store, collection, ids),
-			headSequence: () => store.getMaxDeliverySequence(),
-			changesAfter: (sequence, limit) => store.getOperationsAfterDelivery(sequence, limit),
+			const granted = own(current, collection)
+			return (
+				granted !== undefined && !sameGrant({ g: own(held, collection) ?? null }, { g: granted })
+			)
 		})
 	}
 
-	/** Read the page that starts after `cursor` (null: the first). */
-	async page(cursor: RescopeCursor | null): Promise<RescopePage> {
-		// A page read again, or from elsewhere: the one built before never reached the device.
-		if (cursor === null || cursor !== this.reached) this.parents.forget()
-		const page = await this.build(cursor)
-		this.reached = page.next
-		return page
-	}
-
-	private async build(cursor: RescopeCursor | null): Promise<RescopePage> {
-		const { store, maxBytes, held, current, entryFor } = this.options
+	/** Read the next page. It may be empty: it covered many records this device is not sent. */
+	async page(): Promise<RescopePage> {
+		const { store, schema, maxBytes, held, current, named, entryFor } = this.options
 		const entries: RescopeEntry[] = []
+		const counted = new Set<string>()
 		let bytes = 0
 		let scanned = 0
-		let last = cursor
+		const at = this.at
 		// A collection the walk no longer has: the plan it belonged to is gone, start over.
-		const start = cursor === null ? 0 : Math.max(0, this.collections.indexOf(cursor.collection))
-		const add = (collection: string, entry: RescopeEntry): boolean => {
-			if (entries.length > 0 && bytes + entry.bytes > maxBytes) return false
-			entries.push(entry)
-			bytes += entry.bytes
-			this.parents.sent(collection, entry.operation.recordId, entry.broken)
-			return true
-		}
-		const full = (): boolean => bytes >= maxBytes || entries.length >= MAX_PAGE_ENTRIES
+		const start = at === null ? 0 : Math.max(0, this.collections.indexOf(at.collection))
 		for (const collection of this.collections.slice(start)) {
 			const before = own(held, collection)
 			const after = own(current, collection)
 			if (after === undefined) continue
-			let from = cursor?.collection === collection ? cursor.recordId : null
+			let from = at?.collection === collection ? at.recordId : null
 			for (;;) {
+				if (this.options.stopped()) return { entries: [], last: false, cursor: this.sent }
 				const limit = this.readLimit(collection, maxBytes - bytes)
-				const rows = await readRecords(store, this.options.schema, collection, after, from, limit)
+				const rows = await readRecords(store, schema, collection, after, from, limit)
 				const wanted = rows.filter((row) => {
 					const values = { ...row, id: row.id }
 					return (
@@ -143,37 +117,39 @@ export class RescopePager {
 					wanted.map((row) => row.id),
 				)
 				const sendable = new Set(wanted)
-				const { parentsOf, read } = await this.parents.lookAhead(collection, wanted)
 				for (const row of rows) {
-					const at = { collection, recordId: row.id }
+					const here = { collection, recordId: row.id }
 					if (sendable.has(row)) {
 						const entry = await entryFor(collection, row, states?.get(row.id) ?? null)
 						if (entry) {
 							this.noteSize(collection, entry.bytes)
+							const size = entry.bytes + named.placeholderBytes(entry.operation, counted)
 							// Read again for the next page rather than kept: by the time it is sent
 							// the record may have changed, or no longer be this device's to read.
-							const again = { entries, next: last ?? { collection, recordId: '' } }
-							const { missing, broken } = await parentsOf(row)
-							for (const parent of missing) {
-								if (full()) return again
-								const parentRow = await read(parent)
-								if (parentRow === null) continue
-								const ahead = await entryFor(parent.collection, parentRow, undefined)
-								if (ahead && !add(parent.collection, { ...ahead, broken })) return again
+							if (entries.length > 0 && bytes + size > maxBytes) {
+								return { entries, last: false, cursor: this.sent }
 							}
-							if (full() || !add(collection, { ...entry, broken })) return again
+							entries.push(entry)
+							bytes += size
+							this.sent = here
 						}
 					}
-					last = at
+					this.at = here
 					scanned += 1
-					if (full() || scanned >= MAX_SCANNED_PER_PAGE) return { entries, next: last }
+					if (
+						bytes >= maxBytes ||
+						entries.length >= MAX_PAGE_ENTRIES ||
+						scanned >= MAX_SCANNED_PER_PAGE
+					) {
+						return { entries, last: false, cursor: this.sent }
+					}
 				}
 				const tail = rows[rows.length - 1]
 				if (tail === undefined || rows.length < limit) break
 				from = tail.id
 			}
 		}
-		return { entries, next: null }
+		return { entries, last: true, cursor: this.sent }
 	}
 
 	/** Undefined when the store has no bulk read: the entry then asks for its own state. */
@@ -217,19 +193,6 @@ async function readRecords(
 		.filter((row) => after === null || row.id > after)
 		.sort((a, b) => (a.id < b.id ? -1 : 1))
 		.slice(0, limit)
-}
-
-/** The live records with these ids. */
-export async function readRecordsById(
-	store: ServerStore,
-	collection: string,
-	ids: string[],
-): Promise<MaterializedRecord[]> {
-	const anyOf = [{ id: ids }]
-	if (store.readCollectionPage) {
-		return store.readCollectionPage(collection, { limit: ids.length, anyOf })
-	}
-	return queryAll(store, collection, anyOf)
 }
 
 async function queryAll(
