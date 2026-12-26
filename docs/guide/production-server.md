@@ -345,8 +345,9 @@ A device's first download is the heaviest thing a runtime does. `fullDownloads` 
 `createSharedServer` limits how many run at once: `maxConcurrent` over the whole process (4) and
 `maxPerStore` for one runtime (2). The rest wait, and the runtimes take turns, so fifty new devices of
 one customer do not hold up another's. Only downloads of more than one page count, and ordinary sync
-never waits. A device that takes more than ten seconds to store a page gives its turn to the next one
-waiting and queues again. The option replaces any `syncOptions.fullDownloads` of a runtime.
+never waits. While others wait, a device keeps its turn for at most 30 seconds, or ten seconds for one
+page, and then queues again. A device that was in step before keeps receiving its other groups while it
+waits. The option replaces any `syncOptions.fullDownloads` of a runtime.
 
 ### What a failure reaches
 

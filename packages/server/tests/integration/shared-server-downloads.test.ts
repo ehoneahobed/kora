@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { anyone, defineSchema, member, t } from '@korajs/core'
+import type { SyncMessage } from '@korajs/sync'
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
 import {
 	type HostEntryConfig,
@@ -120,8 +121,12 @@ async function connect(port: number, id: string, node: string): Promise<WireClie
 	return client
 }
 
-const batches = (client: WireClient): number =>
-	client.received.filter((message) => message.type === 'operation-batch').length
+/** Whether it has records in it: the one that begins a download is empty and waits for no turn. */
+const holding = (message: SyncMessage): boolean =>
+	message.type === 'operation-batch' && message.operations.length > 0
+
+/** Batches with records in them. */
+const batches = (client: WireClient): number => client.received.filter(holding).length
 
 /** Acknowledge everything until the final batch. */
 async function finish(client: WireClient): Promise<void> {
@@ -144,14 +149,29 @@ async function finish(client: WireClient): Promise<void> {
 	}
 }
 
+/** Acknowledge the batch that begins the download, and nothing after it. */
+async function answerFirst(client: WireClient): Promise<void> {
+	const first = await client.next((message) => message.type === 'operation-batch')
+	if (first?.type !== 'operation-batch') throw new Error('closed before the first batch')
+	client.send({
+		type: 'acknowledgment',
+		messageId: 'ack-first',
+		acknowledgedMessageId: first.messageId,
+		lastSequenceNumber: 0,
+		deliverySequence: first.maxDeliverySequence ?? 0,
+	})
+}
+
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe('full downloads on a shared server', () => {
 	test('share one limit, and the next store gets its turn when one ends', async () => {
 		const port = await start(['red', 'blue'], { maxConcurrent: 1 })
 		const red = await connect(port, 'red', 'red-1')
-		await red.next((message) => message.type === 'operation-batch')
+		await answerFirst(red)
+		await red.next(holding)
 		const blue = await connect(port, 'blue', 'blue-1')
+		await answerFirst(blue)
 		await pause(150)
 		expect(batches(blue)).toBe(0)
 		await finish(red)
@@ -166,6 +186,8 @@ describe('full downloads on a shared server', () => {
 			await connect(port, 'red', 'red-2'),
 			await connect(port, 'red', 'red-3'),
 		]
+		// The first answer of each is to the empty batch, and asks for a turn.
+		for (const red of reds) await answerFirst(red)
 		await pause(150)
 		expect(reds.map(batches)).toEqual([1, 1, 0])
 		await finish(await connect(port, 'blue', 'blue-1'))
@@ -174,7 +196,8 @@ describe('full downloads on a shared server', () => {
 	test('a closed connection gives its turn back', async () => {
 		const port = await start(['red', 'blue'], { maxConcurrent: 1 })
 		const red = await connect(port, 'red', 'red-1')
-		await red.next((message) => message.type === 'operation-batch')
+		await answerFirst(red)
+		await red.next(holding)
 		const blue = await connect(port, 'blue', 'blue-1')
 		red.close()
 		await finish(blue)

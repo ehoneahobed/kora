@@ -5,8 +5,8 @@
 import { defineSchema, t } from '@korajs/core'
 import { afterAll, describe, expect, test } from 'vitest'
 import { KoraSyncServer } from '../../src/server/kora-sync-server'
+import { NamedRecords } from '../../src/session/placeholder'
 import { RescopePager } from '../../src/session/rescope-pager'
-import type { RescopeCursor } from '../../src/session/rescope-token'
 import type { MaterializedRecord, ServerStore } from '../../src/store/server-store'
 import { deliveryStoreKinds, removeDeliveryTempFiles } from '../fixtures/delivery-stores'
 import { dropTrackedPgSchemas } from '../fixtures/pg-test-schemas'
@@ -159,10 +159,9 @@ for (const kind of deliveryStoreKinds()) {
 					held: { items: { shop: 'z' } },
 					current: { items: {} },
 					collections: ['items', 'items', 'unknown'],
-					base: 0,
-					through: 0,
-					scopeOutside: () => null,
-					inView: () => true,
+					named: new NamedRecords(schema),
+					after: null,
+					stopped: () => false,
 					maxBytes: 250,
 					entryFor: async (_collection, row) =>
 						({
@@ -172,14 +171,15 @@ for (const kind of deliveryStoreKinds()) {
 						}) as never,
 				})
 				const seen: string[] = []
-				let cursor: RescopeCursor | null = null
-				do {
-					const page = await pager.page(cursor)
+				let last = false
+				while (!last) {
+					const page = await pager.page()
 					const ids = page.entries.map((entry) => entry.operation.recordId)
 					expect(ids.length).toBeLessThanOrEqual(ids.includes('B') ? 1 : 2)
 					seen.push(...ids)
-					cursor = page.next
-				} while (cursor)
+					if (ids.length > 0) expect(page.cursor?.recordId).toBe(ids[ids.length - 1])
+					last = page.last
+				}
 				expect(seen.sort()).toEqual(IDS.filter((id, i) => id !== 'b' && i % 3 !== 2).sort())
 				await close()
 			},

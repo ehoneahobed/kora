@@ -1802,12 +1802,15 @@ export class SyncEngine {
 			case 'syncing':
 				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'streaming':
-				// While the server has not confirmed the rules key, part of a full download is
-				// still to come: that is never `synced`.
+				// While the server has not confirmed the rules key, part of a full download is still
+				// to come, and nothing arrives past an operation that could not be stored: neither
+				// is ever `synced`.
 				return {
 					...base,
 					status:
-						pendingOperations > 0 || isProvisionalRulesKey(this.position.rulesKey)
+						pendingOperations > 0 ||
+						this.blockedFailure !== null ||
+						isProvisionalRulesKey(this.position.rulesKey)
 							? 'syncing'
 							: 'synced',
 				}

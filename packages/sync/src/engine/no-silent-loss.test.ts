@@ -487,6 +487,8 @@ describe('download: apply what was delivered, quarantine what was not (W4)', () 
 		server.send(deliveryBatch('page', [remote('parent')], 0, 0))
 		await flush()
 		expect(engine.getStatus().blockedFailure).not.toBeNull()
+		// Nothing arrives past it, so the device is not up to date.
+		expect(engine.getStatus().status).toBe('syncing')
 		server.send(deliveryBatch('b2', [remote('new-entry')], 0, 1))
 		await flush()
 		expect(persisted.watermark()).toBe(1)

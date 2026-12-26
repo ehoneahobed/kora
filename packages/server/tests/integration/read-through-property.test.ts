@@ -13,12 +13,13 @@
  * sequence of its newest operation.
  */
 import { fc } from '@fast-check/vitest'
-import { defineSchema, member, memberOfKey, owner, t } from '@korajs/core'
+import { type Operation, defineSchema, member, memberOfKey, owner, t } from '@korajs/core'
 import { recordMatchesCollectionScope } from '@korajs/core/internal'
 import type { SyncMessage } from '@korajs/sync'
 import { afterAll, describe, expect, test } from 'vitest'
 import { TokenAuthProvider } from '../../src/auth/token-auth'
 import type { ReadResponse } from '../../src/read/read-types'
+import { isParentPlaceholder } from '../../src/session/placeholder'
 import type { MemoryServerStore } from '../../src/store/memory-server-store'
 import {
 	type DeliveryStoreHandle,
@@ -314,6 +315,8 @@ function held(messages: SyncMessage[]): Map<string, HeldRecord> {
 		}
 		for (const r of b.retractions ?? []) records.delete(`${r.collection}/${r.recordId}`)
 		for (const op of b.operations) {
+			// A place for a record that another one names: a client keeps it hidden.
+			if (isParentPlaceholder(op as unknown as Operation)) continue
 			const key = `${op.collection}/${op.recordId}`
 			if (op.type === 'delete') {
 				records.delete(key)

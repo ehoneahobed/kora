@@ -1046,6 +1046,27 @@ describe('Store', () => {
 					expect(await visible('res')).toBe(false)
 				})
 
+				test('a scope entry at position 0 never shows the record', async () => {
+					// A server's placeholder for a record that another one names.
+					const place = (id: string): Operation => ({
+						...insert(id),
+						id: `scope-entry-parent-${id}`,
+						nodeId: 'kora:scope-entry',
+						sequenceNumber: 0,
+						data: {},
+						timestamp: { wallTime: 0, logical: 0, nodeId: 'kora:scope-entry' },
+					})
+					await local.applyRemoteOperation(insert('p0'), at(3))
+					await local.applyScopeRetraction('todos', 'p0', 5)
+					await local.applyRemoteOperation(place('p0'), at(0))
+					expect(await visible('p0')).toBe(false)
+					// Also where the marker comes from a server that gave no positions.
+					await local.applyRemoteOperation(insert('p1'), at(3))
+					await local.applyScopeRetraction('todos', 'p1')
+					await local.applyRemoteOperation(place('p1'), at(0))
+					expect(await visible('p1')).toBe(false)
+				})
+
 				test('without delivery positions, the earlier rule holds', async () => {
 					// A marker without a position (an older client's, or a relay): a new insert or
 					// a scope entry shows the record, an update or a duplicate does not.
