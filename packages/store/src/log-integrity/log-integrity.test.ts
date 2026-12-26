@@ -46,6 +46,8 @@ function row(overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	}
 }
 
+const SCOPE_ENTRY = { sequence_number: 0, node_id: 'kora:scope-entry', id: 'scope-entry-1' }
+
 async function insertRow(adapter: BetterSqlite3Adapter, values: Record<string, unknown>) {
 	const cols = Object.keys(values)
 	await adapter.execute(
@@ -76,6 +78,10 @@ describe('checkOperationRow', () => {
 		expect(checkOperationRow(row() as never).kind).toBe('ok')
 	})
 
+	test("a server's scope entry is ok", () => {
+		expect(checkOperationRow(row(SCOPE_ENTRY) as never).kind).toBe('ok')
+	})
+
 	test('a JSON timestamp is repairable', () => {
 		const verdict = checkOperationRow(row({ timestamp: ONCE }) as never)
 		expect(verdict).toMatchObject({
@@ -94,6 +100,11 @@ describe('checkOperationRow', () => {
 		[{ previous_data: '{' }, 'data-malformed'],
 		[{ type: 'upsert' }, 'type-invalid'],
 		[{ sequence_number: 0 }, 'sequence-invalid'],
+		// 0 is for what a server makes up under a node of its own, and for nothing like it.
+		[{ sequence_number: 0, node_id: 'kora:scope-entry' }, 'sequence-invalid'],
+		[{ sequence_number: 0, id: 'scope-entry-1' }, 'sequence-invalid'],
+		[{ ...SCOPE_ENTRY, type: 'update' }, 'sequence-invalid'],
+		[{ ...SCOPE_ENTRY, sequence_number: -1 }, 'sequence-invalid'],
 		[{ node_id: null }, 'identity-malformed'],
 	])('%o is quarantined as %s', (overrides, problem) => {
 		expect(checkOperationRow(row(overrides) as never)).toMatchObject({
@@ -151,6 +162,19 @@ describe('scanLogIntegrity', () => {
 		expect(again.quarantined).toHaveLength(1)
 		expect(again.clean).toBe(false)
 	})
+
+	test.each(['quick', 'full'] as const)(
+		"the %s scan leaves a server's scope entries alone, and no others with sequence 0",
+		async (mode) => {
+			adapter = await createTestAdapter()
+			await insertRow(adapter, row(SCOPE_ENTRY))
+			await insertRow(adapter, row({ id: 'scope-entry-2', sequence_number: 0 }))
+			const report = await scanLogIntegrity(adapter, minimalSchema, { mode, localNodeIds: [] })
+			expect(report.newlyQuarantined.map(({ operationId }) => operationId)).toEqual([
+				'scope-entry-2',
+			])
+		},
+	)
 
 	test('repair: false only reports', async () => {
 		adapter = await createTestAdapter()

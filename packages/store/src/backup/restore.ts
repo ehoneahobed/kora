@@ -159,6 +159,9 @@ export async function restoreReplace(
 	let recordsRestored = 0
 	const hasConflicts = await tableExists(adapter, SEQ_CONFLICTS_TABLE)
 	await adapter.transaction(async (tx) => {
+		// Rows go and come one by one, in no order of who names whom: what they name is checked
+		// when all of them are there.
+		await tx.execute('PRAGMA defer_foreign_keys = ON')
 		for (const collection of targets) {
 			await tx.execute(`DELETE FROM ${quoteIdent(`_kora_ops_${collection}`)}`)
 			await tx.execute(`DELETE FROM ${quoteIdent(collection)}`)

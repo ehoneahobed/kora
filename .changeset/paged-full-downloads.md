@@ -25,6 +25,8 @@ Faults of record delivery under access rules that are fixed with it:
 - A record that moved from a group the user had just joined to one they already had could be missing on their device.
 - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
 - A record that was deleted, and restored in another group, could show again on a device that lost that group during its download.
+- A backup of a device could not be restored (`BACKUP_OPERATION_INVALID`), and `verifyLogIntegrity()` moved healthy rows to the quarantine, once the server had sent the device anything to bring a record into view (after a grant, a move between groups, a first download).
+- Replacing a device's data with a backup failed with `FOREIGN KEY constraint failed` when a collection came before one it names in the schema.
 - A device's own unsent write to a group it left and joined again could disappear from that device.
 
 Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.

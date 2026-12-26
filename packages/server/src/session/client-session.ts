@@ -4482,42 +4482,69 @@ export class ClientSession {
 	/**
 	 * The turn for the next page: the one held, unless others wait and it lasted long enough.
 	 * With `alongside` the client gets what else is new before each page and while it waits.
+	 *
+	 * Every turn sends a page or goes to the next in line, however much is written meanwhile. The
+	 * stream before a page has an end that is fixed when it starts, a turn is given up when that
+	 * takes too long while others wait, and after that the next turn is waited for without the
+	 * stream, so that nothing stands between it and its page.
 	 */
 	private async nextDownloadTurn(
 		held: HeldTurn | null,
 		alongside: boolean,
 	): Promise<HeldTurn | null> {
-		let turn = held
+		const place: { turn: HeldTurn | null } = { turn: held }
+		this.giveWay(place, Date.now())
+		let stream = alongside
+		if (stream && place.turn !== null) {
+			await this.streamAlongside(place)
+			if (place.turn === null) stream = false
+		} else if (stream && this.downloadTurns === null) {
+			await this.streamAlongside(place)
+		}
+		while (place.turn === null && this.downloadTurns !== null && !this.isClosed()) {
+			let answered = false
+			const taken = this.downloadTurns.take(this.ended.signal).then((got) => {
+				answered = true
+				if (got) place.turn = { since: Date.now(), release: () => got.release() }
+			})
+			// What is new already counts as a wake-up, and so does what comes during a pass.
+			let woken: Promise<void> = Promise.resolve()
+			try {
+				while (!answered) {
+					await Promise.race(stream ? [taken, woken] : [taken])
+					if (!stream || answered) continue
+					woken = new Promise<void>((resolve) => {
+						this.wakeDownload = resolve
+					})
+					await this.streamAlongside(place)
+				}
+			} catch (error) {
+				void taken.then(() => place.turn?.release())
+				throw error
+			} finally {
+				this.wakeDownload = null
+			}
+			// Without a turn now: it came during a long pass and was given up again.
+			stream = false
+		}
+		return place.turn
+	}
+
+	/**
+	 * Let the next in line have the turn, if anyone waits, when it was held for long or its client
+	 * has kept it waiting since `waitingSince`.
+	 */
+	private giveWay(place: { turn: HeldTurn | null }, waitingSince: number): void {
+		const { turn } = place
+		if (turn === null || !this.downloadTurns?.contended()) return
+		const now = Date.now()
 		if (
-			turn !== null &&
-			Date.now() - turn.since > PAGE_TURN_MAX_MS &&
-			this.downloadTurns?.contended()
+			now - turn.since > PAGE_TURN_MAX_MS ||
+			now - Math.max(waitingSince, turn.since) > PAGE_TURN_STALL_MS
 		) {
 			turn.release()
-			turn = null
+			place.turn = null
 		}
-		if (alongside) await this.streamAlongside()
-		if (turn !== null || this.downloadTurns === null || this.isClosed()) return turn
-		let given: DownloadTurn | null | undefined
-		const taken = this.downloadTurns.take(this.ended.signal).then((got) => {
-			given = got
-		})
-		try {
-			while (given === undefined) {
-				const woken = new Promise<void>((resolve) => {
-					this.wakeDownload = resolve
-				})
-				await Promise.race(alongside ? [taken, woken] : [taken])
-				if (alongside && given === undefined) await this.streamAlongside()
-			}
-		} catch (error) {
-			void taken.then(() => given?.release())
-			throw error
-		} finally {
-			this.wakeDownload = null
-		}
-		const got = given
-		return got === null ? null : { since: Date.now(), release: () => got.release() }
 	}
 
 	/**
@@ -4527,20 +4554,35 @@ export class ClientSession {
 	 * It is safe between two pages. A page speaks of the records themselves, as they are when it
 	 * is read, and not of a point in the stream; so it does not matter where between them the
 	 * client's watermark moves. What the stream tells of a record whose page is still to come is
-	 * merged with it like any other write. Each page starts where the client stands, so all of
-	 * the stream is acknowledged before the next one.
+	 * merged with it like any other write. Each page starts where the client stands, so what
+	 * was sent of the stream is acknowledged before the next one.
+	 *
+	 * It goes as far as the log went when it started, and no further: on a server that is written
+	 * to all the time, by anyone, there is always more, and the page would never get its turn.
 	 */
-	private async streamAlongside(): Promise<void> {
+	private async streamAlongside(place: { turn: HeldTurn | null }): Promise<void> {
+		const startedAt = Date.now()
+		const watch = setInterval(() => this.giveWay(place, startedAt), 250)
+		watch.unref?.()
+		try {
+			await this.streamAsFarAs(await this.store.getMaxDeliverySequence())
+		} finally {
+			clearInterval(watch)
+		}
+	}
+
+	/** Send the stream up to `end`, and wait until the client stored it. */
+	private async streamAsFarAs(end: number): Promise<void> {
 		while (!this.isClosed() && this.transport.isConnected()) {
 			const caughtUp =
-				this.lastSentDeliverySeq >= (await this.store.getMaxDeliverySequence()) ||
+				this.lastSentDeliverySeq >= end ||
 				(this.streamWaitsAt !== null && this.lastSentDeliverySeq >= this.streamWaitsAt - 1)
 			if (caughtUp && this.lastAckedDeliverySeq >= this.lastSentDeliverySeq) return
 			const before = this.lastSentDeliverySeq
 			let lost = false
 			try {
 				if (!caughtUp) {
-					await this.streamDelivery(before, false, false, true)
+					await this.streamDelivery(before, false, false, end)
 					this.namedRecordsUpTo = this.lastSentDeliverySeq
 				}
 				lost = !(await this.streamAcknowledged())
@@ -4654,7 +4696,7 @@ export class ClientSession {
 		progress: RescopeProgress,
 		held: HeldTurn | null,
 	): Promise<HeldTurn | null> {
-		let turn = held
+		const place = { turn: held }
 		let answered = false
 		let answer = (): void => {}
 		const acked = new Promise<void>((resolve) => {
@@ -4687,14 +4729,7 @@ export class ClientSession {
 			clearTimeout(timer)
 			if (answered || this.isClosed()) break
 			const now = Date.now()
-			if (
-				turn !== null &&
-				(now - startedAt > PAGE_TURN_STALL_MS || now - turn.since > PAGE_TURN_MAX_MS) &&
-				this.downloadTurns?.contended()
-			) {
-				turn.release()
-				turn = null
-			}
+			this.giveWay(place, startedAt)
 			// Still on its way out of a slow socket: not lost.
 			if (this.transportBufferedAmount() > 0) sentAt = now
 			if (now - sentAt < resendAfterMs || message === null) continue
@@ -4719,7 +4754,7 @@ export class ClientSession {
 		this.pageInFlight = null
 		this.ended.signal.removeEventListener('abort', answer)
 		if (!this.isClosed()) this.clientAccessRulesKey = progressKey
-		return turn
+		return place.turn
 	}
 
 	/**
@@ -6079,14 +6114,15 @@ export class ClientSession {
 	 * @param finalizeWhenEmpty - Send an empty final batch even when nothing new was
 	 *   scanned (the handshake stream, so the client completes initial sync)
 	 * @param rescopeAtBase - Bring the client in line with its access rules first
-	 * @param besideDownload - A full download is going on ({@link streamAlongside}): no batch is
-	 *   marked final, and a unit that needs pages of its own waits
+	 * @param besideDownloadTo - A full download is going on ({@link streamAlongside}): the stream
+	 *   ends soon after this sequence, no batch is marked final, and a unit that needs pages of its
+	 *   own waits
 	 */
 	private async streamDelivery(
 		fromDeliverySeq: number,
 		finalizeWhenEmpty: boolean,
 		rescopeAtBase = finalizeWhenEmpty,
-		besideDownload = false,
+		besideDownloadTo: number | null = null,
 	): Promise<{ sentOperations: number; maxScanned: number }> {
 		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) this.deviceRecords().forget()
 		// Until this pass ends well, nobody knows how much of it the client got.
@@ -6190,7 +6226,14 @@ export class ClientSession {
 			// Every operation at or below `max` is committed (sequences follow commit order), so
 			// the newest one there is fixed: the client's proof of which log it is in step with.
 			const anchor = this.store.getDeliveryAnchor ? await this.store.getDeliveryAnchor(max) : null
-			this.sendDeliveryBatch(slice, base, max, batchIndex, isFinal && !besideDownload, anchor)
+			this.sendDeliveryBatch(
+				slice,
+				base,
+				max,
+				batchIndex,
+				isFinal && besideDownloadTo === null,
+				anchor,
+			)
 			batchIndex += 1
 			base = max
 			sentOperations += slice.filter(
@@ -6322,7 +6365,7 @@ export class ClientSession {
 			// maxScanned counts every operation scanned, including excluded (own or
 			// out-of-scope) ones, so the final max advances the watermark past them.
 			maxScanned = scanCursor
-			if (exhausted) break
+			if (exhausted || (besideDownloadTo !== null && scanCursor >= besideDownloadTo)) break
 		}
 		if (!live()) return { sentOperations, maxScanned }
 		if (run.pagedUnitAt !== undefined) {
@@ -6330,7 +6373,7 @@ export class ClientSession {
 			if (pending.length > 0 || base < run.pagedUnitAt - 1) {
 				await send(pending, false, run.pagedUnitAt - 1)
 			}
-			if (besideDownload) this.streamWaitsAt = run.pagedUnitAt
+			if (besideDownloadTo !== null) this.streamWaitsAt = run.pagedUnitAt
 			else await this.endForPagedUnit()
 			return { sentOperations, maxScanned }
 		}

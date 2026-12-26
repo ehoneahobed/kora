@@ -238,6 +238,7 @@ export class World {
 			deliveryBatchBytes: number
 			batchSize: number
 			deliveryPollIntervalMs?: number
+			fullDownloads?: { maxConcurrent: number }
 		},
 		readonly related: boolean,
 		private readonly file: FileStore | null = null,
@@ -353,6 +354,10 @@ export class Device {
 	readonly received: Extract<SyncMessage, { type: 'operation-batch' }>[] = []
 	/** Batches that reach it on a connection; the rest are lost on the way. */
 	hears = Number.POSITIVE_INFINITY
+	/** Batches lost on the way, whichever it says. */
+	loses: (message: Extract<SyncMessage, { type: 'operation-batch' }>) => boolean = () => false
+	/** How long a message takes to reach it, in milliseconds. */
+	delay = 0
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -410,9 +415,12 @@ export class Device {
 				void client.disconnect()
 				return
 			}
-			if (message.type === 'operation-batch' && batches >= this.hears) return
+			if (message.type === 'operation-batch' && (batches >= this.hears || this.loses(message))) {
+				return
+			}
 			this.inspect(message)
-			deliver(message)
+			if (this.delay > 0) setTimeout(() => deliver(message), this.delay)
+			else deliver(message)
 			if (message.type === 'operation-batch' && ++batches >= cutAfter) {
 				setImmediate(() => void client.disconnect())
 			}

@@ -124,6 +124,7 @@ import {
 } from '../seed/seed-store'
 import { SequenceManager } from '../sequences/sequence-manager'
 import {
+	SCOPE_ENTRY_NODE_ID,
 	deserializeOperationWithCollection,
 	deserializeRecord,
 	serializeOperation,
@@ -6192,9 +6193,6 @@ async function scopeVisibilityAfter(
 	])
 	return 'shown'
 }
-
-/** Node of server-synthesized scope-entry inserts (RT-19). */
-const SCOPE_ENTRY_NODE_ID = 'kora:scope-entry'
 
 /** Whether `op` is a server scope entry: the insert that brings a record into view. */
 function isScopeEntryOperation(op: Operation): boolean {

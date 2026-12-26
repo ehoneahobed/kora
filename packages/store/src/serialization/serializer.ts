@@ -1,7 +1,19 @@
-import { HybridLogicalClock, decodeStoredText, encodeStoredText } from '@korajs/core'
+import {
+	HybridLogicalClock,
+	createFoldState,
+	decodeStoredText,
+	encodeStoredText,
+} from '@korajs/core'
 import type { FieldDescriptor, HLCTimestamp, Operation } from '@korajs/core'
 import type { CollectionRecord, OperationRow, RawCollectionRow } from '../types'
 import { decodeRichtext, encodeRichtext } from './richtext-serializer'
+
+/**
+ * What the server makes up to bring a record into view, or to keep a place for one that another
+ * record names: inserts of a node of its own. No device writes under that node.
+ */
+export const SCOPE_ENTRY_NODE_ID = 'kora:scope-entry'
+export const SCOPE_ENTRY_ID_PREFIX = 'scope-entry-'
 
 /**
  * Serialize a JS record to SQL-compatible values for INSERT/UPDATE.
@@ -219,7 +231,30 @@ export function deserializeOperationWithCollection(
 	collection: string,
 ): Operation {
 	const op = deserializeOperation(row)
+	if (op.nodeId === SCOPE_ENTRY_NODE_ID && op.id.startsWith(PLACEHOLDER_ID_PREFIX)) {
+		return { ...op, collection, foldState: placeholderState(collection, op.recordId) }
+	}
 	return { ...op, collection }
+}
+
+const PLACEHOLDER_ID_PREFIX = `${SCOPE_ENTRY_ID_PREFIX}parent-`
+
+/**
+ * The state a server's placeholder brought (an insert that only keeps a place for a record
+ * another one names): "existed, never written, so not live". The log does not keep the state of an
+ * operation, and without it the insert would read as an empty record: one that shows as soon as
+ * the record is folded from the log again.
+ */
+function placeholderState(collection: string, recordId: string): string {
+	const at = (wallTime: number) => ({
+		t: HybridLogicalClock.serialize({ wallTime, logical: 0, nodeId: 'kora' }),
+		o: '',
+	})
+	return JSON.stringify({
+		...createFoldState(collection, recordId),
+		cr: at(999_999_999_999_999),
+		u: at(0),
+	})
 }
 
 /**

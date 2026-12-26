@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
 	HybridLogicalClock,
+	createFoldState,
 	createOperation,
 	createVersionVector,
 	defineSchema,
@@ -138,6 +139,44 @@ describe('RT-63: a schema change of a field fold kind', () => {
 		expect(await b.applyRemoteOperation(inc)).toBe('applied')
 		await b.collection('items').update(String(item.id), { score: 6 })
 		expect(await b.collection('items').findById(String(item.id))).toMatchObject({ score: 6 })
+	})
+
+	test("a server's placeholder stays a place for a record, and leaves no trace in the real one", async () => {
+		const path = join(dir, 'rt63-placeholder.db')
+		const a = await open(v1, path)
+		const place = (recordId: string): Operation => ({
+			id: `scope-entry-parent-${recordId}`,
+			nodeId: 'kora:scope-entry',
+			type: 'insert',
+			collection: 'items',
+			recordId,
+			data: {},
+			previousData: null,
+			timestamp: { wallTime: 0, logical: 0, nodeId: 'kora:scope-entry' },
+			sequenceNumber: 0,
+			causalDeps: [],
+			schemaVersion: 1,
+			fieldVersions: {},
+			foldState: serializeFoldState({
+				...createFoldState('items', recordId),
+				cr: { t: '999999999999999:00000:kora', o: '' },
+				u: { t: '000000000000000:00000:kora', o: '' },
+			}),
+		})
+		await a.applyRemoteOperation(place('missing'))
+		await a.applyRemoteOperation(place('came'))
+		await a.applyRemoteOperation(
+			await remote('peer', T0, 'insert', { title: 'x', score: 1 }, null, { recordId: 'came' }),
+		)
+		const before = await a.collection('items').findById('came')
+		expect(await a.collection('items').findById('missing')).toBeNull()
+		await a.close()
+		stores.splice(0)
+
+		const b = await open(v2, path)
+		expect(await b.collection('items').findById('missing')).toBeNull()
+		expect(await b.collection('items').findById('came')).toEqual(before)
+		expect(before).toMatchObject({ title: 'x', createdAt: T0 })
 	})
 
 	test('a stale stored state is re-folded on the write path (no FoldStateError)', async () => {

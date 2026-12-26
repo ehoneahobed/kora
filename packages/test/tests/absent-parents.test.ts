@@ -8,7 +8,15 @@
  * the stream. `KORA_CONVERGENCE_CLIENT` runs it with the devices of a released version.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { Device, type Row, World, clientPackages, openStore, until } from './fixtures/paged-world'
+import {
+	CLIENT_FROM,
+	Device,
+	type Row,
+	World,
+	clientPackages,
+	openStore,
+	until,
+} from './fixtures/paged-world'
 
 const PAGED = 1_500
 const SMALL = 1024 * 1024
@@ -274,27 +282,89 @@ describe('a place kept for a record', () => {
 	}, 30_000)
 })
 
-test('a record deleted in one group and restored in another goes with the second', async () => {
-	await setup(PAGED)
-	await fill()
+for (const summaries of ['known', 'unknown']) {
+	test(`a record deleted in one group and restored in another goes with the second (its history ${summaries})`, async () => {
+		const { store } = await setup(PAGED)
+		// Without a summary of who saw the record, the delete is judged by its own values.
+		if (summaries === 'unknown') store.getRecordLiveViews = undefined
+		await fill()
+		await grant('d1')
+		await grant('d2')
+		await write('insert', 'comments/a', comment())
+		await write('delete', 'comments/a')
+		await write('update', 'comments/a', { body: 'restored', documentId: 'd2' })
+		const device = await newDevice()
+		// Its page shows it as it is now, while the device has yet to hear of the delete.
+		device.hears = 4
+		await device.connect()
+		await vi.waitFor(async () =>
+			expect((await device.rows('comments')).map(({ id }) => id)).toContain('a'),
+		)
+		await device.disconnect()
+		device.hears = Number.POSITIVE_INFINITY
+		await revoke('d2')
+		await expectAll(device)
+		expect((await device.rows('comments')).map(({ id }) => id)).not.toContain('a')
+	}, 30_000)
+}
+
+test('a lost batch is sent again with the places it kept', async () => {
+	await setup(SMALL)
 	await grant('d1')
-	await grant('d2')
-	await write('insert', 'comments/a', comment())
-	await write('delete', 'comments/a')
-	await write('update', 'comments/a', { body: 'restored', documentId: 'd2' })
 	const device = await newDevice()
-	// Its page shows it as it is now, while the device has yet to hear of the delete.
-	device.hears = 4
-	await device.connect()
-	await vi.waitFor(async () =>
-		expect((await device.rows('comments')).map(({ id }) => id)).toContain('a'),
-	)
-	await device.disconnect()
-	device.hears = Number.POSITIVE_INFINITY
-	await revoke('d2')
 	await expectAll(device)
-	expect((await device.rows('comments')).map(({ id }) => id)).not.toContain('a')
-}, 30_000)
+	let lost = 0
+	device.loses = ({ operations }) => operations.length > 0 && ++lost === 1
+	await write('insert', 'comments/c10', comment({ replyTo: 'nowhere' }))
+	await vi.waitFor(
+		async () => expect((await device.rows('comments')).map(({ id }) => id)).toEqual(['c10']),
+		{ timeout: 20_000 },
+	)
+	expect(lost).toBeGreaterThan(1)
+	await expectAll(device)
+}, 40_000)
+
+// Released clients refuse any backup that holds something the server made up.
+describe.skipIf(CLIENT_FROM !== undefined)('what a device keeps of it', () => {
+	/** A device with a record that names a missing one, and a page's worth of others. */
+	async function filled(names: Record<string, string>): Promise<Device> {
+		await setup(PAGED)
+		await write('insert', 'comments/c10', comment(names))
+		await write('insert', 'comments/c10b', comment({ replyTo: 'c29' }))
+		await fill()
+		await grant('d1')
+		const device = await newDevice()
+		await expectAll(device)
+		return device
+	}
+	const shown = async (device: Device) => ({
+		comments: (await device.rows('comments')).map(({ id }) => id).sort(),
+		labels: await device.rows('labels'),
+	})
+
+	for (const names of [{}, { labelId: 'gone' }, { replyTo: 'gone' }]) {
+		test(`a backup is restored as it was: ${JSON.stringify(names)}`, async () => {
+			const device = await filled(names)
+			const backup = await device.store.exportBackup()
+			const other = await newDevice()
+			expect(await other.store.importBackup(backup)).toMatchObject({ success: true })
+			expect(await shown(other)).toEqual(await shown(device))
+			// Again, onto a device that holds all of it, and then it goes on.
+			expect(await other.store.importBackup(backup)).toMatchObject({ success: true })
+			expect(await shown(other)).toEqual(await shown(device))
+			await write('update', 'comments/c10', { body: 'edited' })
+			await expectAll(other)
+		}, 30_000)
+	}
+
+	test('the check of the log finds nothing wrong', async () => {
+		const device = await filled({ labelId: 'gone', replyTo: 'gone' })
+		const before = await shown(device)
+		expect(await device.store.verifyLogIntegrity()).toMatchObject({ clean: true, quarantined: [] })
+		expect(await shown(device)).toEqual(before)
+		await expectAll(device)
+	}, 30_000)
+})
 
 test('access rules taken away half way: the device gets everything and says so', async () => {
 	const made = await setup(PAGED)

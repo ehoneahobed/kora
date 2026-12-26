@@ -612,6 +612,44 @@ describe('a download whose records name each other', () => {
 		await made.close()
 	}, 60_000)
 
+	test('the same, with a group it had all along, and rules that did not change', async () => {
+		const file = new FileStore()
+		const made = new World(
+			await clientPackages(),
+			file.open(),
+			{ deliveryBatchBytes: 1024 * 1024, batchSize: 5 },
+			true,
+			file,
+		)
+		await made.store.setSchema(made.schema)
+		const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+			made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+		const membership = { userId: 'bob', group: ['documents', 'd1'] as ['documents', string] }
+		await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+		await insert('comments', 'c1', comment())
+		await made.server.access.grant({ ...membership, role: 'view' })
+		const device = new Device(made, 'bob', 'bob')
+		await device.open()
+		made.devices.push(device)
+		await device.catchUp()
+		expect(await ids(device)).toEqual(['c1'])
+		const place = device.watermark
+		await device.disconnect()
+		for (let i = 0; i < 20; i++) await insert('labels', `l${i}`, { name: 'later' })
+		await made.stopAnd('keepCopy')
+		await made.server.access.revoke(membership)
+		// It is told that he left, and gets part of what came before that.
+		device.hears = 1
+		await device.connect()
+		await until(() => device.watermark > place, 'the first batch to be stored')
+		expect(await ids(device)).toEqual([])
+		await made.stopAnd('putBack')
+		device.hears = Number.POSITIVE_INFINITY
+		await device.catchUp()
+		expect(await ids(device)).toEqual(['c1'])
+		await made.close()
+	}, 60_000)
+
 	// Released clients save the proof of which log they follow after the batch, not with it.
 	test.skipIf(CLIENT_FROM !== undefined)(
 		'a server put back from before a removal, and an app that died right after storing it',
