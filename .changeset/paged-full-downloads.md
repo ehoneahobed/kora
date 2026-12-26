@@ -29,6 +29,7 @@ Faults of record delivery under access rules that are fixed with it:
 - Replacing a device's data with a backup failed with `FOREIGN KEY constraint failed` when a collection came before one it names in the schema.
 - A record written on a device in the very moment it applied a change of its user's groups could be hidden on that device for good, while the server and every other device had it. An edit made in the moment its record left the view was refused instead of sent. An updated client prevents both; an updated server also brings the hidden record back on released clients.
 - A record deleted on a device that had just lost its group came back into view there once the server refused the delete, and stayed. This one needs the updated client.
+- A device whose line dropped while it applied a change of the read rules missed records for good when the server went back to the earlier rules (a deploy undone, a backup restored) before it connected again. This one needs the updated client.
 - A record a device had made itself could stay on it after its user lost the group.
 - A device's own unsent write to a group it left and joined again could disappear from that device.
 

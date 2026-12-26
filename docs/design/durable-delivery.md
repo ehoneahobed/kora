@@ -225,6 +225,11 @@ one batch is held to the same.
   group joined since that download was planned: the history gate hides the retractions that would
   otherwise remove it. The device's own writes to such a group that were still unsent are sent back to
   it as entries once the server has them.
+- **A narrowing withdraws the old key first.** The new key is saved after its batch. A device cut off in
+  between would name the old key with part of its view hidden. If the server was back at the old rules or
+  memberships by then, it would send nothing. So the client stores `kora:partial:restart` before the batch
+  narrows anything, and a device cut off there is re-scoped in full. A narrowing in the middle of the
+  stream has no key; the old one is withheld the same way and put back with the batch's commit.
 - **Own writes while the view narrows.** A narrowing spares the records with unsent writes. Which these
   are is asked inside the transaction that hides, and includes writes that are committed but not yet
   announced: anything asked before is out of date by then, and a device is not sent its own writes, so

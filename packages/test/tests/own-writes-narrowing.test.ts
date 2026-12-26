@@ -312,6 +312,42 @@ test.skipIf(CLIENT_FROM !== undefined)(
 	40_000,
 )
 
+test.skipIf(CLIENT_FROM !== undefined).each([
+	['pages', 1_500],
+	['one batch', 1024 * 1024],
+])(
+	'rules that change and change back, with the line cut while the view narrows, hide nothing for good (%s)',
+	async (_name, deliveryBatchBytes) => {
+		const device = await setup(deliveryBatchBytes)
+		await device.catchUp()
+		await narrowedTo(device, 'd1')
+		// Now he may read no comments: they are hidden, and there the line is cut.
+		await world?.restart('edit')
+		const store = device.store as unknown as Record<
+			string,
+			(...args: unknown[]) => Promise<unknown>
+		>
+		const narrow = store.applyCollectionNarrowing as (...args: unknown[]) => Promise<unknown>
+		let cut: Promise<void> | null = null
+		store.applyCollectionNarrowing = async (...args) => {
+			const hidden = await narrow.apply(device.store, args)
+			if (cut === null && args[0] === 'comments') {
+				cut = device.disconnect()
+				await new Promise((resolve) => setTimeout(resolve, 100))
+			}
+			return hidden
+		}
+		await device.connect()
+		await vi.waitFor(() => expect(cut).not.toBeNull(), 10_000)
+		await cut
+		expect(await device.rows('comments')).toEqual([])
+		await world?.restart('view')
+		await device.catchUp()
+		await narrowedTo(device, 'd1')
+	},
+	40_000,
+)
+
 describe('a record the device made, in a group its user has lost since', () => {
 	const documentsOf = async (device: Device): Promise<Set<unknown>> =>
 		new Set((await device.rows('comments')).map(({ documentId }) => documentId))

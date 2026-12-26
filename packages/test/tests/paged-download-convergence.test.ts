@@ -69,6 +69,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		/** Between taking the copy and putting it back: what is written now, the server forgets. */
 		let copied = false
 		const lost = new Set<string>()
+		let rulesChanged = false
 		const text = (): string => `${++made}-${'x'.repeat(int(300))}`
 		const apply = async (
 			type: 'insert' | 'update' | 'delete',
@@ -272,6 +273,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			} else if (dice < 0.88) {
 				const role = next() < 0.5 ? 'view' : 'edit'
 				log.push(`server restarts, comments need ${role}`)
+				rulesChanged = true
 				await world.restart(role)
 			} else if (dice < 0.9) {
 				log.push('server restarts')
@@ -299,8 +301,16 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			}
 			if (i === putBackAt) {
 				log.push('the server is put back from the copy')
+				for (const device of world.devices) await device.disconnect()
+				const before = await world.store.getOperationsAfterDelivery(0, 1_000_000)
 				await world.stopAnd('putBack')
 				copied = false
+				// Also what was written before the copy and reached the server after it.
+				const after = await world.store.getOperationsAfterDelivery(0, 1_000_000)
+				const kept = new Set(after.map(({ operation }) => operation.id))
+				for (const { operation } of before) {
+					if (!kept.has(operation.id)) lost.add(`${operation.collection}/${operation.recordId}`)
+				}
 				// Nor does it know what devices wrote after the copy. They send it again, and it
 				// may refuse it by now; that it is not lost for its writer is checked below.
 				for (const { collection, id } of own) {
@@ -317,19 +327,39 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				}
 			}
 			for (const device of world.devices) {
-				const key = await device.store.loadAccessRulesKey()
-				if (device.status === 'synced' && key?.startsWith('kora:partial:') && !CLIENT_FROM) {
-					world.faults.push(`${device.name} said synced with key ${key.slice(0, 20)}`)
+				const partial = async (): Promise<string | null> => {
+					const key = await device.store.loadAccessRulesKey()
+					return device.status === 'synced' && key?.startsWith('kora:partial:') ? key : null
 				}
+				// While it hides records a connected device withholds its key: for a moment only.
+				let key = CLIENT_FROM ? null : await partial()
+				for (
+					const by = Date.now() + 1_000;
+					key !== null && Date.now() < by;
+					key = await partial()
+				) {
+					await new Promise((resolve) => setTimeout(resolve, 5))
+				}
+				if (key !== null) world.faults.push(`${device.name} said synced with key ${key}`)
 			}
 		}
 
 		// Everyone comes back and stays.
 		await Promise.all(world.devices.map((device) => device.catchUp()))
+		/** After a change of rules: the comments in documents `user` is in, readable now or not. */
+		const inItsGroup = async (user: string): Promise<Set<string>> => {
+			if (!rulesChanged) return new Set()
+			const shown = new Set((await world.readable(user)).documents?.map((row) => row.id))
+			const comments = await world.rows('comments')
+			return new Set(
+				comments.filter((row) => shown.has(String(row.documentId))).map(({ id }) => id),
+			)
+		}
 		const settled = async (): Promise<string[]> => {
 			const wrong: string[] = []
 			for (const device of world.devices) {
 				const may = await world.readable(device.user)
+				const mayStay = await inItsGroup(device.user)
 				for (const [collection, rows] of Object.entries(may)) {
 					const expected = comparable(rows)
 					const got = comparable(await device.rows(collection))
@@ -338,10 +368,13 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 						lost.has(`${collection}/${row.slice(0, row.indexOf(' '))}`)
 					const missing = expected.filter((row) => !got.includes(row) && !forgotten(row))
 					// A record the device made itself in a place it may write to but not read from
-					// is its own data, and stays.
+					// is its own data, and stays. So may one it could read under earlier rules only: the
+					// server judges by the rules of today, and its user is still in the group.
 					const mine = own
 						.filter(
-							(made) => made.device === device && !wasReadable.has(`${device.user}/${made.id}`),
+							(made) =>
+								made.device === device &&
+								(!wasReadable.has(`${device.user}/${made.id}`) || mayStay.has(made.id)),
 						)
 						.map((made) => made.id)
 					const extra = got.filter(
@@ -367,8 +400,14 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			wrong = await settled()
 		}
 		for (const { device, collection, id } of own) {
-			const operations = await world.store.getRecordOperations(collection, id)
-			if (operations.length === 0 && device.refused.size === 0) {
+			const gotIt = async (): Promise<boolean> =>
+				device.refused.size > 0 ||
+				(await world.store.getRecordOperations(collection, id)).length > 0
+			// One made during the last batch is still on its way.
+			for (const by = Date.now() + 5_000; !(await gotIt()) && Date.now() < by; ) {
+				await new Promise((resolve) => setTimeout(resolve, 20))
+			}
+			if (!(await gotIt())) {
 				wrong.push(`${device.name} lost its own ${collection}/${id}`)
 			}
 		}
@@ -379,9 +418,12 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		// The same as the device that was there all along, whatever either was told on the way.
 		for (const reference of present) {
 			for (const device of comeAndGo.filter(({ user }) => user === reference.user)) {
+				const mayStay = await inItsGroup(device.user)
 				for (const collection of ['documents', 'comments', 'drafts', 'labels', 'kinds']) {
 					const mine = new Set(
-						own.filter(({ id }) => !wasReadable.has(`${device.user}/${id}`)).map(({ id }) => id),
+						own
+							.filter(({ id }) => !wasReadable.has(`${device.user}/${id}`) || mayStay.has(id))
+							.map(({ id }) => id),
 					)
 					const held = async (from: Device): Promise<string[]> =>
 						comparable(await from.rows(collection)).filter((row) => {
@@ -712,6 +754,58 @@ describe('a download whose records name each other', () => {
 		expect(await ids(device)).toEqual(['c1'])
 		await made.close()
 	}, 60_000)
+
+	// Released clients keep the old rules key while they hide.
+	test.skipIf(CLIENT_FROM !== undefined)(
+		'a server put back from before a removal, and a line cut while a connected device hides',
+		async () => {
+			const file = new FileStore()
+			const made = new World(
+				await clientPackages(),
+				file.open(),
+				{ deliveryBatchBytes: 1024 * 1024, batchSize: 50 },
+				true,
+				file,
+			)
+			await made.store.setSchema(made.schema)
+			const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+				made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+			const membership = { userId: 'bob', group: ['documents', 'd1'] as ['documents', string] }
+			await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+			await insert('comments', 'c1', comment())
+			await made.server.access.grant({ ...membership, role: 'view' })
+			const device = new Device(made, 'bob', 'bob')
+			await device.open()
+			made.devices.push(device)
+			await device.catchUp()
+			await made.stopAnd('keepCopy')
+			await device.catchUp()
+			expect(await ids(device)).toEqual(['c1'])
+			const store = device.store as unknown as Record<
+				string,
+				(...args: unknown[]) => Promise<unknown>
+			>
+			const narrow = store.applyCollectionNarrowing as (...args: unknown[]) => Promise<unknown>
+			let cut: Promise<void> | null = null
+			store.applyCollectionNarrowing = async (...args) => {
+				const hidden = await narrow.apply(device.store, args)
+				if (cut === null && args[0] === 'comments') {
+					cut = device.disconnect()
+					await new Promise((resolve) => setTimeout(resolve, 100))
+				}
+				return hidden
+			}
+			await made.server.access.revoke(membership)
+			await until(() => cut !== null, 'the comments to be hidden')
+			await cut
+			expect(await ids(device)).toEqual([])
+			await made.stopAnd('putBack')
+			await device.catchUp()
+			expect(await ids(device)).toEqual(['c1'])
+			await made.close()
+		},
+		60_000,
+	)
 
 	// Released clients save the proof of which log they follow after the batch, not with it.
 	test.skipIf(CLIENT_FROM !== undefined)(

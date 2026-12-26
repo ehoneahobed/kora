@@ -36,7 +36,7 @@ const batch = (
 	id: string,
 	base: number,
 	max: number,
-	accessRulesKey: string,
+	accessRulesKey: string | undefined,
 	extra: Partial<OperationBatchMessage> = {},
 ): OperationBatchMessage => ({
 	type: 'operation-batch',
@@ -139,6 +139,31 @@ describe('a full download in pages', () => {
 			'key kora:partial:page:2',
 		])
 		expect(state.key).toBe('kora:partial:page:2')
+	})
+
+	test.each([
+		['a finished one by another finished one', REAL_KEY, 'b'.repeat(32)],
+		['the place in one download by another download', 'kora:partial:page:1', 'kora:partial:page:9'],
+	])('withdraws the old key before a batch narrows the view: %s', async (_name, before, after) => {
+		const { server, events, state } = await start(before)
+		server.send(batch('n1', 0, 0, after, { accessNarrowing: { todos: null } }))
+		await settle()
+		expect(events).toEqual([`key ${RESTART_RULES_KEY}`, 'narrow todos', 'apply n1', `key ${after}`])
+		expect(state.key).toBe(after)
+	})
+
+	test('withholds the key while a batch without one narrows the view', async () => {
+		const { engine, server, events, state } = await start(REAL_KEY)
+		server.send(batch('n1', 0, 1, undefined, { accessNarrowing: { todos: null }, isFinal: true }))
+		await settle()
+		expect(events).toEqual([
+			`key ${RESTART_RULES_KEY}`,
+			'narrow todos',
+			'apply n1',
+			`key ${REAL_KEY}`,
+		])
+		expect(state.key).toBe(REAL_KEY)
+		expect(engine.getStatus()).toMatchObject({ status: 'synced', initialSync: { complete: true } })
 	})
 
 	test('acknowledges each page without moving the watermark', async () => {
