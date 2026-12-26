@@ -61,6 +61,8 @@ export class DeviceTime implements TimeSource {
 	private known = false
 	/** Whether it was measured since the store opened. */
 	private measured = false
+	/** The run the last measurement began: only its times are right as they are written. */
+	private measuredRun: string | null = null
 	/** The time minus the monotonic clock; null until the first reading. */
 	private base: number | null = null
 	/** True once the times of this run need no correction any more: they are not recorded. */
@@ -135,6 +137,7 @@ export class DeviceTime implements TimeSource {
 		if (this.settled && Math.abs(shift) <= CLOCK_NOISE_MS) return
 		if (!this.settled) this.shifts.set(this.run, (this.shifts.get(this.run) ?? 0) + shift)
 		this.beginRun()
+		this.measuredRun = this.run
 	}
 
 	/** The server's time when this device last reached it before now, if it is known. */
@@ -168,13 +171,15 @@ export class DeviceTime implements TimeSource {
 	 * Everything written so far was brought to the measured time.
 	 *
 	 * @param contactAt - The server's time it was measured by
-	 * @param run - {@link pendingRun} when that began: a run that began since is not settled
+	 * @param run - {@link pendingRun} when that began. A run that began since is not settled,
+	 *   nor one that began since the measurement: the clock leapt, and nothing says how wrong
+	 *   it is now
 	 */
 	settle(contactAt: number, run: string | null): void {
 		this.contactAt = contactAt
 		this.shifts.clear()
 		this.errorSaved = true
-		this.settled = run === null || run === this.run
+		this.settled = this.run === this.measuredRun && (run === null || run === this.run)
 	}
 
 	/**

@@ -125,6 +125,35 @@ describe('the time of changes made before the server could be asked', () => {
 		expect(await log()).toEqual(before)
 	})
 
+	test('the clock leaps between the measurement and the correction', async () => {
+		// The measurement does not cover what follows: its times are still recorded.
+		await sale(0)
+		store.setClockReferenceOffset(now - Date.now())
+		error = HOUR
+		await store.rebaseUnsyncedOperations([], now + HOUR, { acceptsThroughMs: now + MINUTE })
+		await sale(1)
+		const pending = await adapter.query('SELECT sequence_number FROM _kora_clock_pending')
+		expect(pending).toEqual([{ sequence_number: 2 }])
+	})
+
+	test('refused, with nothing recorded: it still follows what its node wrote before', async () => {
+		// The server holds the first price, stamped 30 s ahead; the second is a day ahead.
+		error = 30_000
+		const item = (await store.collection('items').insert({ price: 1 })) as { id: string }
+		const held = await log()
+		await store.collection('items').update(item.id, { price: 2 })
+		const update = (await log()).find((op) => op.type === 'update')
+		if (!update) throw new Error('an update expected')
+		await adapter.execute('DELETE FROM _kora_clock_pending')
+		await adapter.execute(
+			'UPDATE _kora_ops_items SET timestamp = ?, causal_deps = ? WHERE id = ?',
+			[HybridLogicalClock.serialize({ ...update.timestamp, wallTime: now + DAY }), '[]', update.id],
+		)
+		await connect(held)
+		expect((await log()).map((op) => op.data?.price)).toEqual([1, 2])
+		expect((await log())[1]?.timestamp.wallTime).toBeLessThan(now + MINUTE)
+	})
+
 	test('a restart in between: the clock was as wrong before it', async () => {
 		error = 2 * MINUTE
 		await sale(1)

@@ -423,6 +423,7 @@ async function restamp(
 	if (right) return kept
 
 	const causes = await readStampsOfCauses(tx, schema, candidates)
+	const earlier = await readEarlierStamps(tx, candidates)
 	const moving = new Set(
 		candidates.map(({ op }) => `${op.recordId}|${op.timestamp.wallTime}:${op.timestamp.logical}`),
 	)
@@ -439,6 +440,7 @@ async function restamp(
 		if (after !== null && !moving.has(`${op.recordId}|${after.wallTime}:${after.logical}`)) {
 			raise(after)
 		}
+		raise(earlier.get(op.id))
 		for (const dep of op.causalDeps) raise(causes.get(dep))
 		const time = times[i] ?? op.timestamp.wallTime
 		const next = stampAfter(floor, time, op.nodeId)
@@ -483,6 +485,46 @@ async function readStampsOfCauses(
 			for (const row of rows) {
 				const stamp = parseStamp(row.timestamp)
 				if (stamp !== null) stamps.set(row.id, stamp)
+			}
+		}
+	}
+	return stamps
+}
+
+/**
+ * For the candidates about which nothing was recorded, the newest stamp their own node gave
+ * the record before them, among the operations that do not move. What they replaced is not
+ * known, but that much came first for certain.
+ */
+async function readEarlierStamps(
+	tx: Transaction,
+	candidates: readonly Candidate[],
+): Promise<Map<string, HLCTimestamp>> {
+	const moving = new Set(candidates.map((candidate) => candidate.op.id))
+	const byCollection = new Map<string, Map<string, Operation[]>>()
+	for (const { op, run } of candidates) {
+		if (run !== null) continue
+		const records = byCollection.get(op.collection) ?? new Map<string, Operation[]>()
+		byCollection.set(op.collection, records)
+		const onRecord = records.get(op.recordId)
+		if (onRecord) onRecord.push(op)
+		else records.set(op.recordId, [op])
+	}
+	const stamps = new Map<string, HLCTimestamp>()
+	for (const [collection, records] of byCollection) {
+		for (const part of idChunks([...records.keys()])) {
+			const rows = await tx.query<OperationRow>(
+				`SELECT * FROM ${quoteIdent(`_kora_ops_${collection}`)} WHERE record_id IN (${part.map(() => '?').join(', ')})`,
+				part,
+			)
+			for (const row of rows) {
+				const stamp = moving.has(row.id) ? null : parseStamp(row.timestamp)
+				if (stamp === null) continue
+				for (const op of records.get(row.record_id) ?? []) {
+					if (op.nodeId !== row.node_id || op.sequenceNumber <= row.sequence_number) continue
+					const known = stamps.get(op.id)
+					if (!known || HybridLogicalClock.compare(stamp, known) > 0) stamps.set(op.id, stamp)
+				}
 			}
 		}
 	}
