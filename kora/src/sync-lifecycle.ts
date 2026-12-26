@@ -177,9 +177,10 @@ export function wireSyncLifecycleAfterReady(
 	if (config.sync.autoReconnect !== false) {
 		superviseRetries = superviseReconnection(state, syncEngine, () => {
 			// Only an auth event can end this wait, and the binding will report it.
-			const coordinator = state.authSyncCoordinator
-			if (!coordinator) return false
-			return coordinator.awaitsCredentials() || syncEngine.getStatus().status === 'auth-required'
+			const auth = state.authSyncCoordinator
+			return (
+				!!auth && (auth.awaitsCredentials() || syncEngine.getStatus().status === 'auth-required')
+			)
 		})
 	}
 

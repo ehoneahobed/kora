@@ -63,7 +63,7 @@ export class HybridLogicalClock {
 	private observed = false
 	private referenceOffsetMs: number | null = null
 	/** The newest stamp the reference itself holds, when that lies ahead of its time. */
-	private referenceHoldsThrough = Number.NEGATIVE_INFINITY
+	private referenceHoldsThrough = 0
 	/** Both clocks when the offset was measured, to notice the wall clock being set back. */
 	private measuredAt: { wall: number; monotonic: number } | null = null
 
@@ -93,7 +93,7 @@ export class HybridLogicalClock {
 	 */
 	setReferenceOffset(offsetMs: number, holdsThroughMs?: number): void {
 		this.referenceOffsetMs = offsetMs
-		this.referenceHoldsThrough = holdsThroughMs ?? Number.NEGATIVE_INFINITY
+		this.referenceHoldsThrough = holdsThroughMs ?? 0
 		const monotonic = this.timeSource.monotonic?.() ?? null
 		this.measuredAt = monotonic === null ? null : { wall: this.timeSource.now(), monotonic }
 	}
