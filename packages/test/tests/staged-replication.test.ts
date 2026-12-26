@@ -2783,7 +2783,7 @@ describe('commitDeliveryProgress refuses a stale context and honors a fresh one'
 		await opened.reached
 		// A session start that finds a full resync deferred runs it; it must wait for the batch.
 		e.fullResyncDeferred = true
-		e.lastFullResyncAt = 0
+		e.lastFullResyncAt = Number.NEGATIVE_INFINITY
 		const restarting = target.engine.reconnect()
 		await new Promise((resolve) => setTimeout(resolve, 0))
 		opened.open()
