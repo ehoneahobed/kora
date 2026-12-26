@@ -67,9 +67,9 @@ describe('a server restarted with its clock behind', () => {
 		expect(await store.findRecord('items', 'i1')).toMatchObject({ name: 'after', stock: 4 })
 	})
 
-	test('a clock further behind than the ingest tolerance refuses the write, never drops it', async () => {
+	test('also when its clock is hours behind what the log holds', async () => {
 		const ctx = await restartBehind(3 * 60 * 60_000)
-		expect(await ctx.apply(rename)).toMatchObject({ ok: false, code: 'INVALID_TIMESTAMP' })
-		expect(await store.findRecord('items', 'i1')).toMatchObject({ name: 'before' })
+		expect((await ctx.apply(rename)).ok).toBe(true)
+		expect(await store.findRecord('items', 'i1')).toMatchObject({ name: 'after' })
 	})
 })

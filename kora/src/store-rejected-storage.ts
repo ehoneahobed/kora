@@ -1,4 +1,5 @@
 import type { StorageAdapter } from '@korajs/store'
+import { idChunks } from '@korajs/store/internal'
 import type { RejectedOperation, RejectedOperationStorage } from '@korajs/sync'
 
 interface RejectedRow {
@@ -51,10 +52,11 @@ export class StoreRejectedOperationStorage implements RejectedOperationStorage {
 
 	async remove(operationIds: string[]): Promise<void> {
 		if (operationIds.length === 0) return
-		const placeholders = operationIds.map(() => '?').join(', ')
-		await this.adapter.execute(
-			`DELETE FROM _kora_sync_rejected WHERE operation_id IN (${placeholders})`,
-			operationIds,
-		)
+		for (const part of idChunks(operationIds)) {
+			await this.adapter.execute(
+				`DELETE FROM _kora_sync_rejected WHERE operation_id IN (${part.map(() => '?').join(', ')})`,
+				part,
+			)
+		}
 	}
 }

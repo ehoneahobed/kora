@@ -1,6 +1,6 @@
 import type { Operation } from '@korajs/core'
 import type { StorageAdapter } from '@korajs/store'
-import { deserializeOperation, serializeOperation } from '@korajs/store/internal'
+import { deserializeOperation, idChunks, serializeOperation } from '@korajs/store/internal'
 import type { OperationRow } from '@korajs/store/internal'
 import type { QueueStorage } from '@korajs/sync'
 
@@ -65,9 +65,14 @@ export class StoreQueueStorage implements QueueStorage {
 	}
 
 	async dequeue(ids: string[]): Promise<void> {
-		if (ids.length === 0) return
-		const placeholders = ids.map(() => '?').join(', ')
-		await this.adapter.execute(`DELETE FROM _kora_sync_queue WHERE id IN (${placeholders})`, ids)
+		// In parts: a device that was offline for long acknowledges, or re-stamps, more operations
+		// at once than SQLite lets one statement name.
+		for (const part of idChunks(ids)) {
+			await this.adapter.execute(
+				`DELETE FROM _kora_sync_queue WHERE id IN (${part.map(() => '?').join(', ')})`,
+				part,
+			)
+		}
 	}
 
 	async count(): Promise<number> {

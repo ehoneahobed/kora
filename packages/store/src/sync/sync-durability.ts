@@ -1,4 +1,5 @@
 import type { OfflineCompletion, Operation } from '@korajs/core'
+import { idChunks } from '../query/id-chunks'
 import type { MetaRow, StorageAdapter, Transaction } from '../types'
 import { saveDeliveryWatermarkInTx } from './sync-state'
 
@@ -140,11 +141,12 @@ export async function removeUnappliedOperations(
 ): Promise<void> {
 	if (operationIds.length === 0) return
 	await ensureUnappliedTable(adapter)
-	const placeholders = operationIds.map(() => '?').join(', ')
-	await adapter.execute(
-		`DELETE FROM _kora_unapplied_ops WHERE op_id IN (${placeholders})`,
-		operationIds,
-	)
+	for (const part of idChunks(operationIds)) {
+		await adapter.execute(
+			`DELETE FROM _kora_unapplied_ops WHERE op_id IN (${part.map(() => '?').join(', ')})`,
+			part,
+		)
+	}
 }
 
 /** `_kora_meta` key of a node's prefix when the legacy single key holds another node's. */

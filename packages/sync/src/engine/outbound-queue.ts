@@ -277,20 +277,21 @@ export class OutboundQueue {
 	 * Operations not named in `oldIds` are untouched.
 	 */
 	async replace(oldIds: string[], newOps: Operation[]): Promise<void> {
+		// Stored first, new before old: when a step fails, the operations still count as pending
+		// here, and what is left behind is an entry too many rather than one too few.
+		const added = newOps.filter((op) => !this.seen.has(op.id))
+		for (const op of added) await this.storage.enqueue(op)
+		if (oldIds.length > 0) await this.storage.dequeue(oldIds)
 		const remove = new Set(oldIds)
 		this.queue = this.queue.filter((op) => !remove.has(op.id))
 		for (const id of oldIds) {
 			this.seen.delete(id)
 			this.sent.delete(id)
 		}
-		if (oldIds.length > 0) {
-			await this.storage.dequeue(oldIds)
-		}
-		for (const op of newOps) {
+		for (const op of added) {
 			if (this.seen.has(op.id)) continue
 			this.seen.add(op.id)
 			this.queue.push(op)
-			await this.storage.enqueue(op)
 		}
 		this.resort()
 	}

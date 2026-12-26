@@ -12,11 +12,11 @@ import {
 import { groupKey, parseGroupKey } from '@korajs/core/internal'
 import { effectiveGroupRole } from '../access/access-authorizer'
 import { readMembershipIntervals } from '../access/access-guard'
+import { validateForStore } from '../apply/accepted-timestamps'
 import {
 	completeTransactionOperations,
 	judgeTransactionOperation,
 } from '../apply/apply-server-operation'
-import { validateIngestedOperation } from '../apply/ingest-validation'
 import { isRetriableRejection } from '../apply/rejection-taxonomy'
 import { type RoutePredicate, evaluateRoutePredicate } from '../apply/route-predicate'
 import { nextServerSequenceNumber, serverClock } from '../apply/server-side-effect-operation'
@@ -629,9 +629,9 @@ export function createRouteContext(
 							context.clock,
 						)
 						// The store-provided clock was advanced past the target's latest write;
-						// if that write is far-future (a log from a server with a wrong clock),
-						// so is this one. Refuse it rather than spread it (SYNC-7).
-						const ingest = validateIngestedOperation(op)
+						// if that one is far-future (this server's clock ran ahead once), so is this
+						// one. It may reach as far as the log does, never further (SYNC-7).
+						const ingest = await validateForStore(store, op)
 						if (!ingest.valid) {
 							throw new RouteMutationError(ingest.code, ingest.message)
 						}

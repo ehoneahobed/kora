@@ -26,7 +26,7 @@ describe('exportBackup', () => {
 	})
 
 	test('reads operation log with HLC timestamps without JSON.parse errors', async () => {
-		const adapter = new BetterSqlite3Adapter(':memory:backup-export')
+		const adapter = new BetterSqlite3Adapter(':memory:')
 		store = new Store({ schema, adapter, nodeId: 'backup-export-node' })
 		await store.open()
 
@@ -42,7 +42,7 @@ describe('exportBackup', () => {
 	})
 
 	test('restore round-trips per-field versions so field-level LWW keeps working', async () => {
-		const adapter = new BetterSqlite3Adapter(':memory:backup-fv')
+		const adapter = new BetterSqlite3Adapter(':memory:')
 		store = new Store({ schema, adapter, nodeId: 'backup-fv-node' })
 		await store.open()
 
@@ -61,7 +61,7 @@ describe('exportBackup', () => {
 		await store.close()
 
 		// Restore into a fresh store.
-		const restoreAdapter = new BetterSqlite3Adapter(':memory:backup-fv-restore')
+		const restoreAdapter = new BetterSqlite3Adapter(':memory:')
 		store = new Store({ schema, adapter: restoreAdapter, nodeId: 'backup-fv-restore-node' })
 		await store.open()
 		const result = await store.importBackup(backup)

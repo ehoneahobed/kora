@@ -4,6 +4,7 @@ import { parseFieldVersions, serializeFieldVersions } from '../lww/field-version
 import { serializeRowVersion } from '../lww/row-version'
 import { buildInsertQuery } from '../query/sql-builder'
 import { deserializeOperationWithCollection, serializeOperation } from '../serialization/serializer'
+import { CLOCK_PENDING_TABLE } from '../store/device-time'
 import { allocateNextSequenceInTransaction } from '../store/sequence-allocator'
 import type { OperationRow, RawCollectionRow, StorageAdapter, Transaction } from '../types'
 import { rehashOperation } from './rehash-operation'
@@ -201,6 +202,11 @@ export async function rotateUnsyncedOperationsInLog(
 			await tx.execute(
 				`INSERT OR REPLACE INTO ${REAUTHORED_OPS_TABLE} (old_id, new_id, from_node, to_node) VALUES (?, ?, ?, ?)`,
 				[oldOp.id, newOp.id, oldNodeId, newNodeId],
+			)
+			// When it was made stays known under its new name (device-time.ts).
+			await tx.execute(
+				`UPDATE OR REPLACE ${CLOCK_PENDING_TABLE} SET node_id = ?, sequence_number = ? WHERE node_id = ? AND sequence_number = ?`,
+				[newOp.nodeId, newOp.sequenceNumber, oldOp.nodeId, oldOp.sequenceNumber],
 			)
 			// A queued old id becomes its new copy in the same transaction.
 			const queued = await tx.query<{ id: string }>(

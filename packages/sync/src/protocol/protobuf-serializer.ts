@@ -198,6 +198,7 @@ interface ProtoEnvelope {
 	deliverySequence?: number
 	/** Field 33: server's max delivery sequence on a handshake-response. */
 	serverMaxDeliverySequence?: number
+	acceptsTimestampsThrough?: number
 	/** Fields 34-37: directional scope/retraction protocol JSON and policy. */
 	acceptedScopeJson?: string
 	acceptedDownlinkScopesJson?: string
@@ -351,6 +352,9 @@ function toProtoEnvelope(message: SyncMessage): ProtoEnvelope {
 				selectedWireFormat: message.selectedWireFormat,
 				serverTime: message.serverTime,
 				blobStorageEnabled: message.blobStorageEnabled,
+				...(message.acceptsTimestampsThrough !== undefined
+					? { acceptsTimestampsThrough: message.acceptsTimestampsThrough }
+					: {}),
 				...(message.serverMaxDeliverySequence !== undefined
 					? { serverMaxDeliverySequence: message.serverMaxDeliverySequence }
 					: {}),
@@ -532,6 +536,9 @@ function fromProtoEnvelope(envelope: ProtoEnvelope): SyncMessage {
 				...(envelope.serverTime !== undefined ? { serverTime: envelope.serverTime } : {}),
 				...(envelope.blobStorageEnabled !== undefined
 					? { blobStorageEnabled: envelope.blobStorageEnabled }
+					: {}),
+				...(envelope.acceptsTimestampsThrough !== undefined
+					? { acceptsTimestampsThrough: envelope.acceptsTimestampsThrough }
 					: {}),
 				...(envelope.serverMaxDeliverySequence !== undefined
 					? { serverMaxDeliverySequence: envelope.serverMaxDeliverySequence }
@@ -901,6 +908,8 @@ function encodeEnvelope(envelope: ProtoEnvelope): Uint8Array {
 	if (envelope.deliverySequence !== undefined) writer.uint32(256).int64(envelope.deliverySequence)
 	if (envelope.serverMaxDeliverySequence !== undefined)
 		writer.uint32(264).int64(envelope.serverMaxDeliverySequence)
+	if (envelope.acceptsTimestampsThrough !== undefined)
+		writer.uint32(400).int64(envelope.acceptsTimestampsThrough)
 	if (envelope.acceptedScopeJson) writer.uint32(274).string(envelope.acceptedScopeJson)
 	if (envelope.acceptedDownlinkScopesJson)
 		writer.uint32(282).string(envelope.acceptedDownlinkScopesJson)
@@ -1040,6 +1049,9 @@ function decodeEnvelope(bytes: Uint8Array): ProtoEnvelope {
 				break
 			case 33:
 				envelope.serverMaxDeliverySequence = longToNumber(reader.int64())
+				break
+			case 50:
+				envelope.acceptsTimestampsThrough = longToNumber(reader.int64())
 				break
 			case 34:
 				envelope.acceptedScopeJson = reader.string()

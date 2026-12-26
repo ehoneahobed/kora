@@ -1,5 +1,5 @@
 import type { KoraEventEmitter, Operation, VersionVector } from '@korajs/core'
-import type { ResequenceResult, Store } from '@korajs/store'
+import type { RebaseOptions, ResequenceResult, Store } from '@korajs/store'
 import type { ApplyResult, BulkReplication, SyncStore, SyncStoreBatch } from '@korajs/sync'
 import { ApplyPipeline } from './apply-pipeline'
 import { StoreSyncStatePersistence } from './store-sync-state'
@@ -129,7 +129,8 @@ export class MergeAwareSyncStore implements SyncStore {
 				}),
 			sizeBytes: () => replica.sizeBytes(),
 			discard: () => replica.discard(),
-			setClockReferenceOffset: (offsetMs) => replica.store.setClockReferenceOffset(offsetMs),
+			setClockReferenceOffset: (offsetMs, acceptsThroughMs) =>
+				replica.store.setClockReferenceOffset(offsetMs, acceptsThroughMs),
 		}
 	}
 
@@ -275,8 +276,8 @@ export class MergeAwareSyncStore implements SyncStore {
 	}
 
 	/** The server's offset, for stamping and validating by its time (see the store). */
-	setClockReferenceOffset(offsetMs: number): void {
-		this.store.setClockReferenceOffset(offsetMs)
+	setClockReferenceOffset(offsetMs: number, acceptsThroughMs?: number): void {
+		this.store.setClockReferenceOffset(offsetMs, acceptsThroughMs)
 	}
 
 	getClockReferenceOffset(): number | null {
@@ -299,7 +300,8 @@ export class MergeAwareSyncStore implements SyncStore {
 	async rebaseUnsyncedOperations(
 		ids: string[],
 		correctedNowMs: number,
+		options?: RebaseOptions,
 	): Promise<{ operations: Operation[]; idMapping: Record<string, string>; rebasedCount: number }> {
-		return this.store.rebaseUnsyncedOperations(ids, correctedNowMs)
+		return this.store.rebaseUnsyncedOperations(ids, correctedNowMs, options)
 	}
 }

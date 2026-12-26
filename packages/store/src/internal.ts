@@ -9,6 +9,7 @@ export {
 	deserializeRecord,
 } from './serialization/serializer'
 
+export { idChunks } from './query/id-chunks'
 export {
 	buildSelectQuery,
 	buildCountQuery,

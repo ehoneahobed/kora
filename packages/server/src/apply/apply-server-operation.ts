@@ -25,8 +25,9 @@ import {
 	UNSTORABLE_VALUE_CODE,
 	UnstorableValueError,
 } from '../store/server-store'
+import { validateForStore } from './accepted-timestamps'
 import { INVALID_ATOMIC_OP_CODE, atomicOpsViolation } from './atomic-op-validation'
-import { validateIngestedOperation } from './ingest-validation'
+import { INVALID_TIMESTAMP_CODE } from './ingest-validation'
 import { type OperationRejection, isRetriableRejection } from './rejection-taxonomy'
 import {
 	createServerSideEffectOperation,
@@ -145,12 +146,17 @@ export async function applyServerOperation(
 ): Promise<ApplyServerOperationResult> {
 	// Every ingest path (sync, route kora.apply, applyLocalOperation) validates the
 	// timestamp against server time and the sequence number (SYNC-7, SRV-4).
-	const ingest = validateIngestedOperation(op)
+	const ingest = await validateForStore(store, op)
 	if (!ingest.valid) {
 		return {
 			result: 'skipped',
 			appliedOperations: [],
-			rejection: { code: ingest.code, message: ingest.message, retriable: false },
+			rejection: {
+				code: ingest.code,
+				message: ingest.message,
+				// Says something about two clocks, not about the write: either can be put right.
+				retriable: ingest.code === INVALID_TIMESTAMP_CODE,
+			},
 		}
 	}
 
@@ -329,11 +335,15 @@ export async function judgeTransactionOperation(
 	authorizeSideEffect?: SideEffectAuthorizer,
 	batch: readonly Operation[] = [op],
 ): Promise<TransactionOperationJudgement> {
-	const ingest = validateIngestedOperation(op)
+	const ingest = await validateForStore(store, op)
 	if (!ingest.valid) {
 		return {
 			ok: false,
-			rejection: { code: ingest.code, message: ingest.message, retriable: false },
+			rejection: {
+				code: ingest.code,
+				message: ingest.message,
+				retriable: ingest.code === INVALID_TIMESTAMP_CODE,
+			},
 		}
 	}
 	const schema = store.getSchema()

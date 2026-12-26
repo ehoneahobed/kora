@@ -165,7 +165,7 @@ describe('ingest validation on every path (SYNC-7, SRV-4)', () => {
 			op({ timestamp: { wallTime: Date.now() + 3_600_000, logical: 0, nodeId: 'node-a' } }),
 		)
 		expect(result.rejection).toEqual(
-			expect.objectContaining({ code: 'INVALID_TIMESTAMP', retriable: false }),
+			expect.objectContaining({ code: 'INVALID_TIMESTAMP', retriable: true }),
 		)
 		expect(await store.getOperationCount()).toBe(0)
 	})

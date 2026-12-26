@@ -184,13 +184,14 @@ import {
 	releaseOfflinePin,
 	removeOfflinePinHold,
 } from '../sync/offline-pins'
-import type { ClockRebaseResult } from '../sync/rebase-unsynced-operations'
+import type { ClockRebaseResult, RebaseOptions } from '../sync/rebase-unsynced-operations'
 import {
 	SERVER_FUTURE_TOLERANCE_MS,
 	rebaseUnsyncedOperationsInLog,
 } from '../sync/rebase-unsynced-operations'
 import { renumberOperationRow, rewriteDependentsInTx } from '../sync/rehash-operation'
 import type { ResequenceResult } from '../sync/rehash-operation'
+import { repairQueue } from '../sync/repair-queue'
 import { dropRewrittenQueueEntries } from '../sync/rotate-node-id'
 import type { NodeRotationResult } from '../sync/rotate-node-id'
 import { rotateUnsyncedOperationsInLog } from '../sync/rotate-node-id'
@@ -264,6 +265,13 @@ import {
 	serverHoldsStampAfter,
 	settleClockMark,
 } from './clock-floor'
+import {
+	CLOCK_NOISE_MS,
+	DeviceTime,
+	StoreClock,
+	ensureClockTables,
+	loadMeasuredClock,
+} from './device-time'
 import { dropLegacyIndexes } from './legacy-indexes'
 import {
 	acquireNodeLock,
@@ -533,6 +541,8 @@ export class Store implements OperationLog {
 	private sequenceNumber = 0
 	private versionVector: VersionVector = createVersionVector()
 	private clock: HybridLogicalClock | null = null
+	/** The time of this device; outlives the node's clock, which a node switch replaces. */
+	private readonly deviceTime = new DeviceTime()
 	private collections = new Map<string, Collection>()
 	private subscriptionManager: SubscriptionManager
 	private sequenceManager: SequenceManager | null = null
@@ -828,6 +838,8 @@ export class Store implements OperationLog {
 		// A queue entry an earlier release left under an id a rotation already re-authored
 		// (a crash between its two steps) is dropped: the queue holds the new copy.
 		await dropRewrittenQueueEntries(this.adapter)
+		// So is one whose operation the log holds under another id, or not at all.
+		await repairQueue(this.adapter, Object.keys(this.schema.collections))
 		await this.registerUnregisteredAuthors(persistedNodeId)
 		const ownNodeIds = await this.retireMovedPinnedNode(persistedNodeId)
 
@@ -868,7 +880,9 @@ export class Store implements OperationLog {
 			}
 			this.releaseNodeLock = granted
 		}
-		this.clock = new HybridLogicalClock(this.nodeId)
+		await ensureClockTables(this.adapter, Object.keys(this.schema.collections))
+		this.deviceTime.start(await loadMeasuredClock(this.adapter))
+		this.clock = new StoreClock(this.nodeId, this.deviceTime)
 		// Everything this device has seen, whatever its physical clock says today: a flat
 		// battery, a corrected clock or a time step must not make a new change sort before
 		// the value it changes. Before the migrations below, whose backfills are writes too.
@@ -1169,8 +1183,11 @@ export class Store implements OperationLog {
 	 * validate remote timestamps correctly even when the local clock is wrong, and stamp
 	 * new writes by the server's time when this device's clock is ahead of it.
 	 */
-	setClockReferenceOffset(offsetMs: number): void {
-		this.clock?.setReferenceOffset(offsetMs)
+	setClockReferenceOffset(offsetMs: number, acceptsThroughMs?: number): void {
+		if (!this.clock) return
+		this.deviceTime.measure(offsetMs, acceptsThroughMs)
+		// The time the clock reads is the server's from here on.
+		this.clock.setReferenceOffset(0, acceptsThroughMs)
 	}
 
 	/**
@@ -1178,7 +1195,7 @@ export class Store implements OperationLog {
 	 * was set back since; null when none was set.
 	 */
 	getClockReferenceOffset(): number | null {
-		return this.clock?.getReferenceOffset() ?? null
+		return this.deviceTime.measuredError()
 	}
 
 	/**
@@ -4175,13 +4192,8 @@ export class Store implements OperationLog {
 			},
 		)
 		this.nodeId = result.nodeId
-		const clock = new HybridLogicalClock(this.nodeId)
-		if (oldClock) {
-			const last = oldClock.now()
-			clock.advanceTo({ ...last, nodeId: this.nodeId })
-			const offset = oldClock.getReferenceOffset()
-			if (offset !== null) clock.setReferenceOffset(offset)
-		}
+		const clock = new StoreClock(this.nodeId, this.deviceTime)
+		if (oldClock) clock.advanceTo({ ...oldClock.now(), nodeId: this.nodeId })
 		this.clock = clock
 		this.causalTracker = new CausalTracker()
 		this.sequenceManager = new SequenceManager(this.adapter, this.nodeId)
@@ -4376,13 +4388,8 @@ export class Store implements OperationLog {
 		this.overlayController?.clear()
 		const oldClock = this.clock
 		this.nodeId = nodeId
-		const clock = new HybridLogicalClock(this.nodeId)
-		if (oldClock) {
-			const last = oldClock.now()
-			clock.advanceTo({ ...last, nodeId: this.nodeId })
-			const offset = oldClock.getReferenceOffset()
-			if (offset !== null) clock.setReferenceOffset(offset)
-		}
+		const clock = new StoreClock(this.nodeId, this.deviceTime)
+		if (oldClock) clock.advanceTo({ ...oldClock.now(), nodeId: this.nodeId })
 		this.clock = clock
 		this.causalTracker = new CausalTracker()
 		this.sequenceManager = new SequenceManager(this.adapter, this.nodeId)
@@ -4825,25 +4832,39 @@ export class Store implements OperationLog {
 	}
 
 	/**
-	 * Re-stamp never-acknowledged local operations after a fast device clock was
-	 * corrected, so sync can resume immediately. Safe because unacknowledged
-	 * operations are private to this device (like unpushed git commits);
-	 * acknowledged/shared operations are immutable and never touched.
+	 * Bring the local operations the server has not seen to the time they were really made at,
+	 * now that its clock tells how wrong this device's was (`rebaseUnsyncedOperationsInLog`
+	 * says how, and what is guaranteed). Operations whose time was right are left alone, and
+	 * stored ones are immutable and never touched.
 	 *
-	 * After the rewrite the store's HLC is advanced past the highest new
-	 * timestamp so subsequent local writes keep sorting after the rebased ops.
-	 * No data-change notifications are emitted: materialized values are
-	 * unchanged, only version stamps move.
+	 * Covers every local node no live tab holds, not only this store's: people who share a
+	 * device see one another's changes before they are sent, so those must keep their order.
+	 *
+	 * The durable outbound queue follows in the same transaction. No data-change notifications
+	 * are emitted: materialized values are unchanged, only their times move.
+	 *
+	 * @param unsyncedOpIds - Operations the server certainly never stored
+	 * @param correctedNowMs - The server's time now
+	 * @param options - What else the caller knows of the server's state
 	 */
 	async rebaseUnsyncedOperations(
 		unsyncedOpIds: string[],
 		correctedNowMs: number,
+		options: RebaseOptions = {},
 	): Promise<ClockRebaseResult> {
 		this.ensureOpen()
+		const horizon = options.acceptsThroughMs ?? correctedNowMs + SERVER_FUTURE_TOLERANCE_MS
+		const measured = this.deviceTime.measuredError()
+		const errorMs = correctedNowMs - Date.now()
+		if (measured === null || Math.abs(measured - errorMs) > CLOCK_NOISE_MS) {
+			this.setClockReferenceOffset(errorMs, options.acceptsThroughMs)
+		}
 		// Under the write gate, so a tab whose build was superseded cannot rewrite the log. The
 		// read phase and the rewrite share one transaction (rebaseUnsyncedOperationsInLog), so no
 		// local write lands between them.
 		return this.writeGate.run({ operation: 'rebase' }, async () => {
+			const claims: Array<() => void> = []
+			const run = this.deviceTime.pendingRun()
 			// Local writes that start from now on wait until the outcome is settled (the remap
 			// committed, or undone): the adapter's lock wakes a queued write before this code
 			// learns whether the rewrite committed. Taken before any await.
@@ -4856,41 +4877,51 @@ export class Store implements OperationLog {
 			let undoRemap: (() => void) | undefined
 			let result: ClockRebaseResult
 			try {
-				result = await rebaseUnsyncedOperationsInLog(
-					this.adapter,
-					this.schema,
+				const nodeIds = [this.nodeId]
+				for (const { nodeId } of await listLocalNodes(this.adapter)) {
+					if (nodeId === this.nodeId) continue
+					// A live tab still writes under its node: its own session settles those.
+					const release = await this.claimLocalNode(nodeId)
+					if (release === null) continue
+					claims.push(release)
+					nodeIds.push(nodeId)
+				}
+				result = await rebaseUnsyncedOperationsInLog(this.adapter, this.schema, {
 					unsyncedOpIds,
+					nodeIds,
 					correctedNowMs,
-					{
-						nodeId: this.nodeId,
-						inTransaction: async (tx, operations, rewrite) => {
-							await refold(tx, operations)
-							const newest = await settleClockMark(
-								tx,
-								rewrite.newestStamp ?? {
-									wallTime: correctedNowMs,
-									logical: 0,
-									nodeId: this.nodeId,
-								},
-								correctedNowMs + SERVER_FUTURE_TOLERANCE_MS,
-							)
-							// Last in the rewrite's transaction, before it commits: a local write queued
-							// behind it (writes build their causalDeps inside their own transaction)
-							// already sees the new ids and a clock past every rewritten stamp. The
-							// store's code after the transaction would run too late.
-							undoRemap = this.causalTracker?.remapIds(rewrite.idMapping)
-							// Also backwards: nothing carries the future stamps any more, and a clock
-							// left there would stamp every new write in the future too. Harmless if the
-							// rewrite then rolls back: the next write reads the mark, which rolled back
-							// with it, and starts after it.
-							this.clock?.resetTo(newest)
-						},
+					acceptsThroughMs: horizon,
+					errorMs: this.deviceTime.measuredError() ?? errorMs,
+					lastContactMs: this.deviceTime.lastContact(),
+					shifts: this.deviceTime.measuredShifts(),
+					serverVector: options.serverVector,
+					sentOpIds: options.sentOpIds,
+					inTransaction: async (tx, operations, idMapping) => {
+						if (operations.length === 0 && (this.clock?.currentWallTime() ?? 0) <= horizon) return
+						await refold(tx, operations)
+						const newest = await settleClockMark(tx, this.schema, horizon, {
+							wallTime: correctedNowMs,
+							logical: 0,
+							nodeId: this.nodeId,
+						})
+						// Last in the rewrite's transaction, before it commits: a local write queued
+						// behind it (writes build their causalDeps inside their own transaction)
+						// already sees the new ids and a clock past every rewritten stamp. The
+						// store's code after the transaction would run too late.
+						undoRemap = this.causalTracker?.remapIds(idMapping)
+						// Also backwards: nothing carries the future stamps any more, and a clock
+						// left there would stamp every new write in the future too. Harmless if the
+						// rewrite then rolls back: the next write reads the mark, which rolled back
+						// with it, and starts after it.
+						this.clock?.resetTo(newest)
 					},
-				)
+				})
+				this.deviceTime.settle(correctedNowMs, run)
 			} catch (error) {
 				undoRemap?.()
 				throw error
 			} finally {
+				for (const release of claims) release()
 				releaseWrites?.()
 			}
 			this.invalidateRefolded(touched)
@@ -5767,9 +5798,10 @@ export class Store implements OperationLog {
 			// otherwise quarantine the stream as drift) and, when no offset is known, with the
 			// same cold or warm start (a warm clock refuses a far-future stamp, a cold one
 			// cannot tell, and the replica must not be the more trusting of the two).
-			const offset = this.clock?.getReferenceOffset() ?? null
-			if (offset !== null) staging.setClockReferenceOffset(offset)
-			else if (this.clock?.hasObservedTime()) staging.setClockReferenceOffset(0)
+			const offset = this.deviceTime.measuredError()
+			if (offset !== null) {
+				staging.setClockReferenceOffset(offset, this.deviceTime.holdsThrough())
+			} else if (this.clock?.hasObservedTime()) staging.setClockReferenceOffset(0)
 			if (!staging.isFoldMaterialized())
 				throw new Error('the staging store is not fold-materialized')
 			// The fold of server-authoritative fields depends on the server's node ids.

@@ -974,6 +974,19 @@ export class MemoryServerStore implements ServerStore {
 		return latest
 	}
 
+	async getNewestTimestamp(): Promise<HLCTimestamp | null> {
+		this.assertOpen()
+		let newest: HLCTimestamp | null = null
+		for (const ops of this.recordOps.values()) {
+			for (const op of ops) {
+				if (newest === null || HybridLogicalClock.compare(op.timestamp, newest) > 0) {
+					newest = op.timestamp
+				}
+			}
+		}
+		return newest
+	}
+
 	async getRecordFieldVersions(
 		collection: string,
 		recordId: string,

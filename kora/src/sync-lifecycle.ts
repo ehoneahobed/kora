@@ -81,6 +81,8 @@ export function wireSyncLifecycleAfterReady(
 			() => (state.supersededBy ? null : state.syncEngine),
 			init.authBinding,
 			() => superviseRetries?.(),
+			// disconnect() is the app's decision: signing in or a fresh token does not undo it.
+			() => !state.intentionalDisconnect,
 		)
 		init.authBinding.subscribe(() => {
 			state.authSyncCoordinator?.scheduleReconnect()
@@ -175,7 +177,9 @@ export function wireSyncLifecycleAfterReady(
 	if (config.sync.autoReconnect !== false) {
 		superviseRetries = superviseReconnection(state, syncEngine, () => {
 			// Only an auth event can end this wait, and the binding will report it.
-			return state.authSyncCoordinator?.awaitsCredentials() ?? false
+			const coordinator = state.authSyncCoordinator
+			if (!coordinator) return false
+			return coordinator.awaitsCredentials() || syncEngine.getStatus().status === 'auth-required'
 		})
 	}
 

@@ -18,6 +18,7 @@ import { encodeRichtextFieldsForOpData } from '../serialization/op-data-encoding
 import { deserializeRecord, serializeOperation, serializeRecord } from '../serialization/serializer'
 import { validateUpdateStateMachine } from '../state-machine/state-validator'
 import { parseStamp } from '../store/clock-floor'
+import { carriesDeviceTime } from '../store/device-time'
 import type { CollectionRecord, RawCollectionRow } from '../types'
 import { toAtRestWriteData } from './secret-write'
 import { withoutUnchangedFields } from './unchanged-fields'
@@ -376,6 +377,13 @@ async function buildLocalOperation(
 		}
 	}
 	const causalDeps = scope.causal.depsFor(input.collection, input.extraCausalDeps)
+	if (env.clockFollowsParent !== true && carriesDeviceTime(env.clock)) {
+		const time = env.clock.time
+		const after = parseStamp(input.recordVersion) === null ? null : String(input.recordVersion)
+		// Read first: a leap of the clock seen here begins the run the operation belongs to.
+		const at = time.now()
+		scope.sequence.noteTime(time, sequenceNumber, at, after)
+	}
 	const operation = await createOperation(
 		{
 			nodeId: env.nodeId,

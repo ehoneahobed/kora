@@ -273,6 +273,13 @@ export interface HandshakeResponseMessage {
 	/** Server wall-clock time (ms since epoch) at response creation. Lets clients measure their own clock skew. */
 	serverTime?: number
 	/**
+	 * The newest operation timestamp (wall time, ms) the server holds, sent when it lies further
+	 * ahead of `serverTime` than the server accepts new ones: its clock ran ahead once. It
+	 * accepts timestamps up to this one, so a write to a record that holds one of those can
+	 * still replace it.
+	 */
+	acceptsTimestampsThrough?: number
+	/**
 	 * Whether the server persists blob bytes centrally. When true, a client
 	 * automatically uploads the bytes behind its `blob` fields so they remain
 	 * available to other devices even after the authoring device goes offline.

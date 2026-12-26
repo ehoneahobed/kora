@@ -62,28 +62,34 @@ export async function raiseClockMark(
 }
 
 /**
- * Bring the mark back after a clock rebase, which has just moved the operations that
- * carried stamps beyond `horizon`. A mark within it stands: it also covers operations that
- * were compacted away.
+ * Set the mark to the newest stamp the database holds within `horizon`, after a clock rebase
+ * moved the operations that carried other ones. The versions of the records count too: they
+ * outlive operations that were compacted away.
  *
  * @param tx - The rebase's transaction
- * @param newest - The newest stamp the log holds after the rebase
  * @param horizon - The latest wall time an operation of this device can rightly carry
+ * @param fallback - The stamp for a database that holds none
  * @returns The stamp every new write must sort after
  */
 export async function settleClockMark(
 	tx: Transaction,
-	newest: HLCTimestamp,
+	schema: SchemaDefinition,
 	horizon: number,
+	fallback: HLCTimestamp,
 ): Promise<HLCTimestamp> {
-	const rows = await tx.query<{ value: string }>('SELECT value FROM _kora_meta WHERE key = ?', [
-		CLOCK_MARK_META_KEY,
-	])
-	const mark = parseStamp(rows[0]?.value)
-	const settled =
-		mark !== null && mark.wallTime <= horizon && HybridLogicalClock.compare(mark, newest) > 0
-			? mark
-			: newest
+	const before = HybridLogicalClock.serialize({ wallTime: horizon + 1, logical: 0, nodeId: '' })
+	let newest: string | null = null
+	for (const collection of Object.keys(schema.collections)) {
+		const rows = await tx.query<{ stamp: string | null }>(
+			`SELECT MAX(timestamp) AS stamp FROM ${quoteIdent(`_kora_ops_${collection}`)} WHERE timestamp < ?
+			 UNION ALL SELECT MAX(_version) FROM ${quoteIdent(collection)} WHERE _version < ?`,
+			[before, before],
+		)
+		for (const { stamp } of rows) {
+			if (stamp !== null && (newest === null || stamp > newest)) newest = stamp
+		}
+	}
+	const settled = parseStamp(newest) ?? fallback
 	await tx.execute('INSERT OR REPLACE INTO _kora_meta (key, value) VALUES (?, ?)', [
 		CLOCK_MARK_META_KEY,
 		HybridLogicalClock.serialize(settled),
