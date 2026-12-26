@@ -6164,6 +6164,9 @@ type ScopeVisibility = 'none' | 'shown' | 'hidden'
  * a marker written before positions existed) the order cannot be told. The rule of
  * earlier releases then holds: a server scope entry or a new insert shows the record
  * again; an update, a delete or a duplicate of an ordinary operation does not.
+ *
+ * Position 0 is before everything: a server sends it with a scope entry that only makes a
+ * place for a record another one names, and says nothing about whether it may be shown.
  */
 async function scopeVisibilityAfter(
 	tx: Transaction,
@@ -6179,8 +6182,8 @@ async function scopeVisibilityAfter(
 	if (marker === undefined) return 'none'
 	const hiddenAt = marker.position === null ? null : Number(marker.position)
 	const shown =
-		position !== undefined && hiddenAt !== null
-			? position > hiddenAt
+		position !== undefined && (hiddenAt !== null || position === 0)
+			? position > (hiddenAt ?? 0)
 			: isScopeEntryOperation(op) || (!duplicate && op.type === 'insert')
 	if (!shown) return 'hidden'
 	await tx.execute('DELETE FROM _kora_scope_retractions WHERE collection = ? AND record_id = ?', [

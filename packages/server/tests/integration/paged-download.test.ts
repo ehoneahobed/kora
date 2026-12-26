@@ -5,10 +5,14 @@
  *
  * Runs on the memory store, or on Postgres with KORA_REPRO_STORE=postgres.
  */
+import { anyone, defineSchema, member, memberOfKey, or, owner, t, where } from '@korajs/core'
 import { recordMatchesCollectionScope } from '@korajs/core/internal'
 import type { SyncMessage } from '@korajs/sync'
 import { scopeViewKey } from '@korajs/sync/internal'
 import { afterEach, describe, expect, test, vi } from 'vitest'
+import { decodeRescopeProgress } from '../../src/session/rescope-token'
+import type { MemoryServerStore } from '../../src/store/memory-server-store'
+import { createSqliteServerStore } from '../../src/store/sqlite-server-store'
 import {
 	type Harness,
 	type TestClient,
@@ -16,7 +20,7 @@ import {
 	makeOp,
 	sendAndAwaitAck,
 } from '../repro/rt-fixture'
-import { FRESH, auth, controlClock, schema } from './access-review/shared'
+import { FRESH, auth, controlClock, pollDelivery, schema } from './access-review/shared'
 
 const PAGE = 10_000
 const COMMENTS = 60
@@ -125,6 +129,8 @@ function holds(device: Device): string[] {
 				if (r.afterOperations === index) held.delete(`${r.collection}/${r.recordId}`)
 			}
 			const key = `${op.collection}/${op.recordId}`
+			// A place for a record another one names: a device keeps it hidden.
+			if (op.id.startsWith('scope-entry-parent-')) continue
 			if (op.type === 'delete') held.delete(key)
 			else held.set(key, { ...held.get(key), ...op.data, id: op.recordId })
 		}
@@ -519,6 +525,21 @@ describe('while a download runs', () => {
 		expect(holds(bob)).toEqual([])
 	})
 
+	test('a page nobody answered is not sent again once its group is taken away', async () => {
+		await setup()
+		await grant('d1')
+		const clock = controlClock()
+		const c = connect(harness, newDevice(), { stopAfter: 2 })
+		await vi.waitFor(() => expect(batchesOf(c.messages)).toHaveLength(2))
+		await revoke('d1')
+		const before = c.messages.length
+		for (let i = 0; i < 8; i++) {
+			clock.advance(61_000)
+			await new Promise((resolve) => setTimeout(resolve, 300))
+		}
+		expect(batchesOf(c.messages.slice(before)).flatMap((m) => m.operations)).toEqual([])
+	})
+
 	test('a page that got lost is sent again', async () => {
 		await setup()
 		await grant('d1')
@@ -653,4 +674,289 @@ describe('downloads take turns', () => {
 		clock.advance(11_000)
 		await finished(waiting)
 	})
+
+	test('devices that answer slowly do not keep every turn', async () => {
+		await setup({ fullDownloads: { maxConcurrent: 2 } })
+		await grant('d1')
+		const clock = controlClock()
+		const slow = [newDevice('slow-1'), newDevice('slow-2')].map((device) =>
+			connect(harness, device, { stopAfter: 2 }),
+		)
+		for (const c of slow) await vi.waitFor(() => expect(batchesOf(c.messages)).toHaveLength(2))
+		const waiting = connect(harness, newDevice('next'))
+		// Each answers every page just before its turn would count as stalled.
+		for (let round = 0; round < 6; round++) {
+			clock.advance(9_000)
+			for (const c of slow) {
+				const seen = batchesOf(c.messages)
+				if (seen.at(-1)?.isFinal) continue
+				c.send({
+					type: 'acknowledgment',
+					messageId: `ack-${round}-${Math.random()}`,
+					acknowledgedMessageId: seen.at(-1)?.messageId ?? '',
+					lastSequenceNumber: 0,
+					deliverySequence: 0,
+				})
+			}
+			await new Promise((resolve) => setTimeout(resolve, 100))
+		}
+		await finished(waiting)
+		for (const c of slow) expect(batchesOf(c.messages).some((m) => m.isFinal)).toBe(false)
+	})
+
+	test('a device goes on receiving its other groups while a large new one waits and comes', async () => {
+		await setup({ fullDownloads: { maxConcurrent: 1 } })
+		await makeDocument('d2')
+		await grant('d1')
+		const bob = newDevice()
+		const before = connect(harness, bob)
+		await finished(before)
+		const slow = connect(harness, newDevice('slow'), { stopAfter: 2 })
+		await vi.waitFor(() => expect(batchesOf(slow.messages)).toHaveLength(2))
+		await grant('d2')
+		await vi.waitFor(() =>
+			expect(before.messages).toContainEqual(expect.objectContaining({ code: 'SCOPE_CHANGED' })),
+		)
+		const c = connect(harness, bob)
+		const change = (recordId: string) =>
+			write([
+				{
+					collection: 'comments',
+					recordId,
+					data: { documentId: 'd1', body: 'new', authorId: 'ann' },
+				},
+			])
+		for (const name of ['d1-live-1', 'd1-live-2']) {
+			await change(name)
+			await vi.waitFor(() => expect(holds(bob)).toContain(`comments/${name}`), { timeout: 2_000 })
+		}
+		// All of it while the new group has not begun, and without a claim to be complete.
+		expect(holds(bob).filter((key) => key.startsWith('comments/d2'))).toEqual([])
+		expect(batchesOf(c.messages).some((m) => m.isFinal)).toBe(false)
+		expect(bob.rulesKey).toMatch(/^kora:partial:/)
+		slow.client.disconnect()
+		await finished(c)
+		expect(holds(bob)).toEqual(
+			[
+				...commentKeys('d1'),
+				...commentKeys('d2'),
+				'comments/d1-live-1',
+				'comments/d1-live-2',
+				'documents/d1',
+				'documents/d2',
+			].sort(),
+		)
+	})
+})
+
+describe('what the last pages leave open', () => {
+	test('the real rules key comes when the device got to where the download was planned', async () => {
+		await setup()
+		await grant('d1')
+		// Written after the grant, so that the stream brings it too, in several batches.
+		await write(
+			Array.from({ length: 80 }, (_, i) => ({
+				collection: 'comments',
+				recordId: `d1-later-${i}`,
+				data: { documentId: 'd1', body: 'z'.repeat(1_000), authorId: 'ann' },
+			})),
+		)
+		const through = await harness.store.getMaxDeliverySequence()
+		const c = connect(harness, newDevice())
+		await finished(c)
+		const below = batchesOf(c.messages).filter((m) => (m.maxDeliverySequence ?? 0) < through)
+		// Of the pages, and of the stream after them.
+		expect(below.filter((m) => m.maxDeliverySequence === 0).length).toBeGreaterThan(3)
+		expect(below.filter((m) => m.maxDeliverySequence !== 0).length).toBeGreaterThan(3)
+		for (const m of below) expect(m.accessRulesKey).toMatch(/^kora:partial:/)
+		const last = batchesOf(c.messages).at(-1)
+		expect(last?.isFinal).toBe(true)
+		expect(last?.accessRulesKey).toMatch(/^[0-9a-f]{32}$/)
+	})
+
+	test('a record is not shown in a group before the device is told of the group', async () => {
+		await setup()
+		await makeDocument('d2', 1)
+		await makeDocument('d3', 1)
+		await grant('d1')
+		const bob = newDevice()
+		const c = connect(harness, bob)
+		await finished(c)
+		const before = c.messages.length
+		// It passes through his group on its way to one he joins afterwards. Written by another
+		// server on the same data, so that this one finds all of it at once.
+		const other = await createHarness(schema, auth, {}, harness.store)
+		const kora = other.server.getKoraContext()
+		for (const documentId of ['d1', 'd2']) {
+			await kora.apply({
+				type: 'update',
+				collection: 'comments',
+				recordId: 'd3-c000',
+				data: { documentId },
+			})
+		}
+		await other.server.access.grant({ userId: 'bob', group: ['documents', 'd2'], role: 'view' })
+		await pollDelivery(harness.server)
+		await vi.waitFor(() => expect(holds(bob)).toContain('documents/d2'))
+		const operations = batchesOf(c.messages.slice(before)).flatMap((m) => m.operations)
+		const newGroup = operations.findIndex((op) => op.recordId === 'd2-c000')
+		expect(newGroup).toBeGreaterThan(0)
+		// It comes with the group, not with the write that took it past his.
+		const shown = operations.flatMap((op, index) =>
+			op.recordId === 'd3-c000' && op.data?.documentId === 'd2' ? [index] : [],
+		)
+		expect(shown).toHaveLength(1)
+		expect(shown[0]).toBeGreaterThan(newGroup)
+		expect(holds(bob)).toContain('comments/d3-c000')
+	})
+
+	test('a write the device made before a re-scope, and sent after it, comes back', async () => {
+		await setup()
+		await makeDocument('d2')
+		await grant('d1')
+		const bob = newDevice()
+		const before = connect(harness, bob)
+		await finished(before)
+		before.client.disconnect()
+		const write = makeOp('bob-node', 1, {
+			collection: 'comments',
+			recordId: 'mine',
+			data: { documentId: 'd1', body: 'offline', authorId: 'bob' },
+		})
+		// He leaves the group and joins it again: his device drops the group's records, and
+		// this one with them once the server has the write.
+		await revoke('d1')
+		await grant('d1')
+		const c = connect(harness, bob)
+		await finished(c)
+		await sendAndAwaitAck(c, [write])
+		await pollDelivery(harness.server)
+		await vi.waitFor(() => expect(holds(bob)).toContain('comments/mine'))
+	})
+})
+
+/** Records that name one of their own kind, in a group of bob's. */
+const chainSchema = defineSchema({
+	version: 1,
+	relations: {
+		previous: {
+			from: 'comments',
+			field: 'previousId',
+			to: 'comments',
+			type: 'many-to-one',
+			onDelete: 'no-action',
+		},
+	},
+	access: {
+		memberships: 'members',
+		roles: ['view', 'manage'],
+		groups: { documents: { owner: 'ownerId', role: 'manage' } },
+	},
+	collections: {
+		members: {
+			fields: { userId: t.string(), group: t.string(), role: t.string() },
+			access: { read: memberOfKey('group', 'manage') },
+		},
+		documents: {
+			fields: { title: t.string(), ownerId: t.string().stamp('userId') },
+			access: { read: member('id'), create: owner('ownerId') },
+		},
+		comments: {
+			fields: {
+				documentId: t.string(),
+				previousId: t.string().optional(),
+				body: t.string(),
+				open: t.boolean().default(false),
+			},
+			access: {
+				read: or(member('documentId', 'manage', { group: 'documents' }), where({ open: true })),
+				write: anyone({ writes: true }),
+			},
+		},
+	},
+})
+
+/** Ann's document d1 with the comments of `rows`, on a fresh SQLite store. */
+async function setupChain(
+	bytes: number,
+	rows: Iterable<{ id: string; data: Record<string, unknown> }>,
+): Promise<void> {
+	sequence = 0
+	harness = await createHarness(
+		chainSchema,
+		auth,
+		{ deliveryBatchBytes: bytes },
+		createSqliteServerStore({ filename: ':memory:' }) as unknown as MemoryServerStore,
+	)
+	const kora = harness.server.getKoraContext()
+	const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+		kora.apply({ type: 'insert', collection, recordId, data })
+	await insert('documents', 'd1', { title: 'd1', ownerId: 'ann' })
+	for (const { id, data } of rows) await insert('comments', id, { documentId: 'd1', ...data })
+}
+
+describe('records that name each other', () => {
+	for (const order of ['forward', 'backward'] as const) {
+		test(`a chain of 2,000 with its ids ${order} costs one read a page and holds up nothing`, async () => {
+			const count = 2_000
+			const id = (i: number): string =>
+				`c${String(order === 'forward' ? i : count - i).padStart(6, '0')}`
+			await setupChain(
+				100_000,
+				Array.from({ length: count }, (_, i) => ({
+					id: id(i),
+					data: { body: 'x'.repeat(200), ...(i > 0 ? { previousId: id(i - 1) } : {}) },
+				})),
+			)
+			await harness.server.access.grant({
+				userId: 'bob',
+				group: ['documents', 'd1'],
+				role: 'manage',
+			})
+			const pages = vi.spyOn(harness.store, 'readCollectionPage')
+			let stall = 0
+			let last = performance.now()
+			const watch = setInterval(() => {
+				stall = Math.max(stall, performance.now() - last)
+				last = performance.now()
+			}, 10)
+			const bob = newDevice()
+			const c = connect(harness, bob, { handshake: { acceptedScopeKey: undefined } })
+			await finished(c)
+			clearInterval(watch)
+			expect(holds(bob).filter((key) => key.startsWith('comments/'))).toHaveLength(count)
+			const sent = batchesOf(c.messages).length
+			expect(sent).toBeGreaterThan(10)
+			expect(pages.mock.calls.length).toBeLessThan(sent * 2)
+			for (const m of batchesOf(c.messages)) expect(bytesOf(m)).toBeLessThanOrEqual(110_000)
+			// Walking the chain for each of its records took minutes.
+			expect(stall).toBeLessThan(1_000)
+		}, 60_000)
+	}
+
+	test('the position kept by the device names no record its user may not read', async () => {
+		await setupChain(1_000, [
+			...Array.from({ length: 1_050 }, (_, i) => ({
+				id: `hidden-${String(i).padStart(6, '0')}`,
+				data: { body: 'secret' },
+			})),
+			...Array.from({ length: 10 }, (_, i) => ({
+				id: `open-${i}`,
+				data: { body: 'x'.repeat(200), open: true, previousId: 'hidden-000001' },
+			})),
+		])
+		const bob = newDevice()
+		const c = connect(harness, bob, { handshake: { acceptedScopeKey: undefined } })
+		await finished(c)
+		const cursors = batchesOf(c.messages).map(
+			(m) => decodeRescopeProgress(m.accessRulesKey ?? null)?.cursor,
+		)
+		expect(cursors.filter((cursor) => cursor && cursor !== 'done').length).toBeGreaterThan(2)
+		expect(JSON.stringify(cursors)).not.toContain('hidden')
+		// The one a record of his names, by its name alone.
+		const hidden = batchesOf(c.messages)
+			.flatMap((m) => m.operations)
+			.filter((op) => op.recordId.startsWith('hidden'))
+		expect(hidden.map((op) => [op.recordId, op.data])).toEqual([['hidden-000001', {}]])
+	}, 60_000)
 })

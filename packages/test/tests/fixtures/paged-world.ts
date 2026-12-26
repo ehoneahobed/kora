@@ -349,6 +349,8 @@ export class Device {
 	private transport: ReturnType<typeof createServerTransportPair>['client'] | null = null
 	/** The app dies each time right after a batch is committed: nothing saved later is kept. */
 	diesAfterCommit = false
+	/** Every batch the server sent it, over all its connections. */
+	readonly received: Extract<SyncMessage, { type: 'operation-batch' }>[] = []
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -427,6 +429,7 @@ export class Device {
 	/** Checks every message on its way to the device. */
 	private inspect(message: SyncMessage): void {
 		if (message.type !== 'operation-batch') return
+		this.received.push(message)
 		if (!message.accessRulesKey?.startsWith('kora:partial:page:')) return
 		this.world.pages += 1
 		if (message.isFinal) this.world.faults.push(`${this.name}: a page was marked final`)
