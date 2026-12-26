@@ -206,11 +206,11 @@ describe('a server put back from an older copy', () => {
 			for (const each of devices) each.online(true)
 			await settle(300)
 			// The server cannot take them yet. They keep their ids, and nobody counts them twice.
-			expect(a.status().pendingOperations).toBeGreaterThan(0)
 			for (const each of devices) {
 				expect((await each.get('items', item.id))?.stock, each.name).toBe(7)
 				expect(await sales(each), each.name).toEqual(before)
 			}
+			expect(a.status().pendingOperations).toBeGreaterThan(0)
 			sleepAll(11 * MINUTE)
 			await a.insert('sales', { n: 1 })
 			for (const each of devices) {
