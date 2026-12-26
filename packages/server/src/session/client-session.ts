@@ -3461,6 +3461,7 @@ export class ClientSession {
 		if (rebases) {
 			this.resumeDeltaCursor = null
 			if (this.clientDeliveryWatermark !== null) this.clientDeliveryWatermark = 0
+			this.clientAccessRulesKey = null
 			this.logger?.log({
 				timestamp: Date.now(),
 				level: 'info',
@@ -3484,6 +3485,10 @@ export class ClientSession {
 				this.clientDeliveryWatermark > serverMaxDelivery
 			) {
 				this.clientDeliveryWatermark = 0
+				// It may hold records of a group that only the lost part of the log let it join, and
+				// nothing in this log says that it left. Its key speaks of the other log, so it is
+				// narrowed to what it may read now and sent all of it.
+				this.clientAccessRulesKey = null
 			}
 		}
 		// What the response advertises as the delivery frontier. An operator-forced full
@@ -3566,6 +3571,8 @@ export class ClientSession {
 					details: { watermark: this.clientDeliveryWatermark },
 				})
 				this.clientDeliveryWatermark = 0
+				// As above: what it holds came from another log.
+				this.clientAccessRulesKey = null
 			}
 		}
 
@@ -4193,9 +4200,14 @@ export class ClientSession {
 			accessGrantsKey(this.grantedIntervals),
 		)
 		const reported = this.clientAccessRulesKey
-		const progress = this.usableProgress(rulesKey, watermark)
+		const progress = await this.usableProgress(rulesKey, watermark)
 		const caughtUp = progress?.cursor === 'done' && watermark >= progress.through
-		const full = progress !== null && !caughtUp ? progress.full : reported !== rulesKey && !caughtUp
+		// A device at 0 that names finished rules was sent back there (see the handshake) and cut
+		// off before it was narrowed: how it came by what it holds is not known any more.
+		const full =
+			progress !== null && !caughtUp
+				? progress.full
+				: (reported !== rulesKey || watermark === 0) && !caughtUp
 		const base = progress !== null && !caughtUp ? progress.base : watermark
 		const through = progress !== null && !caughtUp ? progress.through : this.accessRefreshedAtSeq
 		const formerAccess = full
@@ -4232,7 +4244,7 @@ export class ClientSession {
 			sentAt: now,
 		}
 		const plan: RescopeProgress = {
-			digest: this.rescopePlanDigest(rulesKey, base, through, full),
+			digest: await this.rescopePlanDigest(rulesKey, base, through, full),
 			rulesKey,
 			base,
 			through,
@@ -4302,7 +4314,10 @@ export class ClientSession {
 	}
 
 	/** The progress the client reported, if the unit it belongs to can go on. */
-	private usableProgress(rulesKey: string, watermark: number): RescopeProgress | null {
+	private async usableProgress(
+		rulesKey: string,
+		watermark: number,
+	): Promise<RescopeProgress | null> {
 		const progress = decodeRescopeProgress(this.clientAccessRulesKey)
 		if (progress === null || progress.rulesKey !== rulesKey) return null
 		// An operator asked for a full resync after these pages went out: they do not count.
@@ -4313,24 +4328,25 @@ export class ClientSession {
 			progress.cursor === 'done' ? watermark >= progress.base : watermark === progress.base
 		if (!inPlace) return null
 		const { base, through, full } = progress
-		return this.rescopePlanDigest(rulesKey, base, through, full) === progress.digest
+		return (await this.rescopePlanDigest(rulesKey, base, through, full)) === progress.digest
 			? progress
 			: null
 	}
 
 	/** The digest of a unit planned now with these bounds (see {@link rescopeDigest}). */
-	private rescopePlanDigest(
+	private async rescopePlanDigest(
 		rulesKey: string,
 		base: number,
 		through: number,
 		full: boolean,
-	): string {
+	): Promise<string> {
 		const schema = this.store.getSchema()
 		return rescopeDigest({
 			rulesKey,
 			viewKey: this.deliveryViewKey(),
 			userId: this.accessPrincipal.userId,
 			historyEpoch: this.historyEpoch,
+			log: (await this.store.getDeliveryAnchor?.(through)) ?? null,
 			schemaVersion: this.schemaVersion,
 			order: schema ? parentsFirst(schema, Object.keys(schema.collections)) : [],
 			base,
@@ -4456,9 +4472,8 @@ export class ClientSession {
 			await this.refreshAccessGrant()
 		}
 		if (this.isClosed() || this.refuseIfAccessUnenforceable()) return false
-		if (this.rescopePlanDigest(plan.rulesKey, plan.base, plan.through, plan.full) === plan.digest) {
-			return true
-		}
+		const { rulesKey, base, through, full } = plan
+		if ((await this.rescopePlanDigest(rulesKey, base, through, full)) === plan.digest) return true
 		this.terminate('SCOPE_CHANGED')
 		return false
 	}

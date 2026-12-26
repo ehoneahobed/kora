@@ -152,7 +152,8 @@ of the last group in the unit.
 - **Nothing the device may not read is sent.** The memberships are read again before each page, after
   its records were read. If the plan no longer stands, the session ends.
 - **It resumes.** The provisional key holds the position, `base`, `through`, and a digest of what the
-  unit was planned from (rules, index generation, view, schema version, history epoch, memberships).
+  unit was planned from (rules, index generation, view, schema version, history epoch, memberships,
+  and the operation at `through`, which tells a log put back from a copy from the one before).
   The server compares the digest at the handshake: the same, and it goes on after the last page
   stored; different, and it plans a new unit. A group joined after `through` is not part of the
   digest, so it does not throw a download away. It comes with the stream.
@@ -163,6 +164,10 @@ of the last group in the unit.
   them just before the record. A record whose parent cannot be sent at all is left out of the pages
   and logged. If the device may still hold that parent from before, the record is tried first.
 - **It always makes progress.** One page stored is one page fewer, whatever ends the connection.
+- **A log that went back proves nothing.** A device sent back to 0 because its place belongs to
+  another log may hold records of a group that this log never let it join. Its rules key does not
+  count then, nor does a finished key at watermark 0 (it was cut off before it was narrowed): it is
+  re-scoped in full.
 - **Leftovers go.** The narrowing of a new plan drops what an abandoned download may have left of a
   group joined since that download was planned: the history gate hides the retractions that would
   otherwise remove it. The device's own writes to such a group that were still unsent are sent back to
@@ -209,8 +214,8 @@ Two rules of the ordinary stream cover records that move between groups while a 
   `delivery-position.test.ts`; wire: `packages/sync/src/protocol/delivery-fields-wire.test.ts`.
 - End to end: `packages/test/tests/delivery-watermark-convergence.test.ts` and
   `delivery-log-rewind.test.ts`. `paged-download-convergence.test.ts` runs random histories of
-  writes, moves, grants, rule deploys, cut connections and restarts, and compares every device with
-  what the rules let it read.
+  writes, moves, grants, rule deploys, cut connections, restarts and servers put back from a copy, and
+  compares every device with what the rules let it read.
 - Chaos (`ChaosTransport.dropPredicate` for deterministic faults): drop one streaming relay,
   deliver a later operation, reconnect, and the dropped one is recovered; a retriable apply
   failure mid-initial-sync is retried after resume, not skipped; for a scoped client a drop-gap is

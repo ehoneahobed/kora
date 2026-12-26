@@ -1,7 +1,7 @@
 /**
  * Full downloads in pages, against everything that can happen meanwhile: random histories of
  * writes, deletes, moves between groups, grants, revokes, role changes, rule deploys, cut
- * connections and server restarts, with real devices. At the end every device must hold exactly
+ * connections, server restarts and a server put back from an older copy, with real devices. At the end every device must hold exactly
  * what the rules let its user read, whatever it went through, and on the way it must never call
  * itself complete too early, never be sent a page with a record it may not read, and never lose
  * a write of its own without saying so.
@@ -11,7 +11,9 @@
  * from another built checkout (a released version), to test it against this server.
  * `KORA_CONVERGENCE_STORE=sqlite|postgres` picks the server's store (Postgres: KORA_PG_TEST_URL).
  */
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { anyone, defineSchema, member, memberOfKey, owner, t } from '@korajs/core'
@@ -51,6 +53,9 @@ function makeSchema(commentsRole: 'view' | 'edit', related: boolean): SchemaDefi
 						commentDocument: names('comments', 'documentId', 'documents'),
 						commentReply: names('comments', 'replyTo', 'comments'),
 						commentLabel: names('comments', 'labelId', 'labels'),
+						commentKind: names('comments', 'kindId', 'kinds'),
+						labelKind: names('labels', 'kindId', 'kinds'),
+						kindKind: names('kinds', 'partOf', 'kinds'),
 						draftDocument: names('drafts', 'documentId', 'documents'),
 					},
 				}
@@ -80,6 +85,7 @@ function makeSchema(commentsRole: 'view' | 'edit', related: boolean): SchemaDefi
 					body: t.string(),
 					replyTo: t.string().optional(),
 					labelId: t.string().optional(),
+					kindId: t.string().optional(),
 				},
 				access: {
 					read: member('documentId', commentsRole, { group: 'documents' }),
@@ -97,7 +103,12 @@ function makeSchema(commentsRole: 'view' | 'edit', related: boolean): SchemaDefi
 				},
 			},
 			// No access rules: it comes with the ordinary stream, after the pages.
-			labels: { fields: { name: t.string() } },
+			labels: { fields: { name: t.string(), kindId: t.string().optional() } },
+			// Everyone reads it, so joining a group changes nothing about it.
+			kinds: {
+				fields: { name: t.string(), partOf: t.string().optional() },
+				access: { read: anyone(), write: anyone({ writes: true }) },
+			},
 		},
 	})
 }
@@ -199,6 +210,29 @@ async function openStore(): Promise<ServerStore> {
 	return new MemoryServerStore()
 }
 
+/** A store in a file, which can be put back from a copy. */
+class FileStore {
+	private readonly dir = mkdtempSync(join(tmpdir(), 'kora-paged-'))
+	private readonly file = join(this.dir, 'server.db')
+	private readonly copy = join(this.dir, 'copy.db')
+
+	open(): ServerStore {
+		return createSqliteServerStore({ filename: this.file })
+	}
+
+	/** Both only while the store is closed: then the file is all there is. */
+	keepCopy(): void {
+		copyFileSync(this.file, this.copy)
+	}
+	putBack(): void {
+		for (const suffix of ['-wal', '-shm']) rmSync(`${this.file}${suffix}`, { force: true })
+		copyFileSync(this.copy, this.file)
+	}
+	remove(): void {
+		rmSync(this.dir, { recursive: true, force: true })
+	}
+}
+
 class World {
 	readonly devices: Device[] = []
 	schema: SchemaDefinition
@@ -212,9 +246,14 @@ class World {
 
 	constructor(
 		readonly client: ClientPackages,
-		readonly store: ServerStore,
-		readonly settings: { deliveryBatchBytes: number; batchSize: number },
+		public store: ServerStore,
+		readonly settings: {
+			deliveryBatchBytes: number
+			batchSize: number
+			deliveryPollIntervalMs?: number
+		},
 		readonly related: boolean,
+		private readonly file: FileStore | null = null,
 	) {
 		this.schema = makeSchema('view', related)
 		this.server = this.serve()
@@ -246,6 +285,23 @@ class World {
 		this.server = this.serve()
 	}
 
+	/** Stop, copy the database or put it back from the copy, and start again without saying so. */
+	async stopAnd(work: 'keepCopy' | 'putBack'): Promise<void> {
+		if (!this.file) throw new Error('This world has no file')
+		for (const device of this.devices) await device.disconnect()
+		await this.server.stop()
+		await this.store.close()
+		this.file[work]()
+		this.store = this.file.open()
+		await this.store.setSchema(this.schema)
+		this.server = this.serve()
+	}
+
+	/** Another server on the same data: what is written there reaches this one when it looks. */
+	another(): KoraSyncServer {
+		return this.serve()
+	}
+
 	async rows(collection: string): Promise<Row[]> {
 		return (await this.store.queryCollection(collection)) as Row[]
 	}
@@ -272,6 +328,8 @@ class World {
 				may(row.documentId, this.commentsRole),
 			),
 			drafts: (await this.rows('drafts')).filter((row) => may(row.documentId, 'edit')),
+			labels: await this.rows('labels'),
+			kinds: await this.rows('kinds'),
 		}
 	}
 
@@ -279,6 +337,7 @@ class World {
 		for (const device of this.devices) await device.close()
 		await this.server.stop()
 		await this.store.close()
+		this.file?.remove()
 	}
 }
 
@@ -336,6 +395,11 @@ class Device {
 		let batches = 0
 		const deliver = client._receiveFromServer.bind(client)
 		client._receiveFromServer = (message: SyncMessage) => {
+			// Cut after 0: the answer to the handshake arrives, and nothing of what follows it.
+			if (cutAfter === 0 && message.type === 'operation-batch') {
+				void client.disconnect()
+				return
+			}
 			this.inspect(message)
 			deliver(message)
 			if (message.type === 'operation-batch' && ++batches >= cutAfter) {
@@ -404,7 +468,7 @@ const comparable = (collection: string, rows: Row[]): string[] =>
 		.map((row) =>
 			collection === 'documents'
 				? `${row.id} ${String(row.title)}`
-				: `${row.id} ${String(row.documentId)} ${String(row.body)}`,
+				: `${row.id} ${String(row.documentId ?? '-')} ${String(row.body ?? row.name)}`,
 		)
 		.sort()
 
@@ -413,11 +477,13 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 	const int = (n: number): number => Math.floor(next() * n)
 	const pick = <T>(list: readonly T[]): T | undefined => list[int(list.length)]
 	const related = seed % 2 === 0
+	const file = seed % 3 === 0 && STORE !== 'postgres' ? new FileStore() : null
 	const world = new World(
 		client,
-		await openStore(),
+		file ? file.open() : await openStore(),
 		{ deliveryBatchBytes: 700 + int(6_000), batchSize: 2 + int(40) },
 		related,
+		file,
 	)
 	const log: string[] = []
 	const users = ['bob', 'cat']
@@ -425,6 +491,9 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 	try {
 		await world.store.setSchema(world.schema)
 		let made = 0
+		/** Between taking the copy and putting it back: what is written now, the server forgets. */
+		let copied = false
+		const lost = new Set<string>()
 		const text = (): string => `${++made}-${'x'.repeat(int(300))}`
 		const apply = async (
 			type: 'insert' | 'update' | 'delete',
@@ -432,6 +501,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			recordId: string,
 			data?: Record<string, unknown>,
 		): Promise<void> => {
+			if (copied) lost.add(`${collection}/${recordId}`)
 			await world.server
 				.getKoraContext()
 				.apply({ type, collection, recordId, ...(data ? { data } : {}) })
@@ -439,6 +509,19 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		const documents = ['d1', 'd2', 'd3', 'd4']
 		/** Ids in no order, so that a record may come before or after the one it names. */
 		const newId = (kind: string): string => `${kind}${int(1_000_000)}-${++made}`
+		/** A kind, perhaps part of another new one. */
+		const newKind = async (): Promise<string> => {
+			const partOf = next() < 0.4 ? { partOf: await newKind() } : {}
+			const id = newId('k')
+			await apply('insert', 'kinds', id, { name: text(), ...partOf })
+			return id
+		}
+		const newLabel = async (): Promise<string> => {
+			const kind = next() < 0.4 ? { kindId: await newKind() } : {}
+			const id = newId('l')
+			await apply('insert', 'labels', id, { name: text(), ...kind })
+			return id
+		}
 		const newComment = async (documentId: string): Promise<void> => {
 			const names: Record<string, string> = {}
 			if (related && next() < 0.5) {
@@ -447,10 +530,8 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				)
 				if (other) names.replyTo = other.id
 			}
-			if (related && next() < 0.4) {
-				names.labelId = newId('l')
-				await apply('insert', 'labels', names.labelId, { name: text() })
-			}
+			if (related && next() < 0.4) names.labelId = await newLabel()
+			if (related && next() < 0.2) names.kindId = await newKind()
 			await apply('insert', 'comments', newId('c'), { documentId, body: text(), ...names })
 		}
 		/** Whether taking `id` out of its document leaves no record naming one that is not there. */
@@ -514,8 +595,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				if (dice < 0.72) {
 					const names: Record<string, string> = {}
 					if (related && collection === 'comments' && next() < 0.5) {
-						names.labelId = newId('l')
-						await apply('insert', 'labels', names.labelId, { name: text() })
+						names.labelId = await newLabel()
 						// A comment that answers nothing, so that no two ever answer each other.
 						const other = pick(
 							(await world.rows('comments')).filter(
@@ -576,7 +656,19 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				own.push({ device, collection: 'comments', id: row.id })
 			}
 		}
+		const copyAt = file ? 2 + int(10) : -1
+		const putBackAt = file ? copyAt + 1 + int(10) : -1
 		for (let i = 0; i < 24; i++) {
+			if (i === copyAt) {
+				log.push('a copy of the server is kept')
+				await world.stopAnd('keepCopy')
+				copied = true
+			}
+			if (i === putBackAt) {
+				log.push('the server is put back from the copy')
+				await world.stopAnd('putBack')
+				copied = false
+			}
 			await step()
 			for (let wait = int(6); wait > 0; wait--) await turn()
 			for (const device of world.devices) {
@@ -596,12 +688,18 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				for (const [collection, rows] of Object.entries(may)) {
 					const expected = comparable(collection, rows)
 					const got = comparable(collection, await device.rows(collection))
-					const missing = expected.filter((row) => !got.includes(row))
+					// The server forgot these writes, and a device that saw them has not.
+					const forgotten = (row: string): boolean =>
+						lost.has(`${collection}/${row.slice(0, row.indexOf(' '))}`)
+					const missing = expected.filter((row) => !got.includes(row) && !forgotten(row))
 					// A record the device made itself in a place it may write to but not read from
 					// is its own data, and stays.
 					const mine = own.filter((made) => made.device === device).map((made) => made.id)
 					const extra = got.filter(
-						(row) => !expected.includes(row) && !mine.some((id) => row.startsWith(`${id} `)),
+						(row) =>
+							!expected.includes(row) &&
+							!forgotten(row) &&
+							!mine.some((id) => row.startsWith(`${id} `)),
 					)
 					if (missing.length + extra.length > 0) {
 						wrong.push(
@@ -780,4 +878,134 @@ describe('a download whose records name each other', () => {
 		expect(made.leftOut).not.toEqual([])
 		await made.close()
 	}, 60_000)
+
+	/** Bob's comments in ann's document, each naming parents of another sort. */
+	const parents = {
+		'without access rules': { labelId: 'l1' },
+		'whose rules admit everyone': { kindId: 'k1' },
+		'in a chain through both': { labelId: 'l3' },
+	}
+	async function writeFamily(server: KoraSyncServer): Promise<void> {
+		const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+			server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+		// So many that the parents do not come with the batch the record is in.
+		for (let i = 0; i < 20; i++) await insert('kinds', `other${i}`, { name: 'other' })
+		await insert('labels', 'l1', { name: 'plain' })
+		await insert('kinds', 'k1', { name: 'plain' })
+		await insert('kinds', 'k2', { name: 'top' })
+		await insert('kinds', 'k3', { name: 'middle', partOf: 'k2' })
+		await insert('labels', 'l3', { name: 'end', kindId: 'k3' })
+	}
+	async function expectFamily(device: Device, child: string): Promise<void> {
+		expect(await ids(device)).toEqual([child])
+		expect((await device.rows('labels')).map((row) => row.id).sort()).toEqual(['l1', 'l3'])
+		const kinds = (await device.rows('kinds')).map((row) => row.id)
+		expect(kinds.filter((id) => id.startsWith('k')).sort()).toEqual(['k1', 'k2', 'k3'])
+		expect(kinds.filter((id) => id.startsWith('other'))).toHaveLength(20)
+	}
+
+	for (const [what, names] of Object.entries(parents)) {
+		// The join lies early in the log, the record and the parents it names late. A device that
+		// reads the log again from the start gets the record at the join, as it is now.
+		test(`a server put back from a copy: a parent ${what}`, async () => {
+			const file = new FileStore()
+			const made = new World(
+				await clientPackages(),
+				file.open(),
+				{ deliveryBatchBytes: 1024 * 1024, batchSize: 5 },
+				true,
+				file,
+			)
+			await made.store.setSchema(made.schema)
+			const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+				made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+			// The join is not the first thing in the log: the device stops at a place above 0.
+			for (let i = 0; i < 12; i++) await insert('kinds', `early${i}`, { name: 'early' })
+			await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+			await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+			const device = new Device(made, 'bob', 'bob')
+			await device.open()
+			made.devices.push(device)
+			await device.catchUp()
+			await made.stopAnd('keepCopy')
+			// The device gets past the copy, so that it has to start over after it is put back.
+			await insert('documents', 'd2', { title: 'forgotten', ownerId: 'ann' })
+			await device.catchUp()
+			await made.stopAnd('putBack')
+
+			await writeFamily(made.server)
+			await insert('comments', 'child', comment(names))
+			await device.catchUp()
+			await expectFamily(device, 'child')
+			await made.close()
+		}, 60_000)
+
+		test(`a join in the middle of the stream: a parent ${what}`, async () => {
+			const made = new World(
+				await clientPackages(),
+				await openStore(),
+				// Long enough between two looks for all of it to be there at the next one.
+				{ deliveryBatchBytes: 1024 * 1024, batchSize: 1, deliveryPollIntervalMs: 1_000 },
+				true,
+			)
+			await made.store.setSchema(made.schema)
+			const other = made.another()
+			const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+				other.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+			await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+			const device = new Device(made, 'bob', 'bob')
+			await device.open()
+			made.devices.push(device)
+			await device.catchUp()
+			await other.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+			await writeFamily(other)
+			await insert('comments', 'child', comment(names))
+			for (const end = Date.now() + 10_000; Date.now() < end; ) {
+				if ((await device.rows('labels')).length === 2 && (await ids(device)).length === 1) break
+				await new Promise((resolve) => setTimeout(resolve, 20))
+			}
+			await expectFamily(device, 'child')
+			await other.stop()
+			await made.close()
+		}, 60_000)
+	}
+
+	for (const cut of [false, true]) {
+		// It was bob's only group, and nothing in the log that was put back says he was ever in it.
+		test(`a server put back from before the only join${cut ? ', and a device cut off at once' : ''}`, async () => {
+			const file = new FileStore()
+			const made = new World(
+				await clientPackages(),
+				file.open(),
+				{ deliveryBatchBytes: 1024 * 1024, batchSize: 5 },
+				true,
+				file,
+			)
+			await made.store.setSchema(made.schema)
+			const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+				made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+			await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+			await insert('comments', 'c1', comment())
+			const device = new Device(made, 'bob', 'bob')
+			await device.open()
+			made.devices.push(device)
+			await device.catchUp()
+			await made.stopAnd('keepCopy')
+			await made.server.access.grant({ userId: 'bob', group: ['documents', 'd1'], role: 'view' })
+			await device.catchUp()
+			expect(await ids(device)).toEqual(['c1'])
+
+			await made.stopAnd('putBack')
+			// Written on past the place the device was at, so that only its anchor tells.
+			for (let i = 0; i < 20; i++) await insert('kinds', `k${i}`, { name: 'later' })
+			if (cut) {
+				await device.connect(0)
+				await until(() => !device.connected(), 'the line to be cut')
+			}
+			await device.catchUp()
+			expect(await ids(device)).toEqual([])
+			expect(await device.rows('documents')).toEqual([])
+			await made.close()
+		}, 60_000)
+	}
 })

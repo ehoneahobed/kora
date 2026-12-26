@@ -13,8 +13,10 @@ Under access rules, a device's first download, and the full re-scope after a rul
 
 Devices on 1.0.0-beta.15 get pages too, without an update. An updated device works with a beta.15 server as before.
 
-Four faults of record delivery under access rules are fixed with it:
+Faults of record delivery under access rules that are fixed with it:
 
+- A device that read the log from the start again (a new one, or one whose server was put back from an older copy) stopped for good with `FOREIGN KEY constraint failed` when a record named one written later: the record came early, with the group that shows it, and its parent did not. The same happened to a connected device behind on a group it just joined. Devices blocked this way go on by themselves when they connect to an updated server. In an app of an earlier version that stays open meanwhile, `getStatus().phase` says `blocked` until it is reloaded, though everything arrives; an updated client clears it.
+- A device kept a group's records for good when the server was put back from a copy older than the user's only membership.
 - A device that lost a group while it was cut off right after receiving it kept the group's records.
 - A record that moved from a group the user had just joined to one they already had could be missing on their device.
 - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.

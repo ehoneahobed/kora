@@ -463,6 +463,28 @@ describe('download: apply what was delivered, quarantine what was not (W4)', () 
 		await engine.stop()
 	})
 
+	test('a block ends when the stream passes its place, though the operation comes under another id', async () => {
+		// A server that is updated may send the same record as another entry, with its parent first.
+		const apply = vi.fn(async (op: Operation) => {
+			if (op.id === 'old-entry') throw new Error('FOREIGN KEY constraint failed')
+			return 'applied' as const
+		})
+		const persisted = makeState()
+		const { engine, server } = await start(makeStore([], apply), persisted.state)
+		server.send(deliveryBatch('b1', [remote('old-entry')], 0, 1))
+		await flush()
+		expect(engine.getStatus().blockedFailure?.operationId).toBe('old-entry')
+		// A page of a full download leaves the watermark where it is: it proves nothing.
+		server.send(deliveryBatch('page', [remote('parent')], 0, 0))
+		await flush()
+		expect(engine.getStatus().blockedFailure).not.toBeNull()
+		server.send(deliveryBatch('b2', [remote('new-entry')], 0, 1))
+		await flush()
+		expect(persisted.watermark()).toBe(1)
+		expect(engine.getStatus().blockedFailure).toBeNull()
+		await engine.stop()
+	})
+
 	test('a far-future op is quarantined without being applied, and later ops flow (SYNC-7)', async () => {
 		const apply = vi.fn(async (_op: Operation) => 'applied' as const)
 		const persisted = makeState()

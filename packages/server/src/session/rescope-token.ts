@@ -92,6 +92,11 @@ export interface RescopePlanInputs {
 	readonly viewKey: string
 	readonly userId: string | null
 	readonly historyEpoch: string | null
+	/**
+	 * The newest operation at `through`. In a log put back from a copy and written on, another one
+	 * is there, and what the pages held may never have happened.
+	 */
+	readonly log: string | null
 	readonly schemaVersion: number
 	/** The collections in the order they are walked: a cursor means nothing in another one. */
 	readonly order: readonly string[]
@@ -131,6 +136,7 @@ export function rescopeDigest(inputs: RescopePlanInputs): string {
 				inputs.viewKey,
 				inputs.userId,
 				inputs.historyEpoch,
+				inputs.log,
 				inputs.schemaVersion,
 				inputs.order,
 				inputs.base,

@@ -4126,6 +4126,8 @@ export class SyncEngine {
 			this.hasInFlightDeliveryBatch = false
 			return
 		}
+		// Kept, because the context follows what is committed.
+		const startedAt = context?.watermark ?? null
 		const outcome =
 			isDeliveryBatch && context !== null
 				? await this.applyBatchIntoStaging(msg, operations, context)
@@ -4180,6 +4182,7 @@ export class SyncEngine {
 			this.deliveryGapRepeatCount = 0
 			this.lastDeliveryGapKey = null
 			const watermark = Math.max(context.watermark, msg.maxDeliverySequence)
+			const movesOn = startedAt !== null && watermark > startedAt
 			if (!progressCommitted) {
 				const written = await this.commitDeliveryProgress(context, {
 					kind: 'write',
@@ -4219,9 +4222,12 @@ export class SyncEngine {
 			) {
 				this.recordDeliveryAnchor(context.signature, watermark, msg.deliveryAnchor)
 			}
+			// The stream has no gaps, so past the watermark it stood at nothing blocks it any more.
+			// The operation itself may never come again: an entry gets another id when the server
+			// builds it anew.
 			if (
 				this.blockedFailure &&
-				received.some((op) => op.id === this.blockedFailure?.operationId)
+				(movesOn || received.some((op) => op.id === this.blockedFailure?.operationId))
 			) {
 				const recovered = this.blockedFailure
 				this.blockedFailure = null
