@@ -199,6 +199,12 @@ Two rules of the ordinary stream cover records that move between groups while a 
   bad operation blocks later ones in that view.
 - A never-seen or evicted view back-fills from 0; for large datasets this costs a full scan of
   the server's log for that scope (deduplicated on the client).
+- The anchor is stored in the transaction that moves the watermark. Clients up to 1.0.0-beta.15
+  stored it afterwards: cut off in between, they report a watermark without an anchor, and a
+  server put back from a copy and written past that watermark is not recognized. The server
+  cannot take a missing anchor for a rewound log, because a device whose line drops often would
+  start over each time. A batch applied operation by operation (after its transaction failed, or
+  with a narrowing) and cut off half way leaves what it applied under the old watermark.
 - Without a `historyEpoch`, a restore is recognized only by position and anchor, and only an
   operation's author sends it again.
 - The client-to-server direction still relies on the version vector plus server

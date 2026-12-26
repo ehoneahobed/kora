@@ -419,11 +419,16 @@ export interface SyncStatePersistence {
 	/**
 	 * `completion` (a final delivery batch) sets the view's completion mark in the SAME
 	 * transaction as the watermark, so a mark never exists without its watermark.
+	 *
+	 * `anchor` names the server's operation at that watermark, and belongs in the same
+	 * transaction too: without it a device that stops in between cannot tell a server that was
+	 * put back from a copy. A layer that ignores it is given `saveDeliveryAnchor` afterwards.
 	 */
 	saveDeliveryWatermark?(
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void>
 	/** Record that a delivery unit is about to apply operations (offline readiness). */
 	openOfflineUnit?(unit: OfflineUnitKey): Promise<void>
@@ -502,7 +507,12 @@ export interface SyncStatePersistence {
 	 */
 	saveQuarantine?(
 		entries: QuarantinedOperation[],
-		watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		watermark?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void>
 	/** Every quarantined operation, oldest delivery first. */
 	loadQuarantine?(): Promise<QuarantinedOperation[]>

@@ -35,13 +35,19 @@ export interface SyncStoreBatch {
 	/** Record quarantined operations, and the watermark advance when given. */
 	saveQuarantine(
 		entries: QuarantinedOperation[],
-		watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		watermark?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void>
-	/** Persist a view's delivery watermark (and the completion mark of a final batch). */
+	/** Persist a view's delivery watermark (with a final batch's completion mark, and the anchor). */
 	saveDeliveryWatermark(
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void>
 	/**
 	 * Run `effect` after the batch committed, in order with the store's own notifications.

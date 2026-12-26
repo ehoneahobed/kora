@@ -347,6 +347,8 @@ class Device {
 	readonly store
 	private engine: InstanceType<ClientPackages['SyncEngine']> | null = null
 	private transport: ReturnType<typeof createServerTransportPair>['client'] | null = null
+	/** The app dies each time right after a batch is committed: nothing saved later is kept. */
+	diesAfterCommit = false
 	/** Local writes whose fate the device has not learned. */
 	readonly refused = new Set<string>()
 
@@ -406,11 +408,13 @@ class Device {
 				setImmediate(() => void client.disconnect())
 			}
 		}
+		const syncState = new StoreSyncStatePersistence(this.store)
+		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
 		const engine = new SyncEngine({
 			transport: client as unknown as SyncTransport,
 			store: new MergeAwareSyncStore(this.store, this.emitter),
 			queueStorage: new StoreQueueStorage(this.adapter),
-			syncState: new StoreSyncStatePersistence(this.store),
+			syncState,
 			config: { url: 'ws://test', schemaVersion: 1, auth: async () => ({ token: this.user }) },
 			emitter: this.emitter,
 		})
@@ -1008,4 +1012,45 @@ describe('a download whose records name each other', () => {
 			await made.close()
 		}, 60_000)
 	}
+
+	// Released clients save the proof of which log they follow after the batch, not with it.
+	test.skipIf(CLIENT_FROM !== undefined)(
+		'a server put back from before a removal, and an app that died right after storing it',
+		async () => {
+			const file = new FileStore()
+			const made = new World(
+				await clientPackages(),
+				file.open(),
+				{ deliveryBatchBytes: 1024 * 1024, batchSize: 50 },
+				true,
+				file,
+			)
+			await made.store.setSchema(made.schema)
+			const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+				made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+			const membership = { userId: 'bob', group: ['documents', 'd1'] as ['documents', string] }
+			await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+			await insert('comments', 'c1', comment())
+			await made.server.access.grant({ ...membership, role: 'view' })
+			const device = new Device(made, 'bob', 'bob')
+			await device.open()
+			made.devices.push(device)
+			await device.catchUp()
+			expect(await ids(device)).toEqual(['c1'])
+			await made.stopAnd('keepCopy')
+			await made.server.access.revoke(membership)
+			device.diesAfterCommit = true
+			await device.catchUp()
+			expect(await ids(device)).toEqual([])
+			await made.stopAnd('putBack')
+			device.diesAfterCommit = false
+
+			// The removal never happened there, and the log goes on past the device's place.
+			for (let i = 0; i < 20; i++) await insert('kinds', `k${i}`, { name: 'later' })
+			await device.catchUp()
+			expect(await ids(device)).toEqual(['c1'])
+			await made.close()
+		},
+		60_000,
+	)
 })

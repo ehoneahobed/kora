@@ -205,6 +205,7 @@ import {
 	saveUnappliedOperationsInTx,
 } from '../sync/sync-durability'
 import {
+	DELIVERY_ANCHOR_META_PREFIX,
 	DELIVERY_WATERMARK_META_KEY,
 	DELTA_CURSOR_META_KEY,
 	NODE_TOKEN_META_KEY,
@@ -503,7 +504,6 @@ function isSnapshotSuperseded(error: unknown): boolean {
 }
 
 /** `_kora_meta` key prefix of a view's delivery anchor; the view signature follows it. */
-const DELIVERY_ANCHOR_META_PREFIX = 'delivery_anchor:'
 
 /** Meta key: every collection table was relaxed (RT-101); later opens skip the check. */
 const VALUE_DOMAIN_RELAXED_META_KEY = 'value_domain_relaxed'
@@ -2045,8 +2045,8 @@ export class Store implements OperationLog {
 					read: (collection) => this.readInTransaction(direct, collection),
 					saveInboundQuarantine: (entries, watermark) =>
 						saveUnappliedOperationsInTx(direct, entries, watermark),
-					saveDeliveryWatermark: (signature, watermark, completion) =>
-						saveDeliveryWatermarkInTx(direct, signature, watermark, completion),
+					saveDeliveryWatermark: (signature, watermark, completion, anchor) =>
+						saveDeliveryWatermarkInTx(direct, signature, watermark, completion, anchor),
 					afterCommit: (effect) => {
 						effects.push(effect)
 					},
@@ -3784,10 +3784,11 @@ export class Store implements OperationLog {
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void> {
 		this.ensureOpen()
 		await this.clearOverlayOnWatermarkReset(signature, watermark)
-		await saveDeliveryWatermark(this.adapter, signature, watermark, completion)
+		await saveDeliveryWatermark(this.adapter, signature, watermark, completion, anchor)
 	}
 
 	/**
@@ -3958,7 +3959,12 @@ export class Store implements OperationLog {
 	 */
 	async saveInboundQuarantine(
 		entries: UnappliedOperation[],
-		watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		watermark?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void> {
 		this.ensureOpen()
 		await saveUnappliedOperations(this.adapter, entries, watermark)

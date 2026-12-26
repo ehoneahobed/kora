@@ -84,8 +84,9 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void> {
-		await this.store.saveDeliveryWatermark(signature, watermark, completion)
+		await this.store.saveDeliveryWatermark(signature, watermark, completion, anchor)
 	}
 
 	async openOfflineUnit(unit: OfflineUnitKey): Promise<void> {
@@ -155,7 +156,12 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 	/** Quarantine rows and the watermark advance commit in one store transaction (W4). */
 	async saveQuarantine(
 		entries: QuarantinedOperation[],
-		watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		watermark?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void> {
 		await this.store.saveInboundQuarantine(entries, watermark)
 	}

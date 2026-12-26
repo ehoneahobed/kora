@@ -656,16 +656,22 @@ export interface RemoteApplyBatch {
 	/** Record quarantined operations (and the watermark advance) in the batch's transaction. */
 	saveInboundQuarantine(
 		entries: UnappliedOperation[],
-		watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		watermark?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void>
 	/**
 	 * Persist a view's delivery watermark in the batch's transaction, with the completion
-	 * mark of a final batch (set in the same transaction).
+	 * mark of a final batch and the delivery anchor (set in the same transaction).
 	 */
 	saveDeliveryWatermark(
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void>
 	/**
 	 * Run `effect` once the batch committed, in registration order with the store's own

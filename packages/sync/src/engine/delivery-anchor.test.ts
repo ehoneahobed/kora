@@ -141,6 +141,18 @@ describe('client delivery anchors', () => {
 		expect(again.handshakes[0]?.lastDeliveryAnchor).toBe('server-op-3')
 	})
 
+	test('is saved together with the watermark, so that no stop can come between them', async () => {
+		const { state } = persistence()
+		const written: unknown[][] = []
+		state.saveDeliveryWatermark = async (...args) => void written.push(args)
+		const { server } = await connect(state)
+		server.send(batch('b1', [makeOp('o1', 1), makeOp('o2', 2)], 0, 3, 'server-op-3'))
+		await flush()
+		expect(
+			written.map(([signature, watermark, , anchor]) => [signature, watermark, anchor]),
+		).toEqual([['', 3, 'server-op-3']])
+	})
+
 	test('an anchor that belongs to another watermark is never reported', async () => {
 		const { state } = persistence({ '': 7 }, { '': { watermark: 5, anchor: 'older' } })
 		const { handshakes } = await connect(state)

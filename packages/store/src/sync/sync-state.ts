@@ -7,6 +7,8 @@ import { saveOfflineCompletionInTx } from './offline-marks'
 export const LAST_ACKED_SERVER_VECTOR_META_KEY = 'last_acked_server_vector'
 export const DELTA_CURSOR_META_KEY = 'delta_cursor'
 export const DELIVERY_WATERMARK_META_KEY = 'delivery_watermark'
+/** `_kora_meta` key prefix of a view's delivery anchor (the view signature follows). */
+export const DELIVERY_ANCHOR_META_PREFIX = 'delivery_anchor:'
 export const NODE_TOKEN_META_KEY = 'sync_node_token'
 export const HISTORY_EPOCH_META_KEY = 'sync_history_epoch'
 export const AUTHORITATIVE_NODE_IDS_META_KEY = 'sync_authoritative_node_ids'
@@ -237,28 +239,43 @@ export async function saveDeliveryWatermark(
 	signature: string,
 	watermark: number,
 	completion?: OfflineCompletion,
+	anchor?: string,
 ): Promise<void> {
-	if (completion) {
-		// The mark and the watermark commit together (offline-readiness design 4.1).
+	if (completion || anchor !== undefined) {
+		// The mark and the watermark commit together (offline-readiness design 4.1), and so does
+		// the anchor (see saveDeliveryWatermarkInTx).
 		await adapter.transaction(async (tx) => {
-			await saveDeliveryWatermarkInTx(tx, signature, watermark, completion)
+			await saveDeliveryWatermarkInTx(tx, signature, watermark, completion, anchor)
 		})
 		return
 	}
 	await saveDeliveryWatermarkInTx(adapter, signature, watermark)
 }
 
-/** Persist a view's delivery watermark through `tx` (a transaction, or the adapter). */
+/**
+ * Persist a view's delivery watermark through `tx` (a transaction, or the adapter).
+ *
+ * `anchor` names the server's operation at that watermark. It belongs in the same transaction:
+ * a device that stops between the two would come back with a watermark and no proof of which
+ * log it counts in, and a server put back from a copy could not tell.
+ */
 export async function saveDeliveryWatermarkInTx(
 	tx: Pick<Transaction, 'execute'> & Partial<Pick<Transaction, 'query'>>,
 	signature: string,
 	watermark: number,
 	completion?: OfflineCompletion,
+	anchor?: string,
 ): Promise<void> {
 	await tx.execute('INSERT OR REPLACE INTO _kora_meta (key, value) VALUES (?, ?)', [
 		deliveryWatermarkKey(signature),
 		String(watermark),
 	])
+	if (anchor !== undefined) {
+		await tx.execute('INSERT OR REPLACE INTO _kora_meta (key, value) VALUES (?, ?)', [
+			`${DELIVERY_ANCHOR_META_PREFIX}${signature}`,
+			JSON.stringify({ watermark, anchor }),
+		])
+	}
 	if (completion && tx.query) {
 		await saveOfflineCompletionInTx(
 			{ execute: tx.execute.bind(tx), query: tx.query.bind(tx) },

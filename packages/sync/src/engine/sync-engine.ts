@@ -4189,6 +4189,7 @@ export class SyncEngine {
 					watermark,
 					quarantined,
 					...(msg.isFinal ? { completion: this.buildOfflineCompletion(msg, watermark) } : {}),
+					...anchorOf(msg, watermark),
 				})
 				if (written.status === 'stale') {
 					this.lastOfflineCompletion = null
@@ -4202,6 +4203,7 @@ export class SyncEngine {
 				isFinal: msg.isFinal,
 				accessRulesKey: msg.accessRulesKey ?? null,
 				ack,
+				...anchorOf(msg, watermark),
 				...(outcome?.merged ? { mergedFrom: outcome.staging } : {}),
 				...(outcome && !outcome.merged ? { stagedInto: outcome.staging } : {}),
 			})
@@ -4211,16 +4213,6 @@ export class SyncEngine {
 				this.lastOfflineCompletion = null
 				this.hasInFlightDeliveryBatch = false
 				return
-			}
-			// The anchor names the server's newest operation at or below `max`: it belongs to
-			// the watermark only when the watermark is exactly `max`, and only to the live
-			// view (a staged stream's position is not the view's durable one).
-			if (
-				typeof msg.deliveryAnchor === 'string' &&
-				watermark === msg.maxDeliverySequence &&
-				!(outcome && !outcome.merged)
-			) {
-				this.recordDeliveryAnchor(context.signature, watermark, msg.deliveryAnchor)
 			}
 			// The stream has no gaps, so past the watermark it stood at nothing blocks it any more.
 			// The operation itself may never come again: an entry gets another id when the server
@@ -5023,6 +5015,8 @@ export class SyncEngine {
 								watermark,
 								quarantined: chunkQuarantined,
 								...(completion ? { completion } : {}),
+								// A staged stream's position is not the view's durable one.
+								...(replica === undefined ? anchorOf(msg, watermark) : {}),
 							})
 							if (written.status === 'stale') throw new StaleDeliveryBatch()
 						}
@@ -5678,6 +5672,7 @@ export class SyncEngine {
 						signature: at.signature,
 						watermark: change.watermark,
 						...(change.completion ? { completion: change.completion } : {}),
+						...(change.anchor !== undefined ? { anchor: change.anchor } : {}),
 					})
 					// Debounced: it reads the quarantine after this transaction has committed.
 					this.scheduleDeviceStatus()
@@ -5686,6 +5681,7 @@ export class SyncEngine {
 						at.signature,
 						change.watermark,
 						change.completion,
+						change.anchor,
 					)
 				}
 				return COMMITTED
@@ -5703,6 +5699,7 @@ export class SyncEngine {
 									signature,
 									watermark: change.watermark,
 									...(change.completion ? { completion: change.completion } : {}),
+									...(change.anchor !== undefined ? { anchor: change.anchor } : {}),
 								},
 					)
 				} else {
@@ -5710,7 +5707,12 @@ export class SyncEngine {
 						this.memoryQuarantine.set(entry.operation.id, entry)
 					}
 					if (change.watermark !== null && syncState?.saveDeliveryWatermark) {
-						await syncState.saveDeliveryWatermark(signature, change.watermark, change.completion)
+						await syncState.saveDeliveryWatermark(
+							signature,
+							change.watermark,
+							change.completion,
+							change.anchor,
+						)
 					}
 				}
 				if (change.quarantined.length > 0) this.scheduleDeviceStatus()
@@ -5782,6 +5784,11 @@ export class SyncEngine {
 					durableSignature !== undefined
 				) {
 					this.setViewWatermark(durableSignature, change.watermark)
+					// With the watermark it belongs to, also when the line was cut meanwhile: the next
+					// handshake reports this watermark, and must be able to say in which log.
+					if (change.anchor !== undefined) {
+						this.recordDeliveryAnchor(durableSignature, change.watermark, change.anchor)
+					}
 				}
 				if (stale(change.mergedFrom)) return STALE
 				if (change.watermark !== null) {
@@ -8436,6 +8443,7 @@ type ProgressChange =
 			watermark: number
 			quarantined: QuarantinedOperation[]
 			completion?: OfflineCompletion
+			anchor?: string
 	  }
 	/** The durable advance outside an apply transaction (per-operation path, legacy batches). */
 	| {
@@ -8443,6 +8451,7 @@ type ProgressChange =
 			watermark: number | null
 			quarantined: QuarantinedOperation[]
 			completion?: OfflineCompletion
+			anchor?: string
 			/** The sync state to write into (the replica's, for an empty staged batch). */
 			syncState?: SyncStatePersistence
 			signature?: string
@@ -8458,6 +8467,7 @@ type ProgressChange =
 			/** The batch was merged into the live database from this replica. */
 			mergedFrom?: ActiveStaging
 			accessRulesKey?: string | null
+			anchor?: string
 			isFinal: boolean
 			ack: { messageId: string; lastSequenceNumber: number }
 	  }
@@ -8466,13 +8476,29 @@ type ProgressChange =
 interface ProgressBatch {
 	saveQuarantine(
 		entries: QuarantinedOperation[],
-		progress?: { signature: string; watermark: number; completion?: OfflineCompletion },
+		progress?: {
+			signature: string
+			watermark: number
+			completion?: OfflineCompletion
+			anchor?: string
+		},
 	): Promise<void>
 	saveDeliveryWatermark(
 		signature: string,
 		watermark: number,
 		completion?: OfflineCompletion,
+		anchor?: string,
 	): Promise<void>
+}
+
+/**
+ * The anchor that goes with `watermark`: it names the server's newest operation at or below the
+ * batch's `max`, so it belongs to a watermark of exactly that.
+ */
+function anchorOf(msg: OperationBatchMessage, watermark: number): { anchor?: string } {
+	return typeof msg.deliveryAnchor === 'string' && watermark === msg.maxDeliverySequence
+		? { anchor: msg.deliveryAnchor }
+		: {}
 }
 
 /** The outcome of `commitDeliveryProgress`. */

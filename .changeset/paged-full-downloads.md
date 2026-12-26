@@ -1,6 +1,8 @@
 ---
 "@korajs/server": minor
 "@korajs/sync": minor
+"@korajs/store": minor
+"korajs": patch
 ---
 
 Under access rules, a device's first download, and the full re-scope after a rules deploy or a large grant, is now sent in pages. It used to be built whole in memory and sent as one message. Once that message passed `maxBufferedBytes` (32 MiB) the server cut the device off at every attempt, so no new device could join, and a larger one exhausted the server's memory.
@@ -17,9 +19,12 @@ Faults of record delivery under access rules that are fixed with it:
 
 - A device that read the log from the start again (a new one, or one whose server was put back from an older copy) stopped for good with `FOREIGN KEY constraint failed` when a record named one written later: the record came early, with the group that shows it, and its parent did not. The same happened to a connected device behind on a group it just joined. Devices blocked this way go on by themselves when they connect to an updated server. In an app of an earlier version that stays open meanwhile, `getStatus().phase` says `blocked` until it is reloaded, though everything arrives; an updated client clears it.
 - A device kept a group's records for good when the server was put back from a copy older than the user's only membership.
+- A device whose line dropped while it stored a batch could no longer tell that its server was put back from a copy, and could miss records for good. It now stores the delivery anchor together with the watermark. This one needs the updated client.
 - A device that lost a group while it was cut off right after receiving it kept the group's records.
 - A record that moved from a group the user had just joined to one they already had could be missing on their device.
 - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
 - A device's own unsent write to a group it left and joined again could disappear from that device.
 
 Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.
+
+`saveDeliveryWatermark` of a custom sync persistence layer gets the delivery anchor as an optional fourth argument, to be stored in the same transaction. A layer that ignores it works as before.

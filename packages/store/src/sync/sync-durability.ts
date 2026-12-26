@@ -72,7 +72,12 @@ export async function ensureUnappliedTable(adapter: StorageAdapter): Promise<voi
 export async function saveUnappliedOperations(
 	adapter: StorageAdapter,
 	entries: UnappliedOperation[],
-	watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+	watermark?: {
+		signature: string
+		watermark: number
+		completion?: OfflineCompletion
+		anchor?: string
+	},
 ): Promise<void> {
 	await ensureUnappliedTable(adapter)
 	await adapter.transaction((tx) => saveUnappliedOperationsInTx(tx, entries, watermark))
@@ -86,7 +91,12 @@ export async function saveUnappliedOperations(
 export async function saveUnappliedOperationsInTx(
 	tx: Transaction,
 	entries: UnappliedOperation[],
-	watermark?: { signature: string; watermark: number; completion?: OfflineCompletion },
+	watermark?: {
+		signature: string
+		watermark: number
+		completion?: OfflineCompletion
+		anchor?: string
+	},
 ): Promise<void> {
 	for (const entry of entries) {
 		await tx.execute(
@@ -109,6 +119,7 @@ export async function saveUnappliedOperationsInTx(
 			watermark.signature,
 			watermark.watermark,
 			watermark.completion,
+			watermark.anchor,
 		)
 	}
 }

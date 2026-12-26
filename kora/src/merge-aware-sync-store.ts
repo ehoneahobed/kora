@@ -96,8 +96,8 @@ export class MergeAwareSyncStore implements SyncStore {
 				applyScopeRetraction: (collection, recordId, position) =>
 					batch.applyScopeRetraction(collection, recordId, position),
 				saveQuarantine: (entries, watermark) => batch.saveInboundQuarantine(entries, watermark),
-				saveDeliveryWatermark: (signature, watermark, completion) =>
-					batch.saveDeliveryWatermark(signature, watermark, completion),
+				saveDeliveryWatermark: (signature, watermark, completion, anchor) =>
+					batch.saveDeliveryWatermark(signature, watermark, completion, anchor),
 				afterCommit: (effect) => batch.afterCommit(effect),
 			}),
 		)
