@@ -73,6 +73,18 @@ function createMockWSFactory(): {
 
 describe('WebSocketTransport', () => {
 	describe('connect', () => {
+		test('a disconnect settles a connect still waiting for its socket', async () => {
+			class SilentSocket extends MockWebSocket {
+				override readyState = 2 // Never opens.
+			}
+			const transport = new WebSocketTransport({
+				WebSocketImpl: SilentSocket as unknown as WebSocketConstructor,
+			})
+			const connecting = transport.connect('ws://test')
+			await transport.disconnect()
+			await expect(connecting).rejects.toThrow('abandoned')
+		})
+
 		test('creates WebSocket and resolves on open', async () => {
 			const { factory } = createMockWSFactory()
 			const transport = new WebSocketTransport({ WebSocketImpl: factory })

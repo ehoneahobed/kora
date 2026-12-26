@@ -273,6 +273,9 @@ const SESSION_BOUND_MESSAGES: ReadonlySet<SyncMessage['type']> = new Set([
 	'history-answer',
 ])
 
+/** How long the server may take to answer a handshake before the session is given up. */
+const HANDSHAKE_TIMEOUT_MS = 60_000
+
 /** How far ahead of its clock the server accepts an operation (its ingest check). */
 const SERVER_FUTURE_TOLERANCE_MS = 60_000
 
@@ -551,13 +554,14 @@ export class SyncEngine {
 	 */
 	private stopRequests = 0
 	/**
-	 * The stop count a start attempt began with (after its own stop of an earlier session):
-	 * a stop() since then cancelled the attempt (see start).
+	 * The stop count the latest start attempt began with: a stop() since then cancelled it
+	 * (see start).
 	 */
-	private startAttemptStops: number | null = null
+	private startAttemptStops = 0
 	/** Set by destroy(): the engine never connects or arms a timer again. */
 	private destroyed = false
 	private readonly statusListeners = new Set<() => void>()
+	private readonly settledListeners = new Set<() => void>()
 	/**
 	 * Contiguous acknowledged prefix of this device's own operations (W3 step 2): every
 	 * own op with sequence <= this is stored on the server, terminally rejected and
@@ -649,6 +653,11 @@ export class SyncEngine {
 	private startPromise: Promise<void> | null = null
 	private stopPromise: Promise<void> | null = null
 	private reconnectPromise: Promise<void> | null = null
+	/** {@link stopRequests} when the running reconnect began: a later stop() cancels it. */
+	private reconnectStops = 0
+	/** Starts waiting for a cancelled attempt to settle. */
+	private queuedStarts = 0
+	private handshakeTimer: ReturnType<typeof setTimeout> | null = null
 	/** A node-id rotation started by NODE_ID_CLAIMED; the next connect waits for it (RT-21). */
 	private nodeRotation: Promise<void> | null = null
 	/** The retired node's operations this session's handshake asked the server about. */
@@ -966,24 +975,79 @@ export class SyncEngine {
 	 * Start the sync engine: connect → handshake → delta exchange → streaming.
 	 */
 	async start(): Promise<void> {
-		if (this.state === 'streaming') return
-		if (this.startPromise) return this.startPromise
+		if (this.state === 'streaming' && !this.stopPromise) return
+		if (this.startPromise) {
+			if (!this.startCancelled()) return this.startPromise
+			// That attempt was stopped and is only winding down: joining it would leave the
+			// engine disconnected with nobody to retry. Start again once it has settled.
+			return this.afterCancelled(this.startPromise, () => this.start())
+		}
 
-		this.startAttemptStops = null
+		this.startAttemptStops = this.stopRequests
 		this.startPromise = this.startInternal()
 			.catch((error: unknown) => {
 				// stop() or destroy() ran during this attempt (app.close() destroys the engine and
 				// then closes the store): a read the attempt still had in flight can fail on the
 				// closed store. The attempt was cancelled on purpose, so it settles quietly (#150);
 				// any other failure stays visible.
-				const stops = this.startAttemptStops
-				if (this.destroyed || (stops !== null && this.stopRequests !== stops)) return
+				if (this.destroyed || this.startCancelled()) return
 				throw error
 			})
 			.finally(() => {
 				this.startPromise = null
+				this.notifySettled()
 			})
 		return this.startPromise
+	}
+
+	/** stop() ran since the current start attempt began. */
+	private startCancelled(): boolean {
+		return this.stopRequests !== this.startAttemptStops
+	}
+
+	/** Run `again` once a cancelled attempt has settled, unless another stop() came first. */
+	private async afterCancelled(attempt: Promise<void>, again: () => Promise<void>): Promise<void> {
+		const stops = this.stopRequests
+		this.queuedStarts++
+		try {
+			await attempt.catch(() => undefined)
+		} finally {
+			this.queuedStarts--
+		}
+		if (this.destroyed || this.stopRequests !== stops) return
+		return again()
+	}
+
+	/** A start, stop or reconnect is under way, so the state it will end in is still open. */
+	isTransitioning(): boolean {
+		return (
+			this.queuedStarts > 0 ||
+			this.startPromise !== null ||
+			this.stopPromise !== null ||
+			this.reconnectPromise !== null
+		)
+	}
+
+	/**
+	 * Subscribe to the end of every start, stop and reconnect, whether it succeeded or not.
+	 * With {@link onStateChange} this is all a retry policy needs: an attempt can fail before
+	 * the state ever changed, and no event says so.
+	 */
+	onAttemptSettled(listener: () => void): () => void {
+		this.settledListeners.add(listener)
+		return () => {
+			this.settledListeners.delete(listener)
+		}
+	}
+
+	private notifySettled(): void {
+		if (this.isTransitioning()) return
+		for (const listener of this.settledListeners) listener()
+	}
+
+	/** Sync waits for a person to sign in: the server refused the credentials. */
+	isAuthRejected(): boolean {
+		return this.authRejected
 	}
 
 	private async startInternal(principalRestarts = 0): Promise<void> {
@@ -996,10 +1060,10 @@ export class SyncEngine {
 		if (this.nodeRotation) {
 			await this.nodeRotation
 		}
+		if (this.destroyed || this.startCancelled()) return
 		if (this.state === 'streaming') return
-		if (this.destroyed) return
 		if (this.state !== 'disconnected') {
-			await this.stop()
+			await this.endSession()
 		}
 		// Let the ended session's queued messages settle first. Its session-bound messages
 		// are dropped and its handlers stop at their next epoch check, but a store write
@@ -1010,11 +1074,9 @@ export class SyncEngine {
 		this.rejectKeyRequests('a new sync session is starting')
 		this.rejectHistoryReplies('a new sync session is starting')
 		await this.messageChain
-		const stopsAtStart = this.stopRequests
-		this.startAttemptStops = stopsAtStart
 		// Destroyed (app closed, or the tab retired for a newer build) while this start
 		// awaited: nothing of it may touch persisted sync state or open a transport.
-		if (this.destroyed) return
+		if (this.destroyed || this.startCancelled()) return
 		if (this.authRejected) {
 			this.emitter?.emit({
 				type: 'sync:suspended',
@@ -1066,13 +1128,13 @@ export class SyncEngine {
 		}
 		if (this.destroyed) return
 		if (!(await this.withPrincipalLock(() => this.applyPrincipal()))) return
-		if (this.destroyed || this.stopRequests !== stopsAtStart) return
+		if (this.destroyed || this.startCancelled()) return
 		// The user this session's node was chosen for (RT-52): re-checked after the
 		// credential fetch, before the handshake.
 		const boundPrincipal = this.principal
 		await this.chooseSessionNode()
 		// stop() ran while this start prepared: nothing below may touch the store or the transport.
-		if (this.destroyed || this.stopRequests !== stopsAtStart) return
+		if (this.destroyed || this.startCancelled()) return
 		{
 			const sessionNode = this.currentNodeId()
 			if (this.nodeTokenNodeId !== sessionNode) {
@@ -1177,6 +1239,7 @@ export class SyncEngine {
 				{ code: 'SCHEMA_MISMATCH_BLOCKED' },
 			)
 		}
+		if (this.startCancelled()) return
 		this.transitionTo('connecting')
 
 		try {
@@ -1304,6 +1367,7 @@ export class SyncEngine {
 				...(probeOperationIds.length > 0 ? { probeOperationIds } : {}),
 			}
 			this.handshakeSentAt = Date.now()
+			this.armHandshakeTimer(handshakeEpoch)
 			this.transport.send(handshake)
 		} catch (err) {
 			// Transport error/close handlers may have already transitioned to disconnected.
@@ -1317,10 +1381,18 @@ export class SyncEngine {
 	 * Stop the sync engine. Disconnects the transport.
 	 */
 	async stop(): Promise<void> {
+		// Counted also when it joins a stop under way: it cancels a start queued behind that.
+		this.stopRequests++
+		return this.endSession()
+	}
+
+	/** What stop() does, without cancelling the start attempt that is running. */
+	private async endSession(): Promise<void> {
 		if (this.stopPromise) return this.stopPromise
 
 		this.stopPromise = this.stopInternal().finally(() => {
 			this.stopPromise = null
+			this.notifySettled()
 		})
 		return this.stopPromise
 	}
@@ -1337,7 +1409,6 @@ export class SyncEngine {
 		// Every timer goes first, before any early return (SYNC-10): an engine that is
 		// already disconnected (the server closed the session) still owns the awareness
 		// cleanup interval and a pending query-subset reconnect.
-		this.stopRequests++
 		this.clearAllTimers()
 		this.sessionEpoch++
 		const stagingDropped = this.dropStaging('the sync engine stopped')
@@ -1381,6 +1452,7 @@ export class SyncEngine {
 		this.endAdoption()
 		this.dropPendingProbe()
 		this.statusListeners.clear()
+		this.settledListeners.clear()
 		this.metricsCollector.dispose()
 	}
 
@@ -1394,7 +1466,27 @@ export class SyncEngine {
 			this.querySubsetReconnectTimer = null
 		}
 		this.clearAdoptionRetryTimer()
+		this.clearHandshakeTimer()
 		this.clearDeviceStatusTimer()
+	}
+
+	/**
+	 * A line that dies under the handshake may never report it, and the transport's own
+	 * liveness check starts only with the answer: without this the engine would wait for ever.
+	 */
+	private armHandshakeTimer(epoch: number): void {
+		this.clearHandshakeTimer()
+		this.handshakeTimer = setTimeout(() => {
+			this.handshakeTimer = null
+			if (epoch !== this.sessionEpoch || this.state !== 'handshaking') return
+			this.abandonSession('The server did not answer the handshake')
+		}, HANDSHAKE_TIMEOUT_MS)
+	}
+
+	private clearHandshakeTimer(): void {
+		if (!this.handshakeTimer) return
+		clearTimeout(this.handshakeTimer)
+		this.handshakeTimer = null
 	}
 
 	private clearAdoptionRetryTimer(): void {
@@ -2066,17 +2158,25 @@ export class SyncEngine {
 	 */
 	async reconnect(): Promise<void> {
 		if (this.schemaBlocked) return
-		if (this.reconnectPromise) return this.reconnectPromise
+		if (this.reconnectPromise) {
+			if (this.stopRequests === this.reconnectStops) return this.reconnectPromise
+			// stop() cancelled that reconnect: see start().
+			return this.afterCancelled(this.reconnectPromise, () => this.reconnect())
+		}
 
 		this.reconnecting = false
 		this.reconnectPromise = this.reconnectInternal().finally(() => {
 			this.reconnectPromise = null
+			this.notifySettled()
 		})
 		return this.reconnectPromise
 	}
 
 	private async reconnectInternal(): Promise<void> {
-		await this.stop()
+		const stopped = this.stop()
+		this.reconnectStops = this.stopRequests
+		await stopped
+		if (this.stopRequests !== this.reconnectStops) return
 		await this.start()
 	}
 
@@ -2635,6 +2735,7 @@ export class SyncEngine {
 	private connectionGeneration = 0
 
 	private enqueueMessage(message: SyncMessage): void {
+		if (message.type === 'handshake-response') this.clearHandshakeTimer()
 		// The server sends a credential-ending error and closes the socket right away.
 		// The close is handled synchronously (and may start a reconnect) before this
 		// queued message is processed, so record the need to refresh now (AUTH-11).
@@ -8105,6 +8206,7 @@ export class SyncEngine {
 	private handleTransportClose(reason: string): void {
 		this.rejectKeyRequests(reason)
 		this.rejectHistoryReplies(reason)
+		this.clearHandshakeTimer()
 		this.dropPendingProbe()
 		this.clearOutboundRetryTimer()
 		this.awarenessManager.stopCleanupTimer()
@@ -8308,7 +8410,9 @@ export class SyncEngine {
 				return
 			}
 			if (this.state === 'streaming' || this.state === 'syncing' || this.state === 'handshaking') {
-				void this.reconnectForQuerySubsets()
+				void this.reconnectForQuerySubsets().catch(() => {
+					// The app's retry policy sees the failed attempt (onAttemptSettled).
+				})
 			}
 		}, 500)
 	}

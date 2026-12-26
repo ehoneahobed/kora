@@ -30,6 +30,15 @@ export interface ReconnectionConfig {
 	randomSource?: () => number
 }
 
+/** One {@link ReconnectionManager.start} call. */
+interface ReconnectionRun {
+	stopped: boolean
+	/** A disconnect was reported while an attempt was in flight (NEW-SYNC-2). */
+	pendingRetry: boolean
+	/** Ends the current backoff wait, when there is one. */
+	endWait: (() => void) | null
+}
+
 /**
  * Manages reconnection attempts with exponential backoff and jitter.
  *
@@ -49,13 +58,13 @@ export class ReconnectionManager {
 	private readonly random: () => number
 
 	private attempt = 0
-	private timer: ReturnType<typeof setTimeout> | null = null
 	private stableTimer: ReturnType<typeof setTimeout> | null = null
-	private stopped = false
-	private running = false
-	/** A disconnect was reported while an attempt was in flight (NEW-SYNC-2). */
-	private pendingRetry = false
-	private waitResolve: (() => void) | null = null
+	/**
+	 * The run in charge, or null. Each run has its own state: a stopped one can still be
+	 * inside its last attempt, and must neither take a retry request (it would be lost) nor
+	 * come back to life when the next run starts.
+	 */
+	private run: ReconnectionRun | null = null
 
 	constructor(config?: ReconnectionConfig) {
 		this.initialDelay = config?.initialDelay ?? 1000
@@ -79,13 +88,12 @@ export class ReconnectionManager {
 	 * @returns Promise that resolves when reconnection succeeds or maxAttempts reached.
 	 */
 	async start(onReconnect: () => Promise<boolean>): Promise<boolean> {
-		this.stopped = false
-		this.running = true
-		this.pendingRetry = false
-		this.clearStableTimer()
+		this.stop()
+		const run: ReconnectionRun = { stopped: false, pendingRetry: false, endWait: null }
+		this.run = run
 
 		try {
-			while (!this.stopped) {
+			while (!run.stopped) {
 				if (this.maxAttempts > 0 && this.attempt >= this.maxAttempts) {
 					return false
 				}
@@ -93,15 +101,15 @@ export class ReconnectionManager {
 				const delay = this.getNextDelay()
 				this.attempt++
 
-				await this.wait(delay)
+				await this.wait(run, delay)
 
-				if (this.stopped) return false
+				if (run.stopped) return false
 
-				this.pendingRetry = false
+				run.pendingRetry = false
 				try {
 					const success = await onReconnect()
-					if (this.stopped) return false
-					if (success && !this.pendingRetry) {
+					if (run.stopped) return false
+					if (success && !run.pendingRetry) {
 						return true
 					}
 				} catch {
@@ -111,8 +119,7 @@ export class ReconnectionManager {
 
 			return false
 		} finally {
-			this.running = false
-			this.pendingRetry = false
+			if (this.run === run) this.run = null
 		}
 	}
 
@@ -124,8 +131,8 @@ export class ReconnectionManager {
 	 */
 	requestRetry(): boolean {
 		this.clearStableTimer()
-		if (!this.running) return false
-		this.pendingRetry = true
+		if (!this.run) return false
+		this.run.pendingRetry = true
 		return true
 	}
 
@@ -158,31 +165,20 @@ export class ReconnectionManager {
 	 * No-op if not waiting.
 	 */
 	wake(): void {
-		if (this.timer !== null) {
-			clearTimeout(this.timer)
-			this.timer = null
-		}
-		if (this.waitResolve) {
-			this.waitResolve()
-			this.waitResolve = null
-		}
+		this.run?.endWait?.()
 	}
 
 	/**
 	 * Stop any pending reconnection attempt.
 	 */
 	stop(): void {
-		this.stopped = true
 		this.clearStableTimer()
-		if (this.timer !== null) {
-			clearTimeout(this.timer)
-			this.timer = null
-		}
-		// Resolve the pending wait promise so start() loop can exit
-		if (this.waitResolve) {
-			this.waitResolve()
-			this.waitResolve = null
-		}
+		const run = this.run
+		if (!run) return
+		this.run = null
+		run.stopped = true
+		// End the pending wait so the run can exit.
+		run.endWait?.()
 	}
 
 	/**
@@ -211,7 +207,7 @@ export class ReconnectionManager {
 	 * Whether the reconnection loop is currently running.
 	 */
 	isRunning(): boolean {
-		return this.running
+		return this.run !== null
 	}
 
 	/**
@@ -228,14 +224,15 @@ export class ReconnectionManager {
 		}
 	}
 
-	private wait(ms: number): Promise<void> {
+	private wait(run: ReconnectionRun, ms: number): Promise<void> {
 		return new Promise((resolve) => {
-			this.waitResolve = resolve
-			this.timer = setTimeout(() => {
-				this.timer = null
-				this.waitResolve = null
+			const end = (): void => {
+				clearTimeout(timer)
+				run.endWait = null
 				resolve()
-			}, ms)
+			}
+			const timer = setTimeout(end, ms)
+			run.endWait = end
 		})
 	}
 }

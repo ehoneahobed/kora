@@ -49,6 +49,10 @@ export function authPrincipal(
 	return undefined
 }
 
+/** Backoff for an auth event that arrived while a failing reconnect ran. */
+const RETRY_INITIAL_MS = 1000
+const RETRY_MAX_MS = 30_000
+
 /**
  * Serializes auth-driven sync reconnects so overlapping token refresh events
  * do not stack concurrent stop/start cycles on the sync engine.
@@ -57,11 +61,30 @@ export class AuthSyncCoordinator {
 	private inFlight: Promise<void> | null = null
 	private pending = false
 	private disposed = false
+	private stoppedForToken = false
+	private failures = 0
+	private retryTimer: ReturnType<typeof setTimeout> | null = null
 
+	/**
+	 * @param getEngine - The current sync engine, or null when there is none to drive
+	 * @param authBinding - The app's auth binding
+	 * @param onIdle - Called when a reconnect ended and no other follows at once
+	 */
 	constructor(
 		private readonly getEngine: () => SyncEngine | null,
 		private readonly authBinding: AuthSyncBinding,
+		private readonly onIdle: () => void = () => {},
 	) {}
+
+	/** An auth-driven reconnect is under way. */
+	isRunning(): boolean {
+		return this.inFlight !== null
+	}
+
+	/** Sync was stopped because the binding has no token to connect with. */
+	awaitsCredentials(): boolean {
+		return this.stoppedForToken
+	}
 
 	scheduleReconnect(): void {
 		if (this.disposed) {
@@ -84,24 +107,54 @@ export class AuthSyncCoordinator {
 			this.pending = true
 			return
 		}
+		this.clearRetryTimer()
 
-		this.inFlight = this.run().finally(() => {
-			this.inFlight = null
-			if (this.pending && !this.disposed) {
+		this.inFlight = this.run()
+			.then(
+				() => true,
+				// The engine reports its failures itself, and the retry policy tries again.
+				() => false,
+			)
+			.then((succeeded) => {
+				this.inFlight = null
+				this.failures = succeeded ? 0 : this.failures + 1
+				const again = this.pending && !this.disposed
 				this.pending = false
-				this.scheduleReconnect()
-			}
-		})
+				if (again && succeeded) {
+					this.scheduleReconnect()
+					return
+				}
+				// Asking for a token can itself raise auth events (the session turns fresh, then
+				// offline again when the refresh fails). After a failure such an event is most
+				// likely our own echo: following it at once would spin.
+				if (again) this.scheduleRetry()
+				this.onIdle()
+			})
+	}
+
+	private scheduleRetry(): void {
+		const delay = Math.min(RETRY_INITIAL_MS * 2 ** (this.failures - 1), RETRY_MAX_MS)
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = null
+			this.scheduleReconnect()
+		}, delay)
+	}
+
+	private clearRetryTimer(): void {
+		if (this.retryTimer === null) return
+		clearTimeout(this.retryTimer)
+		this.retryTimer = null
 	}
 
 	destroy(): void {
 		this.disposed = true
 		this.pending = false
+		this.clearRetryTimer()
 	}
 
 	/** Resolves once no reconnect is running (the version gate's sync step waits for it). */
 	whenIdle(): Promise<void> {
-		return (this.inFlight ?? Promise.resolve()).catch(() => undefined)
+		return this.inFlight ?? Promise.resolve()
 	}
 
 	private async run(): Promise<void> {
@@ -114,6 +167,7 @@ export class AuthSyncCoordinator {
 		// stops here, before any start or reconnect.
 		const current = (): boolean => !this.disposed && this.getEngine() === engine
 		engine.notifyAuthChanged?.()
+		this.stoppedForToken = false
 		// Another user signed in: the next local write must be authored under that user's
 		// node, and the previous user's session must not upload it (RT-42).
 		await engine.refreshPrincipal?.()
@@ -130,6 +184,7 @@ export class AuthSyncCoordinator {
 		const headers = await this.authBinding.auth()
 		if (!current()) return
 		if (!headers.token && authState?.state !== 'anonymous') {
+			this.stoppedForToken = true
 			await engine.stop()
 			return
 		}

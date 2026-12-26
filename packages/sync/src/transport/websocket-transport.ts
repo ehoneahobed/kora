@@ -101,6 +101,8 @@ export class WebSocketTransport implements SyncTransport {
 	/** Silence (ms) after which the current connection is declared dead; 0 = unarmed. */
 	private livenessTimeoutMs = 0
 	private livenessTimer: ReturnType<typeof setTimeout> | null = null
+	/** Rejects the `connect()` still waiting for its socket to open, if any. */
+	private abandonConnect: ((reason: string) => void) | null = null
 	/** A socket opened ahead of `connect()`; adopted by it when still usable. */
 	private warm: WarmSocket | null = null
 
@@ -149,6 +151,7 @@ export class WebSocketTransport implements SyncTransport {
 
 		// Never let two sockets feed one engine: close and detach any previous socket
 		// before opening the next (SYNC-5).
+		this.abandonConnect?.('Client reconnecting')
 		this.releaseSocket('Client reconnecting')
 		const adopted = this.takeWarmSocket(url)
 		const generation = ++this.generation
@@ -161,8 +164,15 @@ export class WebSocketTransport implements SyncTransport {
 				if (settled) return
 				settled = true
 				clearTimeout(timer)
+				if (this.abandonConnect === abandon) this.abandonConnect = null
 				fn()
 			}
+			// The socket's callbacks are detached when it is released, so without this a caller
+			// that disconnects and connects again would wait out the connection timeout.
+			const abandon = (reason: string): void => {
+				settle(() => reject(new SyncError('WebSocket connection abandoned', { url, reason })))
+			}
+			this.abandonConnect = abandon
 
 			// Connection timeout — prevents hanging for 30+ seconds on mobile when offline
 			const timer = setTimeout(() => {
@@ -267,6 +277,7 @@ export class WebSocketTransport implements SyncTransport {
 		// Invalidate the current socket's callbacks: an intentional disconnect fires no
 		// close handler.
 		this.generation++
+		this.abandonConnect?.('Client disconnecting')
 		this.releaseSocket('Client disconnecting')
 		this.takeWarmSocket(null)
 	}

@@ -15,6 +15,11 @@ export interface SyncRuntimeState {
 	connectionMonitor: ConnectionMonitor | null
 	qualityInterval: ReturnType<typeof setInterval> | null
 	intentionalDisconnect: boolean
+	/**
+	 * Something asked for a connection (auto-connect, the app, a sign-in). Until then a
+	 * disconnected engine is simply not started yet, and nothing retries.
+	 */
+	syncWanted?: boolean
 	/** Removes the browser `online` listener registered in {@link wireSyncLifecycleAfterReady}. */
 	removeOnlineListener: (() => void) | null
 	/**
@@ -65,6 +70,8 @@ export function wireSyncLifecycleAfterReady(
 		return
 	}
 
+	let superviseRetries: (() => void) | null = null
+
 	state.syncStatusBridge = createSyncStatusBridge(emitter, () => state.syncEngine)
 	state.syncStatusBridge.refresh()
 
@@ -73,6 +80,7 @@ export function wireSyncLifecycleAfterReady(
 		state.authSyncCoordinator = new AuthSyncCoordinator(
 			() => (state.supersededBy ? null : state.syncEngine),
 			init.authBinding,
+			() => superviseRetries?.(),
 		)
 		init.authBinding.subscribe(() => {
 			state.authSyncCoordinator?.scheduleReconnect()
@@ -147,9 +155,11 @@ export function wireSyncLifecycleAfterReady(
 			if (state.intentionalDisconnect || config.sync?.autoReconnect === false) {
 				return
 			}
-			state.reconnectionManager?.wake()
 			state.reconnectionManager?.reset()
-			void syncEngine.retryNow()
+			state.reconnectionManager?.wake()
+			void syncEngine.retryNow().catch(() => {
+				// The line is not back after all: the supervisor retries.
+			})
 		}
 		browserGlobal.addEventListener('online', onOnline)
 		state.removeOnlineListener = (): void => {
@@ -163,52 +173,93 @@ export function wireSyncLifecycleAfterReady(
 	})
 
 	if (config.sync.autoReconnect !== false) {
-		emitter.on('sync:disconnected', () => {
-			// A locked encryption keyring pauses sync until app.encryption.unlock() (ENC-1).
-			if (
-				state.intentionalDisconnect ||
-				syncEngine.isSchemaBlocked() ||
-				syncEngine.isEncryptionLocked()
-			) {
-				return
-			}
-			// The server asked this device to reconnect for a new scope: that is not a failure, so
-			// the attempt counter starts over instead of backing off.
-			if (syncEngine.takeReconnectWithoutBackoff()) state.reconnectionManager?.reset()
-			// A disconnect while an attempt is in flight makes that attempt count as failed,
-			// so the running loop retries instead of exiting (NEW-SYNC-2).
-			if (state.reconnectionManager?.requestRetry()) {
-				return
-			}
-
-			syncEngine.setReconnecting(true)
-			state.reconnectionManager
-				?.start(async () => {
-					try {
-						await syncEngine.start()
-					} catch {
-						return false
-					}
-					// Locked keyring: stop retrying; unlock() resumes sync.
-					if (syncEngine.isEncryptionLocked()) return true
-					// Success means the session reached streaming, not that the handshake was
-					// sent: a server that accepts and then drops sessions must not reset the
-					// backoff (SYNC-8).
-					const streaming = await waitForStreaming(syncEngine)
-					if (streaming) syncEngine.setReconnecting(false)
-					return streaming
-				})
-				.then(() => {
-					syncEngine.setReconnecting(false)
-				})
+		superviseRetries = superviseReconnection(state, syncEngine, () => {
+			// Only an auth event can end this wait, and the binding will report it.
+			return state.authSyncCoordinator?.awaitsCredentials() ?? false
 		})
 	}
 
 	if (config.sync.autoConnect === true) {
+		state.syncWanted = true
 		void syncEngine.start().catch(() => {
 			// Errors surface via sync:disconnected / sync events; avoid unhandled rejection.
 		})
 	}
+}
+
+/**
+ * Keeps one promise: while sync is wanted, the engine is connected, on its way there, or a
+ * retry is scheduled. It looks at the engine's state whenever that changes and whenever an
+ * attempt ends, instead of waiting for a `sync:disconnected` event: an attempt can fail
+ * before there was a connection to lose, and then no event comes.
+ *
+ * Exceptions, where trying again cannot help until somebody acts: the app disconnected, the
+ * schema versions do not match, the encryption keyring is locked, or the person must sign
+ * in. Each has its own way back (`connect()`, `unlock()`, an auth event).
+ *
+ * @returns Look again now; for a condition the engine does not report.
+ */
+function superviseReconnection(
+	state: SyncRuntimeState,
+	engine: SyncEngine,
+	awaitsCredentials: () => boolean,
+): () => void {
+	const down = (): boolean => {
+		const current = engine.getState()
+		return current === 'disconnected' || current === 'error'
+	}
+	const mayRetry = (): boolean =>
+		state.syncWanted === true &&
+		!state.intentionalDisconnect &&
+		!state.supersededBy &&
+		!engine.isSchemaBlocked() &&
+		!engine.isEncryptionLocked() &&
+		!engine.isAuthRejected() &&
+		!awaitsCredentials()
+
+	const attempt = async (): Promise<boolean> => {
+		if (!mayRetry()) return true
+		// Never restart a session that something else already started.
+		if (down()) {
+			try {
+				await engine.start()
+			} catch {
+				return false
+			}
+			if (!mayRetry()) return true
+		}
+		// Success means the session reached streaming, not that the handshake was sent: a
+		// server that accepts and then drops sessions must not reset the backoff (SYNC-8).
+		return waitForStreaming(engine)
+	}
+
+	const check = (): void => {
+		const manager = state.reconnectionManager
+		if (!manager || !down() || !mayRetry()) return
+		// The end of the transition brings us back here.
+		if (engine.isTransitioning() || state.authSyncCoordinator?.isRunning()) return
+		// The server asked this device to reconnect for a new scope: that is not a failure, so
+		// the attempt counter starts over instead of backing off.
+		if (engine.takeReconnectWithoutBackoff()) manager.reset()
+		// A drop while an attempt is in flight makes that attempt count as failed, so the
+		// running loop retries instead of exiting (NEW-SYNC-2).
+		if (manager.requestRetry()) return
+
+		engine.setReconnecting(true)
+		void manager.start(attempt).then(() => {
+			// A run stopped and replaced meanwhile has nothing more to say.
+			if (manager.isRunning()) return
+			engine.setReconnecting(false)
+			check()
+		})
+	}
+
+	engine.onStateChange((next) => {
+		if (next === 'connecting') state.syncWanted = true
+		check()
+	})
+	engine.onAttemptSettled(check)
+	return check
 }
 
 /**

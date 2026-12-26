@@ -526,6 +526,18 @@ export function createApp<const S extends SchemaInput>(
 		const status = (): SyncStatusInfo =>
 			withJournal(opened && runtime?.sync ? runtime.sync.status : OFFLINE_SYNC_STATUS)
 		stopQueueWatch = queue.onChange(() => statusListeners.flush(true))
+		// The calls that start and stop sync wait for the runtime in different ways. They must
+		// still reach it in the order they were made, or a connect() right after a disconnect()
+		// would overtake it and the app would stay offline.
+		let lastTurn: Promise<unknown> = Promise.resolve()
+		const inOrder = (
+			whenReady: Promise<unknown>,
+			call: (control: SyncControl) => Promise<void>,
+		): Promise<void> => {
+			const turn = Promise.all([whenReady, lastTurn])
+			lastTurn = turn.catch(() => undefined)
+			return turn.then(() => call(runtime?.sync ?? throwNoSync()))
+		}
 		const control: SyncControl = {
 			get status() {
 				return status()
@@ -546,15 +558,14 @@ export function createApp<const S extends SchemaInput>(
 				connectRequested = true
 				// Waits for the runtime without asking for it: it loads after the first paint, and
 				// the socket opens while its store does.
-				await (inertFailure ?? runtimeOpen)
-				await (runtime?.sync ?? throwNoSync()).connect()
+				await inOrder(inertFailure ?? runtimeOpen, (sync) => sync.connect())
 			},
 			async disconnect() {
 				connectRequested = false
-				await (await rt()).sync?.disconnect()
+				await inOrder(rt(), (sync) => sync.disconnect())
 			},
 			async reconnect() {
-				await (await rt()).sync?.reconnect()
+				await inOrder(rt(), (sync) => sync.reconnect())
 			},
 			async setQuerySubsets(subsets) {
 				await (await rt()).sync?.setQuerySubsets(subsets)
@@ -565,7 +576,7 @@ export function createApp<const S extends SchemaInput>(
 				return app.sync.waitForSettled(options)
 			},
 			async retryNow() {
-				await (await rt()).sync?.retryNow()
+				await inOrder(rt(), (sync) => sync.retryNow())
 			},
 			clearSchemaBlock() {
 				runtime?.sync?.clearSchemaBlock()
