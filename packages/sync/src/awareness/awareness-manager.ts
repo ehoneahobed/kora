@@ -1,4 +1,5 @@
 import type { KoraEventEmitter } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import type { AwarenessChange, AwarenessMessage, AwarenessState } from './types'
 
 /**
@@ -116,7 +117,7 @@ export class AwarenessManager {
 		const added: number[] = []
 		const updated: number[] = []
 		const removed: number[] = []
-		const now = Date.now()
+		const now = monotonicNow()
 
 		for (const [clientIdStr, state] of Object.entries(message.states)) {
 			const clientId = Number(clientIdStr)
@@ -262,7 +263,7 @@ export class AwarenessManager {
 	// --- Private ---
 
 	private cleanupStaleStates(): void {
-		const now = Date.now()
+		const now = monotonicNow()
 		const removed: number[] = []
 
 		for (const [clientId, lastTime] of this.lastUpdated) {

@@ -1,4 +1,5 @@
 import { SyncError } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import type { SyncMessage } from '../protocol/messages'
 import { JsonMessageSerializer } from '../protocol/serializer'
 import type { MessageSerializer } from '../protocol/serializer'
@@ -129,7 +130,7 @@ export class WebSocketTransport implements SyncTransport {
 		if (!this.WebSocketImpl || this.ws !== null || this.warm !== null || this.tokenInUrl) return
 		try {
 			const ws = new this.WebSocketImpl(url)
-			const warm: WarmSocket = { ws, url, openedAt: Date.now() }
+			const warm: WarmSocket = { ws, url, openedAt: monotonicNow() }
 			this.warm = warm
 			const discard = (): void => {
 				if (this.warm === warm) this.warm = null
@@ -324,7 +325,7 @@ export class WebSocketTransport implements SyncTransport {
 		const usable =
 			url !== null &&
 			warm.url === url &&
-			Date.now() - warm.openedAt < WARM_SOCKET_MAX_AGE_MS &&
+			monotonicNow() - warm.openedAt < WARM_SOCKET_MAX_AGE_MS &&
 			(warm.ws.readyState === WS_CONNECTING || warm.ws.readyState === WS_OPEN)
 		if (usable) return warm.ws
 		warm.ws.onclose = null

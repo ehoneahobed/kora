@@ -26,6 +26,7 @@ import {
 	operationSchemaView,
 	operationTransformsFingerprint,
 } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import { AwarenessManager } from '../awareness/awareness-manager'
 import type { AwarenessMessage, AwarenessState } from '../awareness/types'
 import { BlobChunkChannel } from '../blob/blob-chunk-channel'
@@ -1143,10 +1144,10 @@ export class SyncEngine {
 		this.adoptionStalled = false
 		if (
 			this.fullResyncDeferred &&
-			Date.now() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS
+			monotonicNow() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS
 		) {
 			this.fullResyncDeferred = false
-			this.lastFullResyncAt = Date.now()
+			this.lastFullResyncAt = monotonicNow()
 			await this.resetDeliveryForFullResync()
 		}
 		if (this.destroyed) return
@@ -1903,6 +1904,11 @@ export class SyncEngine {
 		this.remeasureTimer = setTimeout(() => {
 			this.remeasureTimer = null
 			if (this.state !== 'syncing' && this.state !== 'streaming') return
+			if (this.staging !== null) {
+				// A large first download is under way: a new session would start it again.
+				this.remeasureClock()
+				return
+			}
 			void this.reconnect().catch(() => {
 				// The app's retry policy sees the failed attempt (onAttemptSettled).
 			})
@@ -3140,6 +3146,8 @@ export class SyncEngine {
 				const still = await this.getQuarantinedOperations()
 				if (!this.stillHandshaking(responseEpoch)) return
 				if (still.some((entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT)) {
+					// Measured a moment ago: doing it again at once would tell nothing new.
+					this.remeasures = Math.max(this.remeasures, 1)
 					this.remeasureClock()
 				} else {
 					this.remeasures = 0
@@ -6903,9 +6911,12 @@ export class SyncEngine {
 		this.clearAdoptionRetryTimer()
 		if (this.destroyed || this.state !== 'streaming') return
 		if (this.currentNodeId() !== this.store.getNodeId()) return
+		const now = Date.now()
 		let earliest = Number.POSITIVE_INFINITY
 		for (const deferred of this.deferredAdoptions) {
-			if (deferred.reason === 'parked') earliest = Math.min(earliest, deferred.untilMs)
+			if (deferred.reason !== 'parked') continue
+			// Parked in the future: the clock was set back since (see loadSchedule).
+			earliest = Math.min(earliest, deferred.parkedAtMs > now ? now : deferred.untilMs)
 		}
 		if (!Number.isFinite(earliest)) return
 		const epoch = this.sessionEpoch
@@ -6914,7 +6925,7 @@ export class SyncEngine {
 				this.adoptionRetryTimer = null
 				void this.onAdoptionRetryTimer(epoch)
 			},
-			Math.max(0, earliest - Date.now()),
+			Math.max(0, earliest - now),
 		)
 	}
 
@@ -7505,7 +7516,16 @@ export class SyncEngine {
 			}
 		}
 		this.scheduleHasParked = Object.keys(schedule.parked).length > 0
-		return { progress: schedule.progress, parked: { ...schedule.parked } }
+		const now = Date.now()
+		// Parked in the future: the clock was set back since, and nobody can tell how long ago
+		// that was. One early retry is better than waiting for the clock to catch up.
+		const parked = Object.fromEntries(
+			Object.entries(schedule.parked).map(([nodeId, entry]) => [
+				nodeId,
+				entry.parkedAtMs > now ? { ...entry, untilMs: now } : entry,
+			]),
+		)
+		return { progress: schedule.progress, parked }
 	}
 
 	private async saveSchedule(schedule: AdoptionScheduleInfo): Promise<void> {
@@ -8088,8 +8108,8 @@ export class SyncEngine {
 		// A full resync downloads the whole dataset again: at most one per interval
 		// (RT-44, a clone this store cannot move away from keeps colliding). A later
 		// one is deferred to the first session start after the interval.
-		if (Date.now() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS) {
-			this.lastFullResyncAt = Date.now()
+		if (monotonicNow() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS) {
+			this.lastFullResyncAt = monotonicNow()
 			await this.resetDeliveryForFullResync()
 			this.ownRecoveryPending = true
 		} else {
@@ -8220,6 +8240,7 @@ export class SyncEngine {
 			deferred.reason === 'causal'
 				? progressed
 				: now >= deferred.untilMs ||
+					now < deferred.parkedAtMs ||
 					(progressed &&
 						schedule.progress > deferred.progressMark &&
 						now - deferred.parkedAtMs >= ADOPTION_YIELD_MIN_MS),

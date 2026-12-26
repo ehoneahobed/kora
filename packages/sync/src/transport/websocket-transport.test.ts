@@ -382,11 +382,10 @@ describe('WebSocketTransport', () => {
 		test('a warm socket older than the cap is not adopted', async () => {
 			vi.useFakeTimers()
 			try {
-				vi.setSystemTime(1_000_000)
 				const { factory, all } = countingFactory()
 				const transport = new WebSocketTransport({ WebSocketImpl: factory })
 				transport.warmUp('ws://test-server')
-				vi.setSystemTime(1_000_000 + 7_000)
+				vi.advanceTimersByTime(7_000)
 				const connecting = transport.connect('ws://test-server')
 				await vi.advanceTimersByTimeAsync(0)
 				await connecting

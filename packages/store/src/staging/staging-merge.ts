@@ -1,5 +1,6 @@
 import { KoraError, quoteIdent } from '@korajs/core'
 import type { HLCTimestamp, Operation, SchemaDefinition } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import {
 	deserializeOperationWithCollection,
 	newestStampOfOperationRow,
@@ -402,7 +403,7 @@ export async function mergeStagingInto(
 	staging: StorageAdapter,
 	target: StagingMergeTarget,
 ): Promise<StagingMergeResult> {
-	const startedAt = Date.now()
+	const startedAt = monotonicNow()
 	const insert = (
 		table: string,
 		columns: readonly string[],
@@ -457,7 +458,7 @@ export async function mergeStagingInto(
 				if (!host.shouldContinue()) throw new Unmergeable('the merge was cancelled', true)
 				host.assertWritable()
 				let page = ids.slice(nextIndex, nextIndex + chunkSize)
-				const chunkStarted = Date.now()
+				const chunkStarted = monotonicNow()
 
 				// Read the page from staging, outside the live transaction (a different database).
 				let opRows = await readStaged<StagedOpRow>(
@@ -747,7 +748,7 @@ export async function mergeStagingInto(
 				}
 
 				// Size the next chunk so a transaction takes about TARGET_CHUNK_MS of the live worker.
-				const took = Math.max(1, Date.now() - chunkStarted)
+				const took = Math.max(1, monotonicNow() - chunkStarted)
 				const scaled = Math.round((page.length * TARGET_CHUNK_MS) / took)
 				chunkSize = Math.min(MAX_CHUNK_RECORDS, Math.max(MIN_CHUNK_RECORDS, scaled))
 			}
@@ -810,7 +811,7 @@ export async function mergeStagingInto(
 			quarantined: stagedQuarantine.length,
 			sequenceConflicts,
 			chunks,
-			durationMs: Date.now() - startedAt,
+			durationMs: monotonicNow() - startedAt,
 		}
 	} catch (error) {
 		// What earlier chunks committed is whole records; the live version vector already

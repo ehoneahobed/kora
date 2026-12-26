@@ -1,5 +1,5 @@
 import type { Operation } from '@korajs/core'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { MemoryKeyCache } from './key-cache'
 import type { WrappedKeyRecord } from './key-record'
 import { isKeyRecordSuccessor, validateKeyRecord } from './key-record'
@@ -189,6 +189,24 @@ describe('EncryptionKeyring: lock state and passphrases', () => {
 
 		const status = await k.unlock('right', server.channel('u:alice'))
 		expect(status.state).toBe('unlocked')
+	})
+
+	test('setting the device clock back does not prolong the backoff', async () => {
+		const server = new FakeKeyServer()
+		await device('right').synchronize(server.channel('u:alice'), 'alice')
+		const k = device()
+		await k.load('alice')
+		for (let i = 0; i < 4; i++) {
+			await expect(k.unlock(`wrong-${i}`, server.channel('u:alice'))).rejects.toThrow()
+		}
+		const realNow = Date.now.bind(Date)
+		const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - 86_400_000)
+		try {
+			const refused = await k.unlock('right', server.channel('u:alice')).catch((error) => error)
+			expect(refused.context.retryAfterMs).toBeLessThanOrEqual(1000)
+		} finally {
+			clock.mockRestore()
+		}
 	})
 
 	test('unlock() rejects a wrong passphrase and backs off after three failures', async () => {

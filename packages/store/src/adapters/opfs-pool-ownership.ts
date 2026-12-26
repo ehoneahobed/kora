@@ -24,6 +24,7 @@
  * real-browser suite (tests/repro/browser), not by Node unit tests.
  */
 
+import { monotonicNow } from '@korajs/core/internal'
 import { LEGACY_OPFS_POOL_NAME, opfsPoolDirectory, opfsPoolLockName } from './opfs-names'
 
 /** The subset of sqlite-wasm's oo1.DB the worker uses. */
@@ -182,13 +183,13 @@ export async function holdExclusiveLock(
 
 	const immediate = await grab(true)
 	if (immediate) return immediate
-	const start = Date.now()
+	const start = monotonicNow()
 	reporter?.blocked()
 	const release = await grab(false)
 	if (!release) {
 		throw new PoolUnavailableError(`Web Lock "${name}" was not granted`, 'lock-conflict')
 	}
-	reporter?.unblocked(Date.now() - start)
+	reporter?.unblocked(monotonicNow() - start)
 	return release
 }
 
@@ -253,18 +254,18 @@ async function poolHandlesBusy(poolName: string): Promise<boolean> {
  * user of the pool), reporting the blocking state; never gives up and falls back.
  */
 async function waitForPoolHandles(poolName: string, reporter?: BlockingReporter): Promise<void> {
-	const start = Date.now()
+	const start = monotonicNow()
 	let reported = false
 	let delay = 15
 	while (await poolHandlesBusy(poolName)) {
-		if (!reported && Date.now() - start >= BLOCKED_REPORT_AFTER_MS) {
+		if (!reported && monotonicNow() - start >= BLOCKED_REPORT_AFTER_MS) {
 			reported = true
 			reporter?.blocked()
 		}
 		await sleep(delay)
 		delay = Math.min(delay * 2, 500)
 	}
-	if (reported) reporter?.unblocked(Date.now() - start)
+	if (reported) reporter?.unblocked(monotonicNow() - start)
 }
 
 /**

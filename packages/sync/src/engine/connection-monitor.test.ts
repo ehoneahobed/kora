@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { ConnectionMonitor } from './connection-monitor'
 
 function createTimeSource(startTime = 1000) {
@@ -151,4 +151,15 @@ describe('ConnectionMonitor', () => {
 		monitor.recordMissedAck()
 		expect(monitor.getQuality()).toBe('poor')
 	})
+})
+
+test('setting the device clock forward does not read as an hour of silence', () => {
+	const now = vi.spyOn(Date, 'now')
+	try {
+		const monitor = new ConnectionMonitor()
+		now.mockReturnValue(Date.now() + 3_600_000)
+		expect(monitor.getQuality()).not.toBe('offline')
+	} finally {
+		now.mockRestore()
+	}
 })

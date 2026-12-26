@@ -27,3 +27,25 @@ describe('awareness client ids', () => {
 		expect(new AwarenessManager({ clientId: 42 }).clientId).toBe(42)
 	})
 })
+
+test('setting the device clock forward does not drop the presence of others', async () => {
+	vi.useFakeTimers()
+	const { AwarenessManager } = await import('./awareness-manager')
+	const manager = new AwarenessManager({ clientId: 1, timeoutMs: 60_000 })
+	try {
+		manager.startCleanupTimer()
+		manager.handleRemoteMessage({
+			type: 'awareness',
+			clientId: 2,
+			states: { 2: { user: { name: 'b', color: 'blue' } } },
+		})
+		vi.setSystemTime(Date.now() + 3_600_000)
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(manager.getStates().has(2)).toBe(true)
+		await vi.advanceTimersByTimeAsync(60_000)
+		expect(manager.getStates().has(2)).toBe(false)
+	} finally {
+		manager.destroy()
+		vi.useRealTimers()
+	}
+})

@@ -12,6 +12,7 @@
  */
 import { defineSchema, t } from '@korajs/core'
 import { TokenAuthProvider } from '@korajs/server'
+import { SyncEngine } from '@korajs/sync'
 import type { SyncMessage } from '@korajs/sync'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import type { TestDevice } from '../src/index'
@@ -136,9 +137,11 @@ describe('retractions apply in stream order within a delivery batch', () => {
  * handshake does not cure. This one it does (the engine measures the clock again and
  * replays), so the tests keep the engine from doing that.
  */
-function keepQuarantined(device: { getSyncEngine(): unknown }): void {
-	const engine = device.getSyncEngine() as { remeasureClock(): void }
-	vi.spyOn(engine, 'remeasureClock').mockImplementation(() => undefined)
+function keepQuarantined(): () => void {
+	// On the class: a TestDevice makes a new engine for every connection.
+	const engine = SyncEngine.prototype as unknown as { remeasureClock(): void }
+	const spy = vi.spyOn(engine, 'remeasureClock').mockImplementation(() => undefined)
+	return () => spy.mockRestore()
 }
 
 /**
@@ -165,7 +168,7 @@ describe('a quarantined insert and its retraction in one batch', () => {
 		net = await scopedNetwork(schema, { auth })
 		const device = await net.device({ name: 'drift', token: 'school-0', scopeExit: 'retract' })
 		await settle([device])
-		keepQuarantined(device)
+		const measureAgain = keepQuarantined()
 		await device.disconnect()
 		const kora = net.server.getKoraContext()
 		const apply = async (
@@ -198,6 +201,7 @@ describe('a quarantined insert and its retraction in one batch', () => {
 			expect(await ids(device)).toEqual([])
 		} finally {
 			time.restore()
+			measureAgain()
 		}
 
 		// Time is right again: the quarantine replays. `kept` shows; `left` stays hidden.
@@ -308,7 +312,7 @@ describe('a record leaving and re-entering the view through server inserts', () 
 		)
 		const device = await net.device({ name: 'widen', token: 'narrow', scopeExit: 'retract' })
 		await settle([device])
-		keepQuarantined(device)
+		const measureAgain = keepQuarantined()
 		await device.disconnect()
 		const kora = net.server.getKoraContext()
 		expect(
@@ -355,10 +359,10 @@ describe('a record leaving and re-entering the view through server inserts', () 
 			token = 'wide'
 			await device.disconnect()
 			await settle([device])
-			// The jump back to the right time ended the deadlines settle() waits by.
-			await vi.waitFor(async () => expect(await ids(device)).toEqual(['q']))
+			expect(await ids(device)).toEqual(['q'])
 		} finally {
 			time.restore()
+			measureAgain()
 		}
 		// The quarantined copy replays later as a duplicate of an earlier delivery: q stays.
 		await device.getSyncEngine()?.retryQuarantinedOperations()

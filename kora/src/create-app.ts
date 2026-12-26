@@ -967,7 +967,8 @@ function reloadOnceForChunk(name: string): boolean {
 	const key = `kora:chunk-reload:${name}`
 	try {
 		const last = Number(window.sessionStorage.getItem(key) ?? '0')
-		if (Date.now() - last < 30_000) return false
+		// Absolute: a clock set back since the last reload must not forbid the next for days.
+		if (Math.abs(Date.now() - last) < 30_000) return false
 		window.sessionStorage.setItem(key, String(Date.now()))
 	} catch {
 		// No session storage: a reload could loop, so none is attempted.

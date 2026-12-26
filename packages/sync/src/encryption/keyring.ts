@@ -1,4 +1,5 @@
 import { SyncError } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import type { CachedKeyring, KeyCache } from './key-cache'
 import { MemoryKeyCache } from './key-cache'
 import { DEFAULT_PBKDF2_ITERATIONS } from './key-derivation'
@@ -348,7 +349,7 @@ export class EncryptionKeyring {
 	 */
 	unlock(passphrase: string, channel: KeyServiceChannel | null): Promise<EncryptionStatus> {
 		return this.exclusive(async () => {
-			const now = Date.now()
+			const now = monotonicNow()
 			if (now < this.nextUnlockAt) {
 				throw new EncryptionKeyError(
 					`Too many wrong passphrases on this device. Try again in ${Math.ceil((this.nextUnlockAt - now) / 1000)}s.`,
@@ -1564,7 +1565,7 @@ export class EncryptionKeyring {
 				MAX_UNLOCK_BACKOFF_MS,
 				1000 * 2 ** (this.failedUnlocks - FREE_UNLOCK_ATTEMPTS - 1),
 			)
-			this.nextUnlockAt = Date.now() + delay
+			this.nextUnlockAt = monotonicNow() + delay
 		}
 	}
 
