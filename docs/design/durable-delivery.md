@@ -129,6 +129,43 @@ is the empty signature and is stored under the bare `_kora_meta` key.
   the default and live views are never evicted, and eviction deletes the persisted row. Eviction
   is safe by construction: an evicted view back-fills from 0 when next visited.
 
+## Records that name others
+
+Above all else: **a device that says it is complete holds exactly the records its user may read, the
+same as a device that was online all the time, whatever those records name.** If it cannot, it does not
+say so, and the app is told.
+
+A device's database checks a reference at the statement that makes it. A record that names one the
+device has no row for (deleted, not the user's to read, or still to come) is refused, and the whole
+batch with it. A device that was online meanwhile has a row: a delete, a retraction and a narrowing
+only hide it. So every record on the watermark stream that names one this session has not sent goes
+after a **placeholder** for it (`parent-placeholder.ts`): an insert with no values, whose fold state says
+"existed, never written". `withPlaceholders` is the one place that adds them, for the pages, the unit of
+one batch, the unit of a group joined in the stream, and ordinary operations.
+
+- The device folds it like any scope entry. With no row it makes a hidden one, which no query, join or
+  include returns. Joined with what the device has, it changes nothing: its creation time is later than
+  any and its write earlier than any, so a live record stays live, a deleted one stays deleted, and the
+  real record replaces it whenever it comes, with its own creation time.
+- Its delivery position is 0, before every retraction, so it never brings back a record that was
+  taken away.
+- It says only the collection and the id, which the record after it says in its own field. Whether the
+  other record exists, was deleted or is out of reach is not said, and not looked up: each is sent once
+  a session, whatever the reason. That also makes chains and cycles cost nothing.
+- Released clients (1.0.0-beta.15) store it as they store any scope entry.
+
+Considered instead: sending the parent's deleted row (it holds values the user may never have been
+allowed to see, and names parents of its own); a placeholder followed by a retraction or a delete (events
+the app would see, cascades, unsent writes deferred); a device database without foreign keys (a rebuild
+of every table, and no help to released clients); leaving the record out (the device is then short of a
+record while it says `synced`).
+
+It does not cover: end-to-end encrypted operations, whose references the server cannot read; a `Store`
+opened directly with `materialization: 'legacy'`, which has no fold state and would show an empty
+record; and the relay and version-vector paths, which only a client without a delivery watermark uses.
+On a device that took a retraction from a server too old to send positions, a client up to 1.0.0-beta.15
+shows the record again when another one names it.
+
 ## Full downloads in pages
 
 Under access rules, a device moves from what it holds to what the rules grant it with a *re-scope
@@ -144,7 +181,7 @@ be one batch, because three things have to hold:
 
 None of them needs the unit to be one *message*. A unit that does not fit `deliveryBatchBytes` is sent
 at the handshake as pages: batches that start and end at the watermark (1), each with a provisional
-rules key instead of the real one (2), in the order of the store's record ids. After the last page the
+rules key instead of the real one (2), parent collections first, in the order of the store's record ids. After the last page the
 ordinary stream runs from the watermark. It repeats what the entries already show, and brings what
 changed since a page was read. The real key follows when the watermark reaches `through`, or the join
 of the last group in the unit.
@@ -157,13 +194,21 @@ of the last group in the unit.
   The server compares the digest at the handshake: the same, and it goes on after the last page
   stored; different, and it plans a new unit. A group joined after `through` is not part of the
   digest, so it does not throw a download away. It comes with the stream.
-- **A record never arrives before one it names.** The device's database checks foreign keys as each
-  record is written, so such a record would block its page for good. Parent collections are walked
-  first. `rescope-parents.ts` finds the parents that order does not cover (created or moved in after
-  the walk passed, in the same collection, outside the unit and newer than the watermark) and puts
-  them just before the record. A record whose parent cannot be sent at all is left out of the pages
-  and logged. If the device may still hold that parent from before, the record is tried first.
+- **The position names only what was sent.** It is in the device's hands, so it is the last record of
+  the page, never one the server looked at and passed over.
 - **It always makes progress.** One page stored is one page fewer, whatever ends the connection.
+- **The stream goes on beside it.** A device that was at a place above 0 has groups it must go on
+  hearing of. The narrowing goes out at once, without waiting for a turn. Then, between pages and while
+  the download waits for its turn, `streamAlongside` runs the ordinary stream from the watermark, and
+  waits until all of it is acknowledged before the next page. This is safe because a page speaks of the
+  records as they are, not of a place in the stream: what the stream tells of a record whose page is
+  still to come is merged with it like any other write. No batch is final and each page starts where the
+  watermark is by then. A second large group joined meanwhile stops the stream just before that join
+  until the first download is done. A new device has nothing to keep up to date and gets no stream.
+- **Turns end.** While others wait, a device keeps its turn at most 30 seconds, or 10 seconds for one
+  page. Then it queues again, behind them.
+- **Access rules removed half way.** The device still names a provisional key. Without rules nothing
+  says what it has, so it is streamed from 0, with a key of its own (`none`) at the end.
 - **A log that went back proves nothing.** A device sent back to 0 because its place belongs to
   another log may hold records of a group that this log never let it join. Its rules key does not
   count then, nor does a finished key at watermark 0 (it was cut off before it was narrowed): it is

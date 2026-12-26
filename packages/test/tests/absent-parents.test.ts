@@ -213,9 +213,13 @@ describe('the missing record comes later', () => {
 		const device = await newDevice()
 		await expectAll(device)
 		expect(await device.rows('labels')).toEqual([])
+		const labelled = () =>
+			device.store.collection('comments').where({ labelId: 'p' }).include('labels').exec()
+		expect(await labelled()).toMatchObject([{ id: 'c10', labelId: 'p', label: null }])
 		await write('update', 'labels/p', { name: 'back again' })
 		await expectAll(device)
 		expect(await device.rows('labels')).toMatchObject([{ id: 'p', name: 'back again' }])
+		expect(await labelled()).toMatchObject([{ id: 'c10', label: { name: 'back again' } }])
 	}, 30_000)
 
 	test('because it was moved away and back during the download', async () => {

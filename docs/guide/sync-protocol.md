@@ -163,10 +163,9 @@ more than one message should hold. The server sends it in pages:
   far the download got. The device keeps it like any other key and names it when it reconnects, so a
   cut connection or a restarted server continues after the last page stored. The key is opaque to the
   device, and a forged one gains nothing: what is sent always comes from the rules in force.
-- A record goes out after the records its relation fields name, because the device's database checks
-  foreign keys. If one it names is deleted (`onDelete: 'no-action'`) or not the user's to read, the
-  device could not store it: it is left out, and the server logs `rescope.records_left_out`. Give
-  everyone who may read a record read access to the records it names.
+- A device that was in step before (it joined a large group, or the rules changed) goes on receiving
+  everything else between the pages, and while it waits for its turn. If it joins a second large group
+  meanwhile, what comes after that waits until the first download is done.
 - After the last page the ordinary stream goes on from the watermark and brings what changed
   meanwhile. The real key follows once the device's watermark is past that. Until then the device is
   not `synced`.
@@ -177,6 +176,19 @@ A server sends a limited number of paged downloads at once (`fullDownloads`); th
 turn. A device that waits stays connected, uploads its own writes, and shows `syncing`.
 
 The design note is `docs/design/durable-delivery.md` in the repository.
+
+### Records that name others {#placeholders}
+
+A relation field may name a record the device does not have: it was deleted (`onDelete: 'no-action'`),
+the user may not read it, or it is still to come. The device's database refuses a reference to nothing,
+so the server sends a **placeholder** first: an insert from the node `kora:scope-entry` with empty `data`,
+at delivery position 0, whose fold state makes a hidden row. No query, join or include returns it, and
+it is `null` where you follow the relation, as on a device that saw the record go. It says no more than
+the id in the field that names it. When the record comes later (its group is joined, or it is restored)
+it takes the place of the hidden row.
+
+This holds for everything a device is sent, so your app needs no rule for it: a record the user may
+read arrives, whatever it names. Do not expect the named record to be there.
 
 ## Quarantine
 

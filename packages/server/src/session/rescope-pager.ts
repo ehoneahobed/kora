@@ -12,8 +12,8 @@ export const MAX_PAGE_ENTRIES = 500
 const FIRST_READ_RECORDS = 50
 const MAX_READ_RECORDS = 500
 /**
- * Records looked at for one page, found or not. A device that may read few of many still gets a
- * page now and then, so a cut connection never costs it more than this.
+ * Records looked at in one go, found or not. Where a device may read few of many, the plan is
+ * checked, and other devices get their turn, after so many without an entry.
  */
 const MAX_SCANNED_PER_PAGE = 10_000
 
