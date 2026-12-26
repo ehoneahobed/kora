@@ -410,6 +410,8 @@ describe('SyncEngine timestamp rebase', () => {
 	test('rebases queued future ops before delta, replaces the queue, and pushes only new ids', async () => {
 		const { client, server } = createMemoryTransportPair()
 		const now = Date.now()
+		// The corrected time follows the clock: it must not tick between the two.
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
 		const future = now + 10 * 60_000
 		const oldOp1 = futureOp('old-1', 1, future)
 		const oldOp2 = futureOp('old-2', 2, future + 1)
@@ -451,6 +453,7 @@ describe('SyncEngine timestamp rebase', () => {
 		expect(rebaseSpy).toHaveBeenCalledTimes(1)
 		expect(rebaseSpy.mock.calls[0]?.[0]).toEqual(['old-1', 'old-2'])
 		expect(rebaseSpy.mock.calls[0]?.[1]).toBe(now)
+		clock.mockRestore()
 
 		const rebaseEvents = emitter.events.filter((e) => e.type === 'sync:clock-rebase')
 		expect(rebaseEvents).toHaveLength(1)
@@ -477,30 +480,38 @@ describe('SyncEngine timestamp rebase', () => {
 		await engine.stop()
 	})
 
-	test('skips rebase when queued ops are within the server future tolerance', async () => {
+	test('the store judges the times of the unsent, with what the server said', async () => {
 		const { client, server } = createMemoryTransportPair()
 		const now = Date.now()
-		const rebaseSpy = vi.fn(async (_ids: string[], _correctedNowMs: number) => ({
+		const rebaseSpy = vi.fn(async () => ({
 			operations: [] as Operation[],
 			idMapping: {},
 			rebasedCount: 0,
 		}))
-		const store = createMockStore({ rebaseUnsyncedOperations: rebaseSpy })
+		const store = createMockStore({
+			getNodeId: () => 'node-1',
+			rebaseUnsyncedOperations: rebaseSpy,
+		})
 		setupServerResponder(server, { serverTime: now })
 		const engine = new SyncEngine({ transport: client, store, config: { url: 'ws://test' } })
 
-		// 10s ahead: the server accepts anything within 60s, no rewrite needed.
+		// The server would accept it. Whether it says the right time only the store knows.
 		await engine.pushOperation(futureOp('near-1', 1, now + 10_000))
 
 		await engine.start()
 		await new Promise((resolve) => setTimeout(resolve, 20))
 
-		expect(rebaseSpy).not.toHaveBeenCalled()
+		expect(rebaseSpy).toHaveBeenCalledTimes(1)
+		expect(rebaseSpy).toHaveBeenCalledWith(['near-1'], expect.any(Number), {
+			serverVector: expect.any(Map),
+			sentOpIds: new Set(),
+			acceptsThroughMs: now + 60_000,
+		})
 		expect(engine.getState()).toBe('streaming')
 		await engine.stop()
 	})
 
-	test('a failing rebase does not crash the handshake', async () => {
+	test('a failing rebase ends the session: nothing is sent under a wrong time', async () => {
 		const { client, server } = createMemoryTransportPair()
 		const now = Date.now()
 		const store = createMockStore({
@@ -523,8 +534,10 @@ describe('SyncEngine timestamp rebase', () => {
 		await engine.start()
 		await new Promise((resolve) => setTimeout(resolve, 20))
 
-		// Handshake completed despite the failed rebase; the failure was surfaced.
-		expect(engine.getState()).toBe('streaming')
+		// The retry policy starts the next session; until it works the change stays pending.
+		expect(engine.getState()).toBe('disconnected')
+		expect(engine.getStatus().pendingOperations).toBe(1)
+		expect(client.getSentMessages().some((m) => m.type === 'operation-batch')).toBe(false)
 		const failures = emitter.events.filter(
 			(e) => e.type === 'store:persistence-error' && e.code === 'CLOCK_REBASE_FAILED',
 		)

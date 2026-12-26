@@ -128,7 +128,10 @@ earlier release keeps the per-operation path without them: `applyDeliveryBatch` 
 batch in one storage transaction, in chunks of at most 500 operations), `beginBulkReplication`
 (staged first sync, see `sync.bulkReplication`) and `applyCollectionNarrowing` (access rules: a
 store without it reports `ACCESS_NARROWING_UNSUPPORTED` and delivery stops at that batch, visibly,
-through `blockedFailure` and `sync:apply-blocked`). `SyncStatePersistence` gains the optional
+through `blockedFailure` and `sync:apply-blocked`). `rebaseUnsyncedOperations(ids, serverTime, options)`
+and `setClockReferenceOffset(ms, holdsThroughMs)` correct the times of unsent operations: `options`
+carries what the server holds (`serverVector`), what was sent (`sentOpIds`) and the latest timestamp
+it accepts (`acceptsThroughMs`). `SyncStatePersistence` gains the optional
 `loadDeliveryAnchors` and `saveDeliveryAnchor` (see
 [Delivery watermark](/guide/sync-protocol#delivery-watermark)).
 

@@ -153,10 +153,10 @@ describe('grace period and clock safety', () => {
 		client.destroy()
 	})
 
-	it('locks when the device clock was set back before the last server contact', async () => {
+	it('locks on a clock set back when the storage cannot tell how much time was used', async () => {
 		vi.useFakeTimers({ toFake: ['Date'] })
 		vi.setSystemTime(new Date('2026-10-01T08:00:00Z'))
-		const storage = createMemoryAuthTokenStorage()
+		const { getClock: _getClock, setClock: _setClock, ...storage } = createMemoryAuthTokenStorage()
 		// Credentials issued "tomorrow" by the server clock: this device's clock was rolled back.
 		await storage.setTokens(token('access', -60, 86400), token('refresh', 90 * 86400, 86400))
 		const client = new AuthClient({

@@ -277,6 +277,8 @@ const SESSION_BOUND_MESSAGES: ReadonlySet<SyncMessage['type']> = new Set([
 
 /** How long the server may take to answer a handshake before the session is given up. */
 const HANDSHAKE_TIMEOUT_MS = 60_000
+/** The most the limit grows to while the server keeps missing it. */
+const HANDSHAKE_TIMEOUT_MAX_MS = 8 * HANDSHAKE_TIMEOUT_MS
 
 /** Delays between new measurements while a remote operation seems to be from the future. */
 const REMEASURE_INITIAL_MS = 5000
@@ -617,6 +619,10 @@ export class SyncEngine {
 	private remeasureTimer: ReturnType<typeof setTimeout> | null = null
 	/** The server's clock, not this device's, is the wrong one (see {@link isServerClockBehind}). */
 	private serverClockBehind = false
+	/** The newest stamp the server holds, when its clock once ran ahead (else: no limit raised). */
+	private serverAcceptsThrough = Number.NEGATIVE_INFINITY
+	/** How often in a row the server did not answer the handshake in time. */
+	private handshakeTimeouts = 0
 	/** Uploads refused as future-stamped since the server last stored one. */
 	private timestampRefusals = 0
 	/** Operations the last clock rebase replaced, for a write that was still being queued. */
@@ -1504,11 +1510,17 @@ export class SyncEngine {
 	 */
 	private armHandshakeTimer(epoch: number): void {
 		this.clearHandshakeTimer()
-		this.handshakeTimer = setTimeout(() => {
-			this.handshakeTimer = null
-			if (epoch !== this.sessionEpoch || this.state !== 'handshaking') return
-			this.abandonSession('The server did not answer the handshake')
-		}, HANDSHAKE_TIMEOUT_MS)
+		this.handshakeTimer = setTimeout(
+			() => {
+				this.handshakeTimer = null
+				if (epoch !== this.sessionEpoch || this.state !== 'handshaking') return
+				this.handshakeTimeouts++
+				this.abandonSession('The server did not answer the handshake')
+				// Longer after each time it ran out: a server that needs a little more than the first
+				// limit would otherwise be cut off just before every answer, for good.
+			},
+			Math.min(HANDSHAKE_TIMEOUT_MS * 2 ** this.handshakeTimeouts, HANDSHAKE_TIMEOUT_MAX_MS),
+		)
 	}
 
 	private clearHandshakeTimer(): void {
@@ -1900,6 +1912,8 @@ export class SyncEngine {
 	 */
 	private currentClockSkew(): number | null {
 		if (this.clockSkewMs === null) return null
+		// The store was not told of a measurement that is not followed, and holds an older one.
+		if (this.serverClockBehind) return this.clockSkewMs
 		return this.store.getClockReferenceOffset?.() ?? this.clockSkewMs
 	}
 
@@ -3057,13 +3071,14 @@ export class SyncEngine {
 	private evaluateClockSkew(
 		serverTime: number,
 		receivedAt: ClockReading,
+		acceptsThrough: number | undefined,
 	): KoraEvent & { type: 'sync:clock-skew' } {
 		const skewMs = this.measureClockSkew(serverTime, receivedAt)
 		this.clockSkewMs = skewMs
 		if (!this.serverClockBehind) {
-			this.store.setClockReferenceOffset?.(skewMs)
+			this.store.setClockReferenceOffset?.(skewMs, acceptsThrough)
 			// The replica's clock validates the staged stream: it needs the live clock's offset.
-			this.staging?.replica.setClockReferenceOffset?.(skewMs)
+			this.staging?.replica.setClockReferenceOffset?.(skewMs, acceptsThrough)
 		}
 		let severity: 'info' | 'slow-warning' | 'fast-corrected' | 'fast-blocked' = 'info'
 		if (skewMs < -FAST_CLOCK_MS) {
@@ -3093,15 +3108,42 @@ export class SyncEngine {
 	}
 
 	/**
-	 * The server holds operations its clock would refuse today, so that clock stepped back
-	 * since. Following it would stamp this device's work before the values it replaces, and
-	 * last-write-wins would drop it: sync waits until the server's clock is right instead.
+	 * Whether the server's clock is behind, rather than right again after it had run ahead. In
+	 * both cases it holds operations its clock would refuse today.
+	 *
+	 * Behind: following it would stamp this device's work before the values it replaces, and
+	 * last-write-wins would drop it, so sync waits until the server's clock is right. Right
+	 * again: the device goes on, and only a write to a record that holds such a stamp gets one
+	 * beyond it, which the server accepts (`acceptsTimestampsThrough`). This device's own clock
+	 * tells the two apart: a server that is right agrees with it, or holds stamps that lie in
+	 * the future by this clock too.
 	 */
-	private async isServerClockBehind(serverTime: number, held: VersionVector): Promise<boolean> {
-		const limit = serverTime + SERVER_FUTURE_TOLERANCE_MS
+	private async isServerClockBehind(
+		msg: HandshakeResponseMessage & { serverTime: number },
+		receivedAt: ClockReading,
+	): Promise<boolean> {
+		const limit = msg.serverTime + SERVER_FUTURE_TOLERANCE_MS
+		const held = wireToVersionVector(msg.versionVector)
+		const newest = msg.acceptsTimestampsThrough
+		if (newest !== undefined && newest > limit) {
+			const agrees =
+				Math.abs(this.measureClockSkew(msg.serverTime, receivedAt)) <= SERVER_FUTURE_TOLERANCE_MS
+			return !agrees && newest <= receivedAt.wall + SERVER_FUTURE_TOLERANCE_MS
+		}
 		// Nothing in the database is stamped later than its clock stands.
 		if ((this.store.getClockWallTime?.() ?? 0) <= limit) return false
 		return (await this.store.serverHoldsStampAfter?.(held, limit)) ?? false
+	}
+
+	/**
+	 * Whether an operation is stamped so late that adopting its time would do harm. Not when the
+	 * server's clock once ran ahead and left such stamps for everybody to replace.
+	 */
+	private isFarFuture(op: Operation): boolean {
+		const reference = Date.now() + (this.currentClockSkew() ?? 0)
+		return (
+			op.timestamp.wallTime > Math.max(reference + MAX_REMOTE_FUTURE_MS, this.serverAcceptsThrough)
+		)
 	}
 
 	/**
@@ -3130,6 +3172,8 @@ export class SyncEngine {
 		const responseEpoch = this.sessionEpoch
 		if (this.state !== 'handshaking') return
 		const receivedAt = readClocks()
+		this.handshakeTimeouts = 0
+		this.serverAcceptsThrough = msg.acceptsTimestampsThrough ?? Number.NEGATIVE_INFINITY
 
 		this.blobStorageEnabled = msg.blobStorageEnabled === true
 		this.blobPossessionProof = msg.blobPossessionProof === true
@@ -3140,11 +3184,11 @@ export class SyncEngine {
 
 		if (typeof msg.serverTime === 'number') {
 			this.serverClockBehind = await this.isServerClockBehind(
-				msg.serverTime,
-				wireToVersionVector(msg.versionVector),
+				{ ...msg, serverTime: msg.serverTime },
+				receivedAt,
 			)
 			if (!this.stillHandshaking(responseEpoch)) return
-			const skew = this.evaluateClockSkew(msg.serverTime, receivedAt)
+			const skew = this.evaluateClockSkew(msg.serverTime, receivedAt, msg.acceptsTimestampsThrough)
 			if (this.clockBlocked) {
 				this.metricsCollector.updateStatus('error')
 				this.transitionTo('error')
@@ -3444,7 +3488,14 @@ export class SyncEngine {
 		// Rebase must finish BEFORE the delta exchange starts so only the
 		// re-stamped operation ids ever reach the wire.
 		if (typeof msg.serverTime === 'number') {
-			await this.maybeRebaseQueuedOperations(msg.serverTime)
+			await this.rebaseQueuedOperations(
+				msg.serverTime,
+				Math.max(
+					msg.serverTime + SERVER_FUTURE_TOLERANCE_MS,
+					msg.acceptsTimestampsThrough ?? Number.NEGATIVE_INFINITY,
+				),
+				wireToVersionVector(msg.versionVector),
+			)
 			if (!this.stillInSession(responseEpoch, 'syncing')) return
 		}
 
@@ -3898,17 +3949,20 @@ export class SyncEngine {
 		// them twice (an increment counted twice; RT-92). They are not re-authored, and the
 		// refused node's prefix moves up to that entry so they no longer count as unsynced.
 		const ackedFloor = Math.max(this.ownAckedThrough, this.lastAckedServerVector.get(nodeId) ?? 0)
+		// Acknowledged once, by a server that has since lost them: other devices may hold them.
+		const shared = (await this.syncState?.loadOwnSharedThrough?.(nodeId)) ?? 0
+		const mayBeStored = (op: Operation): boolean =>
+			this.outboundQueue.wasSent(op.id) ||
+			(op.sequenceNumber > ackedFloor && op.sequenceNumber <= shared)
 		const unsent = this.outboundQueue
 			.getAll()
-			.filter((op) => op.nodeId === nodeId && !this.outboundQueue.wasSent(op.id))
+			.filter((op) => op.nodeId === nodeId && !mayBeStored(op))
 		const queuedIds = unsent.filter((op) => op.sequenceNumber > ackedFloor).map((op) => op.id)
 		const acknowledgedIds = unsent
 			.filter((op) => op.sequenceNumber <= ackedFloor)
 			.map((op) => op.id)
 		const ids = new Set(queuedIds)
-		let staying = this.outboundQueue.countMatching(
-			(op) => op.nodeId === nodeId && this.outboundQueue.wasSent(op.id),
-		)
+		let staying = this.outboundQueue.countMatching((op) => op.nodeId === nodeId && mayBeStored(op))
 		// Own operations above the acknowledged prefix that were never read into the
 		// queue (the unscanned tail) are unsynced too.
 		const localSeq = this.store.getVersionVector().get(nodeId) ?? 0
@@ -3924,7 +3978,7 @@ export class SyncEngine {
 			const terminal = await this.findTerminalRejections(candidates.map((op) => op.id))
 			for (const op of candidates) {
 				if (terminal.has(op.id)) continue
-				if (this.outboundQueue.wasSent(op.id)) staying++
+				if (mayBeStored(op)) staying++
 				else ids.add(op.id)
 			}
 		}
@@ -3982,52 +4036,52 @@ export class SyncEngine {
 	}
 
 	/**
-	 * Re-stamps queued (never-acknowledged) operations whose timestamps are far
-	 * enough in the future that the server would reject them, using the server's
-	 * own handshake time as the trusted "now". This is the automatic recovery
-	 * path after a user corrects a fast device clock: the queue drains
-	 * immediately instead of waiting for real time to catch up.
+	 * Brings what the server has not seen to the time it was really made at, now that the
+	 * handshake told how wrong this device's clock was. Before anything is uploaded: an
+	 * operation the server stores keeps its stamp for good.
+	 *
+	 * @param serverTime - The server's time in the handshake response
+	 * @param acceptsThrough - The latest stamp the server accepts
+	 * @param held - What the server holds, by node
+	 * @throws {SyncError} `CLOCK_REBASE_FAILED` when the store could not do it. The session ends
+	 *   and is tried again: going on would send changes under the wrong time.
 	 */
-	private async maybeRebaseQueuedOperations(serverTime: number): Promise<void> {
+	private async rebaseQueuedOperations(
+		serverTime: number,
+		acceptsThrough: number,
+		held: VersionVector,
+	): Promise<void> {
 		// Optional store capability — hand-rolled SyncStore implementations
 		// without it silently keep the old (blocked-until-time-catches-up) behavior.
 		const rebase = this.store.rebaseUnsyncedOperations?.bind(this.store)
 		if (!rebase || this.serverClockBehind) return
 
-		// Mirror the server's ingest tolerance: ops within +60s of server time
-		// would be accepted as-is, so rewriting them would churn ids for nothing.
-		const limit = serverTime + SERVER_FUTURE_TOLERANCE_MS
-
 		// An operation that reached the wire may already be stored on the server with its ack
 		// lost, and re-stamping it would upload the same change twice under two ids (W3 step
 		// 4), unless it is stamped beyond what the server accepts even now: then it was refused.
-		const queued = this.outboundQueue
-			.getAll()
-			.filter(
-				(op) =>
-					op.nodeId === this.currentNodeId() &&
-					(!this.outboundQueue.wasSent(op.id) || op.timestamp.wallTime > limit),
-			)
-
-		// The clock itself counts too: one that ran ahead before a restart, or while another
-		// session's operations were re-stamped, would stamp the next write in the future.
-		let maxQueuedWallTime = this.store.getClockWallTime?.() ?? Number.NEGATIVE_INFINITY
-		for (const op of queued) {
-			if (op.timestamp.wallTime > maxQueuedWallTime) {
-				maxQueuedWallTime = op.timestamp.wallTime
-			}
-		}
-
-		if (maxQueuedWallTime <= limit) return
+		const queued = this.outboundQueue.getAll()
+		const sent = new Set(
+			queued.filter((op) => this.outboundQueue.wasSent(op.id)).map((op) => op.id),
+		)
+		const ownNode = this.currentNodeId()
+		const unsent = queued.filter(
+			(op) => op.nodeId === ownNode && (!sent.has(op.id) || op.timestamp.wallTime > acceptsThrough),
+		)
+		const newest = unsent.reduce(
+			(latest, op) => Math.max(latest, op.timestamp.wallTime),
+			this.store.getClockWallTime?.() ?? Number.NEGATIVE_INFINITY,
+		)
 
 		try {
 			const result = await rebase(
-				queued.map((op) => op.id),
-				serverTime,
+				unsent.map((op) => op.id),
+				// The server's time now, not when it wrote its answer.
+				Date.now() + (this.currentClockSkew() ?? 0),
+				{ serverVector: held, sentOpIds: sent, acceptsThroughMs: acceptsThrough },
 			)
 			if (result.rebasedCount === 0) return
-			// The store re-stamps every future operation of its node, also those this queue has
-			// not read from the log yet: only what was queued is queued again.
+			// The store re-stamps more than is queued here (operations not read from the log yet,
+			// or of another person on this device): only what was queued is queued again.
 			const byNewId = new Map(result.operations.map((op) => [op.id, op]))
 			const replacements = new Map<string, Operation>()
 			for (const [oldId, newId] of Object.entries(result.idMapping)) {
@@ -4042,9 +4096,10 @@ export class SyncEngine {
 					stale.flatMap((op) => replacements.get(op.id) ?? []),
 				)
 				// The rewritten ops keep their sequence numbers but get new ids.
-				for (const [oldId, newId] of Object.entries(result.idMapping)) {
-					for (const ids of this.ownUnresolved.values()) {
-						if (ids.delete(oldId)) ids.add(newId)
+				for (const ids of this.ownUnresolved.values()) {
+					for (const id of [...ids]) {
+						const next = replacements.get(id)
+						if (next && ids.delete(id)) ids.add(next.id)
 					}
 				}
 			})
@@ -4052,18 +4107,19 @@ export class SyncEngine {
 			this.emitter?.emit({
 				type: 'sync:clock-rebase',
 				rebasedCount: result.rebasedCount,
-				maxSkewMs: maxQueuedWallTime - serverTime,
+				maxSkewMs: newest - serverTime,
 			})
 		} catch (error) {
-			// Never let a failed rebase crash the handshake: the old ops stay
-			// queued, the server will reject them with INVALID_TIMESTAMP, and the
-			// existing clock-block path takes over. Surface the failure through an
-			// existing event type rather than swallowing it.
+			const reason = error instanceof Error ? error.message : 'Timestamp rebase failed'
 			this.emitter?.emit({
 				type: 'store:persistence-error',
 				dbName: 'kora-oplog',
-				message: error instanceof Error ? error.message : 'Timestamp rebase failed',
+				message: reason,
 				code: 'CLOCK_REBASE_FAILED',
+			})
+			throw new SyncError(`The time of unsent changes could not be corrected: ${reason}`, {
+				code: 'CLOCK_REBASE_FAILED',
+				fix: 'Sync tries again by itself and nothing was sent. If it goes on, the local database refuses writes: check the free space of the device.',
 			})
 		}
 	}
@@ -5556,13 +5612,12 @@ export class SyncEngine {
 		// A far-future timestamp is never applied: adopting it would make every later
 		// local edit lose to it until real time caught up (SYNC-7). The HLC also refuses
 		// it once warm; this check covers a cold clock and does not depend on the store.
-		const reference = Date.now() + (this.currentClockSkew() ?? 0)
-		if (op.timestamp.wallTime > reference + MAX_REMOTE_FUTURE_MS) {
+		if (this.isFarFuture(op)) {
 			this.remeasureClock()
 			return quarantine(
 				op,
 				QUARANTINE_CODES.REMOTE_CLOCK_DRIFT,
-				`Operation timestamp ${op.timestamp.wallTime} is more than ${MAX_REMOTE_FUTURE_MS}ms ahead of the reference time ${reference}; it is kept and retried once time catches up.`,
+				`Operation timestamp ${op.timestamp.wallTime} is more than ${MAX_REMOTE_FUTURE_MS}ms ahead of the server's time; it is kept and retried once time catches up.`,
 				'rejected',
 				true,
 				op,
@@ -6285,8 +6340,7 @@ export class SyncEngine {
 		if (!(await verifyInboundOperation(op, { encrypted: stored.encrypted !== undefined })).ok) {
 			return false
 		}
-		const reference = Date.now() + (this.currentClockSkew() ?? 0)
-		if (op.timestamp.wallTime > reference + MAX_REMOTE_FUTURE_MS) return false
+		if (this.isFarFuture(op)) return false
 		op = await canonicalizeProvenLegacyClear(op)
 		const targetSchemaVersion = this.config.schemaVersion ?? DEFAULT_SCHEMA_VERSION
 		try {
@@ -7946,7 +8000,12 @@ export class SyncEngine {
 		try {
 			const before = await this.countUnsyncedOfNode(probe.nodeId)
 			const stored = new Set(answer.stored)
-			const missing = probe.operations.filter((op) => !stored.has(op.id))
+			// One the server acknowledged and has lost since keeps its id: other devices may hold it,
+			// and would apply a copy twice. The history recovery sends those back as they are.
+			const shared = (await this.syncState?.loadOwnSharedThrough?.(probe.nodeId)) ?? 0
+			const missing = probe.operations.filter(
+				(op) => !stored.has(op.id) && op.sequenceNumber > shared,
+			)
 			const result =
 				missing.length > 0
 					? await reauthor(
@@ -7988,7 +8047,7 @@ export class SyncEngine {
 				nodeId: probe.nodeId,
 				action: 'retired-repaired',
 				operationCount: probe.operations.length,
-				storedCount: probe.operations.length - missing.length,
+				storedCount: probe.operations.filter((op) => stored.has(op.id)).length,
 				...(result ? { reauthoredUnder: result.nodeId } : {}),
 			})
 		} catch (error) {
@@ -8443,6 +8502,10 @@ export class SyncEngine {
 		}
 		const previous = this.state
 		this.state = newState
+		// A write made while the session was being closed can still have been taken for upload,
+		// after the others went back to the queue. Nothing resolves it any more, and it would
+		// hold up every upload of the next session.
+		if (newState === 'disconnected') this.returnAllInFlightUploads()
 		// Diagnostics are emitted while connected only: a disconnected engine owns no
 		// interval (a stopped Node client must be able to exit). Started here, before the
 		// listeners run, so a listener that ends the session stops them again.

@@ -333,4 +333,35 @@ describe('OutboundQueue: id release and sent flags (W3)', () => {
 		expect(ids.sort()).toEqual(['op-1', 'op-2b'])
 		expect(queue.has('op-2')).toBe(false)
 	})
+
+	test.each(['enqueue', 'dequeue'] as const)(
+		'a replace whose %s fails leaves everything pending',
+		async (step) => {
+			const storage = new MemoryQueueStorage()
+			const queue = new OutboundQueue(storage)
+			await queue.initialize()
+			await queue.enqueue(makeOp('op-1', 1))
+			await queue.enqueue(makeOp('op-2', 2))
+			storage[step] = async () => {
+				throw new Error('disk full')
+			}
+			await expect(
+				queue.replace(['op-1', 'op-2'], [makeOp('op-1b', 1), makeOp('op-2b', 2)]),
+			).rejects.toThrow('disk full')
+			expect(queue.getAll().map((op) => op.id)).toEqual(['op-1', 'op-2'])
+			const stored = (await storage.load()).map((op) => op.id)
+			expect(stored).toEqual(expect.arrayContaining(['op-1', 'op-2']))
+		},
+	)
+
+	test('an operation replaced by itself stays pending', async () => {
+		const storage = new MemoryQueueStorage()
+		const queue = new OutboundQueue(storage)
+		await queue.initialize()
+		await queue.enqueue(makeOp('op-1', 1))
+		await queue.enqueue(makeOp('op-2', 2))
+		await queue.replace(['op-1', 'op-2'], [makeOp('op-1', 1), makeOp('op-2b', 2)])
+		expect(queue.getAll().map((op) => op.id)).toEqual(['op-1', 'op-2b'])
+		expect((await storage.load()).map((op) => op.id).sort()).toEqual(['op-1', 'op-2b'])
+	})
 })

@@ -118,7 +118,7 @@ export type {
 } from './seed/seed-store'
 
 // === Clock rebase (timestamp rebase of unsynced operations) ===
-export type { ClockRebaseResult } from './sync/rebase-unsynced-operations'
+export type { ClockRebaseResult, RebaseOptions } from './sync/rebase-unsynced-operations'
 export type { NodeRotationResult } from './sync/rotate-node-id'
 export type { ResequenceResult } from './sync/rehash-operation'
 export type { UnappliedOperation } from './sync/sync-durability'

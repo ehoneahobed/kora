@@ -79,7 +79,7 @@ declares nothing and reads `unknown`. For a platform keychain, pass
 | Member | Description |
 |--------|-------------|
 | `state` | `'loading' \| 'authenticated' \| 'unauthenticated'`. |
-| `session` | `{ userId, deviceId, status: 'fresh' \| 'offline' \| 'locked', lastServerContactAt } \| null`. `offline`: the identity is known but no fresh token can be minted now; `locked`: offline longer than `maxOfflineGraceMs` or the clock moved backwards (local data is never wiped). |
+| `session` | `{ userId, deviceId, status: 'fresh' \| 'offline' \| 'locked', lastServerContactAt } \| null`. `offline`: the identity is known but no fresh token can be minted now; `locked`: offline longer than `maxOfflineGraceMs` or, without a connection, the refresh token looks expired. The credentials and local data stay. A device clock that moved backwards locks only when the storage has no `getClock` and `setClock` (see [Clock integrity](/guide/clock-integrity#signing-in-with-a-wrong-clock)). |
 | `currentUser` / `isAuthenticated` | The signed-in user. |
 | `initialize()` | Restores the stored session. Network errors, timeouts, 5xx, rate limits and captive portals keep it (authenticated-offline); only a definitive rejection signs out. |
 | `signUp({ email, password, name? })` | Creates an account and signs in. |
@@ -156,6 +156,7 @@ after a restart. To keep the sign-in client out of the first paint, wrap the bin
 | Function | Description |
 |----------|-------------|
 | `createAuthTokenStorage({ store, durability?, prefix? })` | Adapts a sync or async key-value store to `AuthTokenStorage`. `durability` (`'durable'`, `'session'` or `'memory'`) says whether the tokens survive a restart; without it the store is `unknown` to offline readiness. |
+| `AuthTokenStorage.getClock?()`, `setClock?(value)` | Optional: where the session's clock is kept between runs (one short string). The built-in storages have them. Without them a device clock that stands before the last contact locks an offline session. |
 | `createWebStorageAuthTokenStorage(storage, prefix?)` | `localStorage` (`durable`) or `sessionStorage` (`session`). |
 | `createMemoryAuthTokenStorage()` | Memory only (tests, SSR); `memory`. |
 | `TokenStore` | Older synchronous token store (`saveTokens`, `loadTokens`, `clearTokens`). |

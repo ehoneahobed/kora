@@ -62,6 +62,8 @@ export class HybridLogicalClock {
 	/** Whether a timestamp was issued or adopted in this run (see {@link restore}). */
 	private observed = false
 	private referenceOffsetMs: number | null = null
+	/** The newest stamp the reference itself holds, when that lies ahead of its time. */
+	private referenceHoldsThrough = 0
 	/** Both clocks when the offset was measured, to notice the wall clock being set back. */
 	private measuredAt: { wall: number; monotonic: number } | null = null
 
@@ -84,9 +86,14 @@ export class HybridLogicalClock {
 	 * server refuses them. The correction only ever pulls a timestamp back, never forward, so
 	 * a reference that is itself wrong cannot push this device's writes into the future; a
 	 * device that runs behind keeps its own time (and still sorts after all it has seen).
+	 *
+	 * @param offsetMs - `referenceTime - localPhysicalTime`
+	 * @param holdsThroughMs - The newest wall time the reference holds, when its clock once ran
+	 *   ahead: {@link receive} adopts timestamps up to it, which every device has to replace
 	 */
-	setReferenceOffset(offsetMs: number): void {
+	setReferenceOffset(offsetMs: number, holdsThroughMs?: number): void {
 		this.referenceOffsetMs = offsetMs
+		this.referenceHoldsThrough = holdsThroughMs ?? 0
 		const monotonic = this.timeSource.monotonic?.() ?? null
 		this.measuredAt = monotonic === null ? null : { wall: this.timeSource.now(), monotonic }
 	}
@@ -191,7 +198,9 @@ export class HybridLogicalClock {
 		const canValidate = this.referenceOffsetMs !== null || !wasColdStart
 		if (canValidate) {
 			const reference = this.effectiveTime(deviceTime)
-			if (remote.wallTime > reference + MAX_REMOTE_FUTURE_MS) {
+			if (
+				remote.wallTime > Math.max(reference + MAX_REMOTE_FUTURE_MS, this.referenceHoldsThrough)
+			) {
 				throw new RemoteClockDriftError(remote.wallTime, reference)
 			}
 		}

@@ -12,83 +12,25 @@
  * `KORA_LINES_HISTORIES=n` runs more of them.
  */
 import 'fake-indexeddb/auto'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineSchema, t } from '@korajs/core'
-import type { SyncMessage, SyncTransport } from '@korajs/sync'
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { KoraSyncServer, MemoryServerStore } from '../../../packages/server/src/index'
-import { createServerTransportPair } from '../../../packages/server/src/internal'
-
-/** Whose code is running: its clock is what `Date.now()` answers. */
-interface World {
-	offset: number
-	line: Line | null
-}
-interface Line {
-	up: boolean
-	connects: number
-	server: KoraSyncServer
-	cut: () => void
-}
-const world = new AsyncLocalStorage<World>()
-const SERVER_WORLD: World = { offset: 0, line: null }
-const realNow = Date.now
-
-class DeviceTransport implements SyncTransport {
-	private inner: ReturnType<typeof createServerTransportPair>['client'] | null = null
-	private onMsg: (m: SyncMessage) => void = () => {}
-	private onCls: (r: string) => void = () => {}
-	private readonly device = world.getStore() as World
-
-	async connect(): Promise<void> {
-		const line = this.device.line as Line
-		line.connects++
-		await new Promise((resolve) => setTimeout(resolve, 1))
-		if (!line.up) throw new Error('no line')
-		const pair = createServerTransportPair()
-		this.inner = pair.client
-		const mine = (): boolean => this.inner === pair.client
-		pair.client.onMessage((m) => {
-			if (mine()) world.run(this.device, () => this.onMsg(m))
-		})
-		pair.client.onClose((r) => {
-			if (mine()) world.run(this.device, () => this.onCls(r))
-		})
-		line.cut = () => {
-			if (!mine()) return
-			this.inner = null
-			world.run(SERVER_WORLD, () => void pair.client.disconnect())
-			world.run(this.device, () => this.onCls('the line was cut'))
-		}
-		world.run(SERVER_WORLD, () => line.server.handleConnection(pair.server))
-	}
-	async disconnect(): Promise<void> {
-		const inner = this.inner
-		this.inner = null
-		await world.run(SERVER_WORLD, () => inner?.disconnect())
-	}
-	send(message: SyncMessage): void {
-		const inner = this.inner
-		if (!inner) throw new Error('not connected')
-		world.run(SERVER_WORLD, () => inner.send(message))
-	}
-	onMessage(h: (m: SyncMessage) => void): void {
-		this.onMsg = h
-	}
-	onClose(h: (r: string) => void): void {
-		this.onCls = h
-	}
-	onError(): void {}
-	isConnected(): boolean {
-		return this.inner?.isConnected() ?? false
-	}
-}
+import {
+	type Line,
+	LineTransport,
+	SERVER_WORLD,
+	type World,
+	generator,
+	installClocks,
+	realNow,
+	world,
+} from '../support/clock-world'
 
 vi.mock('../../src/create-sync-transport', () => ({
-	createSyncTransport: () => new DeviceTransport(),
+	createSyncTransport: () => new LineTransport(),
 }))
 
 const { createApp } = await import('../../src/create-app')
@@ -120,18 +62,6 @@ interface Items {
 	update(id: string, data: Record<string, number>): Promise<Row>
 	findById(id: string): Promise<Row | null>
 	where(conditions: Record<string, unknown>): { exec(): Promise<Row[]> }
-}
-
-/** A small seeded generator (mulberry32): the same seed gives the same history. */
-function generator(seed: number): () => number {
-	let state = seed >>> 0
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0
-		let z = state
-		z = Math.imul(z ^ (z >>> 15), z | 1)
-		z ^= z + Math.imul(z ^ (z >>> 7), z | 61)
-		return ((z ^ (z >>> 14)) >>> 0) / 4294967296
-	}
 }
 
 class Device {
@@ -344,12 +274,11 @@ async function history(seed: number): Promise<void> {
 }
 
 describe('random histories with wrong clocks and cut lines', () => {
+	let restoreClocks = (): void => {}
 	beforeAll(() => {
-		Date.now = () => realNow() + (world.getStore()?.offset ?? 0)
+		restoreClocks = installClocks()
 	})
-	afterAll(() => {
-		Date.now = realNow
-	})
+	afterAll(() => restoreClocks())
 
 	const only = process.env.KORA_LINES_SEED
 	const count = Number(process.env.KORA_LINES_HISTORIES ?? 25)

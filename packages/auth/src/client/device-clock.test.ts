@@ -79,10 +79,11 @@ describe('a device whose clock is wrong', () => {
 		return json(404, {})
 	}) as typeof fetch
 
-	async function signedInDevice() {
+	async function signedInDevice(config: { maxOfflineGraceMs?: number } = {}) {
 		const storage = createMemoryAuthTokenStorage()
 		await storage.setTokens(mint('access'), mint('refresh'))
-		const client = (): AuthClient => new AuthClient({ serverUrl: SERVER, storage, fetch: fetchFn })
+		const client = (): AuthClient =>
+			new AuthClient({ serverUrl: SERVER, storage, fetch: fetchFn, ...config })
 		return { storage, client }
 	}
 
@@ -117,14 +118,75 @@ describe('a device whose clock is wrong', () => {
 		expect(await auth.getAccessToken()).not.toBeNull()
 	})
 
-	it('offline, a refresh token past its end still ends the session', async () => {
+	it('offline, a refresh token past its end locks the session and keeps the credentials', async () => {
 		const { client, storage } = await signedInDevice()
 		trueTime += 61 * DAY
 		online = false
 		const auth = client()
 		await auth.initialize()
+		expect(auth.session?.status).toBe('locked')
+		expect(await storage.getRefreshToken()).not.toBeNull()
+		// The server's word ends it, once it can be asked.
+		online = true
+		await auth.retryNow()
 		expect(auth.state).toBe('unauthenticated')
 		expect(await storage.getRefreshToken()).toBeNull()
+		auth.destroy()
+	})
+
+	it.each([
+		['steadily 3 h slow', -180, -180, 'offline'],
+		['a flat battery, back to 1970', 0, -30_000_000, 'offline'],
+		['5 h fast while online, put right offline', 300, 0, 'offline'],
+		['90 days ahead', 0, 90 * 1440, 'locked'],
+	])('restarted offline: %s', async (_name, before, after, status) => {
+		clockError = before * MINUTE
+		const { client, storage } = await signedInDevice()
+		const online1 = client()
+		await online1.initialize()
+		await online1.refreshAccessToken()
+		online1.destroy()
+		trueTime += 60 * MINUTE
+		online = false
+		clockError = after * MINUTE
+		const restarted = client()
+		await restarted.initialize()
+		expect(restarted.state).toBe('authenticated')
+		expect(restarted.session?.status).toBe(status)
+		expect(await storage.getRefreshToken()).not.toBeNull()
+		// Back online the server's time counts, whatever the clock says.
+		online = true
+		await restarted.retryNow()
+		expect(await restarted.getAccessToken()).not.toBeNull()
+		expect(restarted.session?.status).toBe('fresh')
+		restarted.destroy()
+	})
+
+	it('setting the clock back gives no offline time back', async () => {
+		const { client } = await signedInDevice({ maxOfflineGraceMs: 10 * 60 * MINUTE })
+		const first = client()
+		await first.initialize()
+		await first.refreshAccessToken()
+		online = false
+		// Nine of the ten hours are used up.
+		trueTime += 9 * 60 * MINUTE
+		await first.getAccessToken()
+		expect(first.session?.status).toBe('offline')
+		first.destroy()
+		// Set back to the last contact, three times: what was used stays used.
+		for (let i = 0; i < 3; i++) {
+			clockError = -(9 * 60 + 5 * i) * MINUTE
+			const again = client()
+			await again.initialize()
+			expect(again.session?.status).toBe('offline')
+			again.destroy()
+		}
+		const last = client()
+		await last.initialize()
+		clockError += 61 * MINUTE
+		await last.getAccessToken()
+		expect(last.session?.status).toBe('locked')
+		last.destroy()
 	})
 
 	it('a steadily slow clock is not taken for one that was set back', async () => {
@@ -138,13 +200,7 @@ describe('a device whose clock is wrong', () => {
 		online = false
 		expect(await auth.getAccessToken()).toBeNull()
 		expect(auth.session?.status).toBe('offline')
-		// Setting it back further, to stretch the time allowed offline, still locks.
 		auth.destroy()
-		clockError -= 3 * 60 * MINUTE
-		const restarted = client()
-		await restarted.initialize()
-		expect(restarted.session?.status).toBe('locked')
-		restarted.destroy()
 	})
 
 	it('a clock corrected backwards does not postpone the next attempt', async () => {

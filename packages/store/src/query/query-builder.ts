@@ -14,6 +14,7 @@ import type {
 	SubscriptionCallback,
 	WhereClause,
 } from '../types'
+import { idChunks } from './id-chunks'
 import { pluralize, singularize } from './pluralize'
 import { normalizeWhere } from './query-key'
 import { buildCountQuery, buildSelectQuery } from './sql-builder'
@@ -289,9 +290,11 @@ export class QueryBuilder<T = CollectionRecord> {
 		if (!relatedDef) return
 
 		// Batch fetch: SELECT * FROM <to> WHERE id IN (...) AND _deleted = 0
-		const placeholders = uniqueFks.map(() => '?').join(', ')
-		const sql = `SELECT * FROM ${quoteIdent(relatedCollection)} WHERE id IN (${placeholders}) AND _deleted = 0`
-		const rows = await this.adapter.query<RawCollectionRow>(sql, uniqueFks)
+		const rows: RawCollectionRow[] = []
+		for (const part of idChunks(uniqueFks)) {
+			const sql = `SELECT * FROM ${quoteIdent(relatedCollection)} WHERE id IN (${part.map(() => '?').join(', ')}) AND _deleted = 0`
+			for (const row of await this.adapter.query<RawCollectionRow>(sql, part)) rows.push(row)
+		}
 		const relatedRecords = rows.map((row) => deserializeRecord(row, relatedDef.fields))
 
 		// Build lookup
@@ -322,12 +325,11 @@ export class QueryBuilder<T = CollectionRecord> {
 		if (!relatedDef) return
 
 		const fkField = relation.field
-		const placeholders = primaryIds.map(() => '?').join(', ')
-		const sql = `SELECT * FROM ${quoteIdent(relatedCollection)} WHERE ${quoteIdent(fkField)} IN (${placeholders}) AND _deleted = 0`
-		const rows = await this.adapter.query<RawCollectionRow>(
-			sql,
-			primaryIds.map((id) => encodeStoredText(id)),
-		)
+		const rows: RawCollectionRow[] = []
+		for (const part of idChunks(primaryIds.map((id) => encodeStoredText(id)))) {
+			const sql = `SELECT * FROM ${quoteIdent(relatedCollection)} WHERE ${quoteIdent(fkField)} IN (${part.map(() => '?').join(', ')}) AND _deleted = 0`
+			for (const row of await this.adapter.query<RawCollectionRow>(sql, part)) rows.push(row)
+		}
 		const relatedRecords = rows.map((row) => deserializeRecord(row, relatedDef.fields))
 
 		// Group by FK

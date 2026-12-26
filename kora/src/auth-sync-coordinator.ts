@@ -69,11 +69,14 @@ export class AuthSyncCoordinator {
 	 * @param getEngine - The current sync engine, or null when there is none to drive
 	 * @param authBinding - The app's auth binding
 	 * @param onIdle - Called when a reconnect ended and no other follows at once
+	 * @param mayConnect - False while the app keeps sync disconnected: the writes still follow
+	 *   the signed-in user, but only the app connects again
 	 */
 	constructor(
 		private readonly getEngine: () => SyncEngine | null,
 		private readonly authBinding: AuthSyncBinding,
 		private readonly onIdle: () => void = () => {},
+		private readonly mayConnect: () => boolean = () => true,
 	) {}
 
 	/** An auth-driven reconnect is under way. */
@@ -171,13 +174,13 @@ export class AuthSyncCoordinator {
 		// Another user signed in: the next local write must be authored under that user's
 		// node, and the previous user's session must not upload it (RT-42).
 		await engine.refreshPrincipal?.()
-		if (!current()) return
+		if (!current() || !this.mayConnect()) return
 
 		const authState = await transportAuthState(this.authBinding)?.()
 		if (!current()) return
 		if (authState?.state === 'loading' || authState?.state === 'signed-out') {
 			await engine.stop()
-			if (!current()) return
+			if (!current() || !this.mayConnect()) return
 			await engine.start() // records the suspended state without opening a transport
 			return
 		}
@@ -194,6 +197,8 @@ export class AuthSyncCoordinator {
 			if (!current()) return
 			engine.updateScope(nextScope)
 		}
+		// disconnect() was called while the token was fetched.
+		if (!this.mayConnect()) return
 
 		const status = engine.getStatus().status
 		if (status !== 'offline') {

@@ -498,6 +498,11 @@ export interface SyncStatePersistence {
 	loadOwnAckedThrough?(nodeId: string): Promise<number | null>
 	saveOwnAckedThrough?(nodeId: string, sequence: number): Promise<void>
 	/**
+	 * The highest prefix ever saved for a node id. It stays when the prefix is lowered because
+	 * the server lost operations: other devices may hold them, so they never get another id.
+	 */
+	loadOwnSharedThrough?(nodeId: string): Promise<number>
+	/**
 	 * Optional: an object identifying the database this persistence writes to. When it
 	 * equals the sync store's `storageIdentity()`, a delivery batch, its quarantine rows
 	 * and its watermark advance commit in one storage transaction (C3).

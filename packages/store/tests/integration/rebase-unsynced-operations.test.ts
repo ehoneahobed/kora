@@ -90,15 +90,18 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 		expect(result.newMaxTimestamp).not.toBeNull()
 
 		// Order preservation: new ops in the same relative order as the originals,
-		// stamped with a shared wallTime and consecutive logical counters.
+		// each at the time it was made at (within the millisecond or two the test took).
 		for (let i = 0; i < result.operations.length; i++) {
 			const newOp = result.operations[i]
 			const oldOp = originalOrder[i]
 			if (!newOp || !oldOp) throw new Error('missing op')
 			expect(result.idMapping[oldOp.id]).toBe(newOp.id)
 			expect(newOp.recordId).toBe(oldOp.recordId)
-			expect(newOp.timestamp.wallTime).toBe(realNow)
-			expect(newOp.timestamp.logical).toBe(i)
+			expect(Math.abs(newOp.timestamp.wallTime - realNow)).toBeLessThan(1_000)
+			const before = result.operations[i - 1]
+			if (before) {
+				expect(HybridLogicalClock.compare(before.timestamp, newOp.timestamp)).toBeLessThan(0)
+			}
 			expect(newOp.timestamp.nodeId).toBe(oldOp.nodeId)
 			// Ids changed (timestamp is part of the content hash)
 			expect(newOp.id).not.toBe(oldOp.id)
@@ -155,7 +158,7 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 		expect(foundA?.completed).toBe(true)
 	})
 
-	test('base wall time clears the max non-rebased timestamp, and non-rebased ops stay untouched', async () => {
+	test('an operation sorts after its cause the server holds, which stays untouched', async () => {
 		const todos = store.collection('todos')
 
 		// Non-rebased op slightly in the future relative to correctedNow.
@@ -171,12 +174,16 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 		const movedOp = allOps.find((op) => op.recordId === moved.id)
 		if (!keptOp || !movedOp) throw new Error('setup failed')
 
-		const result = await store.rebaseUnsyncedOperations([movedOp.id], realNow)
+		const result = await store.rebaseUnsyncedOperations([movedOp.id], realNow, {
+			serverVector: new Map([[store.getNodeId(), keptOp.sequenceNumber]]),
+		})
 
-		// correctedNow < keptOp wallTime, so the base must be keptWall + 1 to keep
-		// the rebased op sorting after every op that stays in the log.
+		// It was made at about correctedNow, before the stamp its cause carries for good.
 		expect(result.rebasedCount).toBe(1)
-		expect(result.operations[0]?.timestamp.wallTime).toBe(keptOp.timestamp.wallTime + 1)
+		const movedTo = result.operations[0]?.timestamp
+		if (!movedTo) throw new Error('nothing was re-stamped')
+		expect(movedTo.wallTime).toBe(keptOp.timestamp.wallTime)
+		expect(HybridLogicalClock.compare(keptOp.timestamp, movedTo)).toBeLessThan(0)
 
 		// The non-rebased op keeps its id, timestamp, and materialized version.
 		const logAfter = await store.getAllOperations()

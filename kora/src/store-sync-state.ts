@@ -149,6 +149,10 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 		return this.store.loadOwnAckedThrough(nodeId)
 	}
 
+	loadOwnSharedThrough(nodeId: string): Promise<number> {
+		return this.store.loadOwnSharedThrough(nodeId)
+	}
+
 	async saveOwnAckedThrough(nodeId: string, sequence: number): Promise<void> {
 		await this.store.saveOwnAckedThrough(nodeId, sequence)
 	}

@@ -108,6 +108,7 @@ import {
 	accessSessionRulesKey,
 	cachedAccessReadRulesFingerprint,
 } from '../access/membership-index'
+import { timestampsAheadThrough, validateForStore } from '../apply/accepted-timestamps'
 import {
 	RESTRICTED_REJECTION_CODE,
 	applyServerOperation,
@@ -115,7 +116,11 @@ import {
 	isAuthoredCopyOfSideEffect,
 	undoneSideEffectsOfStoredDelete,
 } from '../apply/apply-server-operation'
-import { INVALID_IDENTIFIER_CODE, isStorableIdentifier } from '../apply/ingest-validation'
+import {
+	INVALID_IDENTIFIER_CODE,
+	INVALID_TIMESTAMP_CODE,
+	isStorableIdentifier,
+} from '../apply/ingest-validation'
 import type { OperationValidator } from '../apply/operation-validator'
 import { isRetriableRejection } from '../apply/rejection-taxonomy'
 import { NoAuthProvider } from '../auth/no-auth'
@@ -186,7 +191,6 @@ import {
 	isRewrittenEcho,
 	isSameOperationAsStored,
 } from './duplicate-identity'
-import { isOperationTimestampValid } from './operation-validation'
 import { cutPreviousData, rebaseRetractions } from './payload-gate'
 import {
 	NamedRecords,
@@ -3730,6 +3734,7 @@ export class ClientSession {
 		)
 		const heartbeat = msg.supportsHeartbeat === true && this.appHeartbeatIntervalMs > 0
 		const operationProbe = await this.answerOperationProbe(msg.probeOperationIds)
+		const timestampsAhead = await timestampsAheadThrough(this.store)
 		this.offeredResupply = this.historyState !== 'not-followed' && this.resupplyOpen()
 
 		// Send handshake response with the visible version vector and accepted scope
@@ -3742,6 +3747,7 @@ export class ClientSession {
 			accepted: true,
 			selectedWireFormat,
 			serverTime: Date.now(),
+			...(timestampsAhead !== null ? { acceptsTimestampsThrough: timestampsAhead } : {}),
 			// The server's highest delivery sequence, so a client whose persisted watermark
 			// is ahead of it (server rolled back) can reset to a full resync. Sent only to
 			// watermark-using clients.
@@ -5262,15 +5268,21 @@ export class ClientSession {
 				continue
 			}
 
-			if (!isOperationTimestampValid(op)) {
+			const refuseTimestamp = (): void => {
 				const message = `Operation "${op.id}" timestamp is too far in the future`
 				if (foreign) {
-					this.sendOperationRejected(op, 'INVALID_TIMESTAMP', message, true)
+					this.sendOperationRejected(op, INVALID_TIMESTAMP_CODE, message, true)
 					rejectedOperations += 1
 				} else {
-					this.sendError('INVALID_TIMESTAMP', message, false)
+					// For the session, not the operation: the device measures its clock again when
+					// it reconnects and re-stamps the operation, however old its release is.
+					this.sendError(INVALID_TIMESTAMP_CODE, message, false)
 				}
 				holdBack(op)
+			}
+			const stamped = await validateForStore(this.store, op)
+			if (!stamped.valid && stamped.code === INVALID_TIMESTAMP_CODE) {
+				refuseTimestamp()
 				continue
 			}
 
@@ -5515,6 +5527,12 @@ export class ClientSession {
 			if (applyResult.rejection && grantGoneDuringWrite) {
 				this.terminate('SCOPE_CHANGED')
 				return
+			}
+			if (applyResult.rejection?.code === INVALID_TIMESTAMP_CODE) {
+				// Fine a moment ago, above: this server's clock was set back in between. That says
+				// nothing about the write, so it is neither refused for good nor left waiting.
+				refuseTimestamp()
+				continue
 			}
 			if (applyResult.rejection) {
 				// A SEQUENCE_CONFLICT is not final: the client renumbers the operation and

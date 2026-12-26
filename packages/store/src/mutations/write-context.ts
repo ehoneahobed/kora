@@ -10,6 +10,7 @@ import { KoraError } from '@korajs/core'
 import type { RecordFolder } from '../fold/record-folder'
 import type { RelationEnforcer } from '../relations/relation-enforcer'
 import { CLOCK_MARK_SUBQUERY, parseStamp, raiseClockMark } from '../store/clock-floor'
+import { CLOCK_PENDING_TABLE, type DeviceTime } from '../store/device-time'
 import { WriteBehindTransaction } from '../transaction/write-behind'
 import type { Transaction } from '../types'
 
@@ -128,6 +129,9 @@ export class CausalScope {
 	}
 }
 
+/** Rows of five values each, below the 999 parameters old SQLite builds allow. */
+const TIMES_PER_STATEMENT = 150
+
 /**
  * The sequence-number block of ONE write transaction.
  *
@@ -144,6 +148,9 @@ export class SequenceBlock {
 	private persisted = 0
 	private mark: HLCTimestamp | null = null
 	private newest: HLCTimestamp | null = null
+	private time: DeviceTime | null = null
+	/** Rows of {@link CLOCK_PENDING_TABLE}, written together by {@link close}. */
+	private readonly times: unknown[][] = []
 
 	constructor(
 		private readonly tx: Transaction,
@@ -191,6 +198,20 @@ export class SequenceBlock {
 	}
 
 	/**
+	 * Record when the operation with this sequence number is made, unless this device's time is
+	 * known to be right. Its stamp is corrected with it once a server tells the time.
+	 *
+	 * @param time - The device's time
+	 * @param at - The reading the operation is made at
+	 * @param after - The stamp of the value it replaces, serialized
+	 */
+	noteTime(time: DeviceTime, sequenceNumber: number, at: number, after: string | null): void {
+		this.time = time
+		const run = time.pendingRun()
+		if (run !== null) this.times.push([this.nodeId, sequenceNumber, run, at, after])
+	}
+
+	/**
 	 * Persist the end of the block and the clock mark. Must run inside the transaction,
 	 * before commit.
 	 */
@@ -198,6 +219,17 @@ export class SequenceBlock {
 		if (this.newest !== null) {
 			await raiseClockMark(this.tx, this.newest)
 			this.newest = null
+		}
+		if (this.time !== null) {
+			await this.time.save(this.tx, this.times.length > 0)
+			this.time = null
+			while (this.times.length > 0) {
+				const rows = this.times.splice(0, TIMES_PER_STATEMENT)
+				await this.tx.execute(
+					`INSERT OR REPLACE INTO ${CLOCK_PENDING_TABLE} (node_id, sequence_number, run, at, after) VALUES ${rows.map(() => '(?, ?, ?, ?, ?)').join(', ')}`,
+					rows.flat(),
+				)
+			}
 		}
 		if (this.last === null || this.last === this.persisted) return
 		await this.tx.execute(

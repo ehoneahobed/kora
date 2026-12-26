@@ -274,23 +274,26 @@ export class OutboundQueue {
 	/**
 	 * Replace some queued (not in-flight) operations by rewritten ones, for example after
 	 * a clock rebase re-stamped never-sent operations under new content-addressed ids.
-	 * Operations not named in `oldIds` are untouched.
+	 * Operations not named in `oldIds` are untouched, and so is one that is among `newOps`
+	 * under the same id: it is still to be sent.
 	 */
 	async replace(oldIds: string[], newOps: Operation[]): Promise<void> {
+		// Stored first, new before old: when a step fails, the operations still count as pending
+		// here, and what is left behind is an entry too many rather than one too few.
+		const added = newOps.filter((op) => !this.seen.has(op.id))
+		for (const op of added) await this.storage.enqueue(op)
 		const remove = new Set(oldIds)
+		for (const op of newOps) remove.delete(op.id)
+		if (remove.size > 0) await this.storage.dequeue([...remove])
 		this.queue = this.queue.filter((op) => !remove.has(op.id))
-		for (const id of oldIds) {
+		for (const id of remove) {
 			this.seen.delete(id)
 			this.sent.delete(id)
 		}
-		if (oldIds.length > 0) {
-			await this.storage.dequeue(oldIds)
-		}
-		for (const op of newOps) {
+		for (const op of added) {
 			if (this.seen.has(op.id)) continue
 			this.seen.add(op.id)
 			this.queue.push(op)
-			await this.storage.enqueue(op)
 		}
 		this.resort()
 	}

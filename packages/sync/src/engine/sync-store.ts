@@ -127,7 +127,7 @@ export interface BulkReplication {
 	 * Tell the replica's clock the server's offset from this device's clock, as the live
 	 * clock was told (a skew measured after the replica opened).
 	 */
-	setClockReferenceOffset?(offsetMs: number): void
+	setClockReferenceOffset?(offsetMs: number, acceptsThroughMs?: number): void
 }
 
 /**
@@ -321,7 +321,7 @@ export interface SyncStore {
 	 * corrected time when the device runs ahead, keeps syncing with a wrong clock; without it
 	 * a fast clock pauses sync (`clock-error`).
 	 */
-	setClockReferenceOffset?(offsetMs: number): void
+	setClockReferenceOffset?(offsetMs: number, acceptsThroughMs?: number): void
 
 	/**
 	 * Optional: the offset last set, corrected when the store noticed the device's clock being
@@ -348,12 +348,22 @@ export interface SyncStore {
 	 * The store may re-stamp further operations of its own node that lie beyond what a server
 	 * accepts, and must then stamp new operations by the corrected time again.
 	 *
-	 * @param ids - Operation ids that are candidates for re-stamping
+	 * An operation keeps the time it was made at: it is moved by the error of the clock that
+	 * stamped it, never to "now", or an old change would beat newer ones of other devices.
+	 *
+	 * @param ids - Operation ids the server certainly never stored
 	 * @param correctedNowMs - Trusted "now" (server time at handshake) in ms
+	 * @param options - What the server holds, what was sent without an answer, and the latest
+	 *   stamp the server accepts
 	 */
 	rebaseUnsyncedOperations?(
 		ids: string[],
 		correctedNowMs: number,
+		options?: {
+			serverVector?: VersionVector
+			sentOpIds?: ReadonlySet<string>
+			acceptsThroughMs?: number
+		},
 	): Promise<{ operations: Operation[]; idMapping: Record<string, string>; rebasedCount: number }>
 
 	/**
