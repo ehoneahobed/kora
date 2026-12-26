@@ -139,7 +139,7 @@ A device's database checks a reference at the statement that makes it. A record 
 device has no row for (deleted, not the user's to read, or still to come) is refused, and the whole
 batch with it. A device that was online meanwhile has a row: a delete, a retraction and a narrowing
 only hide it. So every record on the watermark stream that names one this session has not sent goes
-after a **placeholder** for it (`parent-placeholder.ts`): an insert with no values, whose fold state says
+after a **placeholder** for it (`placeholder.ts`): an insert with no values, whose fold state says
 "existed, never written". `withPlaceholders` is the one place that adds them, for the pages, the unit of
 one batch, the unit of a group joined in the stream, and ordinary operations.
 

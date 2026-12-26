@@ -3,7 +3,7 @@ import { recordMatchesCollectionScope, scopeBranches } from '@korajs/core/intern
 import type { SerializedOperation } from '@korajs/sync'
 import { type RescopeBasis, sameGrant } from '../access/access-delivery'
 import type { CollectionPageOptions, MaterializedRecord, ServerStore } from '../store/server-store'
-import { type NamedRecords, parentsFirst } from './parent-placeholder'
+import { type NamedRecords, parentsFirst } from './placeholder'
 import type { RescopeCursor } from './rescope-token'
 
 /** Most entries in one page, whatever their size: a client applies a page in one go. */

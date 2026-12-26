@@ -5,7 +5,7 @@ import {
 	buildParentPlaceholder,
 	isParentPlaceholder,
 	parentsFirst,
-} from './parent-placeholder'
+} from './placeholder'
 
 const names = (from: string, field: string, to: string) =>
 	({ from, field, to, type: 'many-to-one', onDelete: 'no-action' }) as const

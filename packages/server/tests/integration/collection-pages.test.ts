@@ -5,7 +5,7 @@
 import { defineSchema, t } from '@korajs/core'
 import { afterAll, describe, expect, test } from 'vitest'
 import { KoraSyncServer } from '../../src/server/kora-sync-server'
-import { NamedRecords } from '../../src/session/parent-placeholder'
+import { NamedRecords } from '../../src/session/placeholder'
 import { RescopePager } from '../../src/session/rescope-pager'
 import type { MaterializedRecord, ServerStore } from '../../src/store/server-store'
 import { deliveryStoreKinds, removeDeliveryTempFiles } from '../fixtures/delivery-stores'

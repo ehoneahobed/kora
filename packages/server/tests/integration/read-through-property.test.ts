@@ -19,7 +19,7 @@ import type { SyncMessage } from '@korajs/sync'
 import { afterAll, describe, expect, test } from 'vitest'
 import { TokenAuthProvider } from '../../src/auth/token-auth'
 import type { ReadResponse } from '../../src/read/read-types'
-import { isParentPlaceholder } from '../../src/session/parent-placeholder'
+import { isParentPlaceholder } from '../../src/session/placeholder'
 import type { MemoryServerStore } from '../../src/store/memory-server-store'
 import {
 	type DeliveryStoreHandle,

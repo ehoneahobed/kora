@@ -187,13 +187,13 @@ import {
 	isSameOperationAsStored,
 } from './duplicate-identity'
 import { isOperationTimestampValid } from './operation-validation'
+import { cutPreviousData, rebaseRetractions } from './payload-gate'
 import {
 	NamedRecords,
 	buildParentPlaceholder,
 	isParentPlaceholder,
 	parentsFirst,
-} from './parent-placeholder'
-import { cutPreviousData, rebaseRetractions } from './payload-gate'
+} from './placeholder'
 import { type RescopeEntry, RescopePager } from './rescope-pager'
 import {
 	type RescopeCursor,
@@ -4588,7 +4588,7 @@ export class ClientSession {
 
 	/**
 	 * `items` with a placeholder before each one that names a record the client may have no row
-	 * for (`parent-placeholder.ts`). Everything the client is sent on its watermark stream goes
+	 * for (`placeholder.ts`). Everything the client is sent on its watermark stream goes
 	 * through here, so there is one answer to a record that is deleted, not this user's to read or
 	 * still to come, however the record that names it travels. Whether it is any of these is not
 	 * asked: a placeholder for a record the client has does nothing, and it gets each one once.
