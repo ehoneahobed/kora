@@ -76,7 +76,7 @@ app.events.on('sync:clock-skew', (event) => {
 - The server refuses this device's timestamps twice in a row although they were corrected.
 - A custom store cannot correct its clock or re-stamp its operations.
 
- Sync then checks the clock again by itself with every retry and continues as soon as the server accepts; `clearClockBlock()` is not needed.
+Sync then checks the clock again by itself with every retry and continues as soon as the server accepts; `clearClockBlock()` is not needed.
 
 ## Restarts and clocks that move
 
