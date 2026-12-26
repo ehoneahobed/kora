@@ -1865,4 +1865,37 @@ describe('RT-92: a node only a beta.12 server acknowledged', () => {
 		expect(p.prefixes.get(NODE)).toBe(2)
 		await engine.stop()
 	})
+
+	test('what a server acknowledged and lost keeps its node, queued or not read yet', async () => {
+		// Put back from an older copy, it holds 1 of what it had acknowledged through 3.
+		const log = [op(1), op(2), op(3), op(4)]
+		const rotate = vi.fn(async () => ({ nodeId: 'fresh-node', operations: [] }))
+		const p = persistence({
+			nodes: [{ nodeId: NODE, accepted: false, held: false, refusedCycle: null }],
+		})
+		p.prefixes.set(NODE, 1)
+		p.state.loadOwnSharedThrough = async () => 3
+		const { client, server } = createMemoryTransportPair()
+		server.onMessage((msg: SyncMessage) => {
+			if (msg.type !== 'handshake') return
+			server.send({
+				type: 'error',
+				messageId: 'claimed',
+				code: 'NODE_ID_CLAIMED',
+				message: 'history with no recorded owner',
+				retriable: false,
+			} as SyncMessage)
+		})
+		const engine = new SyncEngine({
+			transport: client,
+			store: fakeStore(log, { rotateNodeId: rotate }),
+			syncState: p.state,
+			config: { url: 'ws://t' },
+		})
+		await engine.start().catch(() => {})
+		await tick()
+		await tick()
+		expect(rotate).toHaveBeenCalledWith([op(4).id])
+		await engine.stop()
+	})
 })
