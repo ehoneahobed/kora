@@ -280,9 +280,6 @@ const HANDSHAKE_TIMEOUT_MS = 60_000
 const REMEASURE_INITIAL_MS = 5000
 const REMEASURE_MAX_MS = 10 * 60_000
 
-/** Two measurements of the skew closer than this are the same one. */
-const SKEW_NOISE_MS = 1000
-
 /** How far ahead of its clock the server accepts an operation (its ingest check). */
 const SERVER_FUTURE_TOLERANCE_MS = 60_000
 
@@ -613,7 +610,7 @@ export class SyncEngine {
 	private clockSkewMs: number | null = null
 	/** This device's clock when the current handshake went out (see {@link measureClockSkew}). */
 	private handshakeSentAt: ClockReading | null = null
-	/** How often {@link remeasureClock} got the same measurement again. */
+	/** How often {@link remeasureClock} measured again without releasing every operation. */
 	private remeasures = 0
 	private remeasureTimer: ReturnType<typeof setTimeout> | null = null
 	/** The server's clock, not this device's, is the wrong one (see {@link isServerClockBehind}). */
@@ -1891,9 +1888,10 @@ export class SyncEngine {
 	 * The server passed on an operation that looks far in the future. It accepts none, so the
 	 * likelier fault is this session's measurement: the server's clock, or this device's, has
 	 * been set since. A new handshake measures again, and replays the quarantine if that
-	 * changed anything. At once the first time, then ever more rarely while the measurement
-	 * stays the same: the clock at fault may be put right at any time, and an operation that
-	 * really is from the future (an old server stored it) must not restart sync for ever.
+	 * changed anything. At once the first time, then ever more rarely until none is set aside
+	 * any more: the clock at fault may be put right at any time, and an operation that really
+	 * is from the future (an old server stored it) must not restart sync over and over. The
+	 * measured value does not count: on a poor line it differs a little every time.
 	 */
 	private remeasureClock(): void {
 		if (this.clockSkewMs === null || this.remeasureTimer !== null) return
@@ -3037,7 +3035,6 @@ export class SyncEngine {
 		receivedAt: ClockReading,
 	): KoraEvent & { type: 'sync:clock-skew' } {
 		const skewMs = this.measureClockSkew(serverTime, receivedAt)
-		if (Math.abs(skewMs - (this.clockSkewMs ?? skewMs)) > SKEW_NOISE_MS) this.remeasures = 0
 		this.clockSkewMs = skewMs
 		if (!this.serverClockBehind) {
 			this.store.setClockReferenceOffset?.(skewMs)
@@ -3144,7 +3141,11 @@ export class SyncEngine {
 				if (!this.stillHandshaking(responseEpoch)) return
 				if (still.some((entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT)) {
 					this.remeasureClock()
+				} else {
+					this.remeasures = 0
 				}
+			} else {
+				this.remeasures = 0
 			}
 		}
 

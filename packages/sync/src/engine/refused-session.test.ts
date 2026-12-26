@@ -150,6 +150,7 @@ describe('a remote operation that looks far in the future', () => {
 	test.each([
 		{ clock: 'was wrong and is right now', later: 0, handshakes: 2, held: 0 },
 		{ clock: 'is as it was', later: -3_600_000, handshakes: 2, held: 1 },
+		{ clock: 'seems a little different', later: -3_605_000, handshakes: 2, held: 1 },
 	])(
 		'makes the device measure again, without a loop: the server clock $clock',
 		async ({ later, handshakes, held }) => {

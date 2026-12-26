@@ -131,11 +131,41 @@ describe('retractions apply in stream order within a delivery batch', () => {
 	}, 60_000)
 })
 
+/**
+ * A clock error stands in for every reason to quarantine an operation, most of which a new
+ * handshake does not cure. This one it does (the engine measures the clock again and
+ * replays), so the tests keep the engine from doing that.
+ */
+function keepQuarantined(device: { getSyncEngine(): unknown }): void {
+	const engine = device.getSyncEngine() as { remeasureClock(): void }
+	vi.spyOn(engine, 'remeasureClock').mockImplementation(() => undefined)
+}
+
+/**
+ * Moves the device's time. Both sources: the clock notices a step of the wall clock alone by
+ * the monotonic one, and then quarantines nothing.
+ */
+function movableTime(): { set(offsetMs: number): void; restore(): void } {
+	const sources = [
+		{ real: Date.now.bind(Date), spy: vi.spyOn(Date, 'now') },
+		{ real: performance.now.bind(performance), spy: vi.spyOn(performance, 'now') },
+	]
+	return {
+		set: (offsetMs) => {
+			for (const { real, spy } of sources) spy.mockImplementation(() => real() + offsetMs)
+		},
+		restore: () => {
+			for (const { spy } of sources) spy.mockRestore()
+		},
+	}
+}
+
 describe('a quarantined insert and its retraction in one batch', () => {
 	test('the insert replayed from quarantine does not show the retracted record', async () => {
 		net = await scopedNetwork(schema, { auth })
 		const device = await net.device({ name: 'drift', token: 'school-0', scopeExit: 'retract' })
 		await settle([device])
+		keepQuarantined(device)
 		await device.disconnect()
 		const kora = net.server.getKoraContext()
 		const apply = async (
@@ -154,21 +184,20 @@ describe('a quarantined insert and its retraction in one batch', () => {
 		// every delivered operation now looks more than 5 minutes ahead and is quarantined
 		// (as an undecryptable or not-yet-transformable one would be), while the
 		// retraction of `left` in the same batch applies to a record with no row.
-		const realNow = Date.now.bind(Date)
-		const drift = vi.spyOn(Date, 'now')
+		const time = movableTime()
 		let quarantined = 0
 		device.emitter.on('sync:apply-failed', (event) => {
 			if (event.code === 'REMOTE_CLOCK_DRIFT') quarantined++
 		})
 		device.emitter.on('sync:connected', () => {
-			drift.mockImplementation(() => realNow() - 10 * 60_000)
+			time.set(-10 * 60_000)
 		})
 		try {
 			await settle([device])
 			expect(quarantined).toBeGreaterThan(0)
 			expect(await ids(device)).toEqual([])
 		} finally {
-			drift.mockRestore()
+			time.restore()
 		}
 
 		// Time is right again: the quarantine replays. `kept` shows; `left` stays hidden.
@@ -279,6 +308,7 @@ describe('a record leaving and re-entering the view through server inserts', () 
 		)
 		const device = await net.device({ name: 'widen', token: 'narrow', scopeExit: 'retract' })
 		await settle([device])
+		keepQuarantined(device)
 		await device.disconnect()
 		const kora = net.server.getKoraContext()
 		expect(
@@ -303,12 +333,11 @@ describe('a record leaving and re-entering the view through server inserts', () 
 		).toBe(true)
 
 		// The insert of q is quarantined (clock drift) while its retraction applies.
-		const realNow = Date.now.bind(Date)
-		const drift = vi.spyOn(Date, 'now')
+		const time = movableTime()
 		let phase: 'drift-after-connect' | 'real-after-connect' = 'drift-after-connect'
 		device.emitter.on('sync:connected', () => {
-			if (phase === 'drift-after-connect') drift.mockImplementation(() => realNow() - 10 * 60_000)
-			else drift.mockImplementation(realNow)
+			if (phase === 'drift-after-connect') time.set(-10 * 60_000)
+			else time.set(0)
 		})
 		const retracted: string[] = []
 		device.emitter.on('sync:scope-retracted', (event) => retracted.push(event.recordId))
@@ -326,9 +355,10 @@ describe('a record leaving and re-entering the view through server inserts', () 
 			token = 'wide'
 			await device.disconnect()
 			await settle([device])
-			expect(await ids(device)).toEqual(['q'])
+			// The jump back to the right time ended the deadlines settle() waits by.
+			await vi.waitFor(async () => expect(await ids(device)).toEqual(['q']))
 		} finally {
-			drift.mockRestore()
+			time.restore()
 		}
 		// The quarantined copy replays later as a duplicate of an earlier delivery: q stays.
 		await device.getSyncEngine()?.retryQuarantinedOperations()

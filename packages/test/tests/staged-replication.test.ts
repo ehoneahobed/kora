@@ -2313,8 +2313,10 @@ describe('a skew measured after the replica opened reaches the replica clock', (
 			original(offsetMs)
 		}
 		;(
-			target.engine as unknown as { evaluateClockSkew(serverTime: number): void }
-		).evaluateClockSkew(Date.now() + 123_000)
+			target.engine as unknown as {
+				evaluateClockSkew(serverTime: number, received: { wall: number; monotonic: number }): void
+			}
+		).evaluateClockSkew(Date.now() + 123_000, { wall: Date.now(), monotonic: performance.now() })
 		expect(seen).toHaveLength(1)
 		expect(seen[0]).toBeGreaterThan(100_000)
 	})
