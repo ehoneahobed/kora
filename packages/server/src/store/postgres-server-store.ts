@@ -2105,12 +2105,12 @@ export class PostgresServerStore implements ServerStore {
 			: null
 	}
 
-	async getNewestTimestamp(): Promise<HLCTimestamp | null> {
+	async getNewestTimestamp(receivedAfter: number): Promise<HLCTimestamp | null> {
 		this.assertOpen()
 		await this.ready
 		const rows = (await this.db.execute(
 			sql`SELECT wall_time, logical, timestamp_node_id FROM operations
-				ORDER BY wall_time DESC, logical DESC, timestamp_node_id COLLATE "C" DESC LIMIT 1`,
+				WHERE received_at > ${receivedAfter} ORDER BY wall_time DESC, logical DESC, timestamp_node_id COLLATE "C" DESC LIMIT 1`,
 		)) as unknown as { wall_time: number | string; logical: number; timestamp_node_id: string }[]
 		const row = rows[0]
 		return row

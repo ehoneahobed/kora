@@ -2110,11 +2110,11 @@ export class SqliteServerStore implements ServerStore {
 		})
 	}
 
-	async getNewestTimestamp(): Promise<HLCTimestamp | null> {
+	async getNewestTimestamp(receivedAfter: number): Promise<HLCTimestamp | null> {
 		return this.track(async () => {
 			const row = this.db.all<{ wall_time: number; logical: number; timestamp_node_id: string }>(
 				sql`SELECT wall_time, logical, timestamp_node_id FROM operations
-					ORDER BY wall_time DESC, logical DESC, timestamp_node_id DESC LIMIT 1`,
+					WHERE received_at > ${receivedAfter} ORDER BY wall_time DESC, logical DESC, timestamp_node_id DESC LIMIT 1`,
 			)[0]
 			return row
 				? {

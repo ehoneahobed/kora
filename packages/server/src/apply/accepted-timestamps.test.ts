@@ -128,11 +128,11 @@ describe.each(backends)('timestamps a server accepts: $name', (backend) => {
 		expect((await applyServerOperation(store, held)).rejection).toBeUndefined()
 		expect(await timestampsAheadThrough(store)).toBeNull()
 		now -= DAY
-		expect(await timestampsAheadThrough(store)).toBe(held.timestamp.wallTime)
+		expect(await timestampsAheadThrough(store)).toBe(held.timestamp.wallTime + 1_000)
 
 		const upTo = await applyServerOperation(store, await insertAt(held.timestamp.wallTime))
 		expect(upTo.rejection).toBeUndefined()
-		const beyond = await insertAt(held.timestamp.wallTime + 2)
+		const beyond = await insertAt(held.timestamp.wallTime + 1_001)
 		expect((await applyServerOperation(store, beyond)).rejection).toMatchObject({
 			code: 'INVALID_TIMESTAMP',
 		})

@@ -946,11 +946,12 @@ export interface ServerStore extends SyncStore {
 	 */
 	getRecordLatestTimestamp?(collection: string, recordId: string): Promise<HLCTimestamp | null>
 	/**
-	 * The greatest HLC timestamp in the whole log, or null when it is empty. Tells whether the
+	 * The greatest HLC timestamp of the operations the log received after a time (by this
+	 * server's clock then), or null without one. A store may look at more of them. Tells whether the
 	 * server's clock once ran ahead (`apply/accepted-timestamps.ts`). Without it, a server put
 	 * right after that refuses writes to the records it stamped ahead until time catches up.
 	 */
-	getNewestTimestamp?(): Promise<HLCTimestamp | null>
+	getNewestTimestamp?(receivedAfter: number): Promise<HLCTimestamp | null>
 	/**
 	 * Per-field versions of one live record, folded from its stored operations exactly
 	 * as the materialization folds its values (RT-27): each field's version is the HLC

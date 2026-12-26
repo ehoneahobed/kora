@@ -123,7 +123,7 @@ Each open tab corrects its own operations. Two tabs that edited the same field o
 
 ## When the server's clock was wrong
 
-A sync server whose clock runs ahead accepts timestamps from the future and spreads them. Once its clock is right again those timestamps are in the log for good, and only a later one can replace the values they carry. So such a server goes on accepting timestamps **up to the newest one its log holds**, and says so in the handshake (`acceptsTimestampsThrough`). Devices go on working at once. Nobody can reach further into the future than the log already does, and the exception ends by itself when real time catches up.
+A sync server whose clock runs ahead accepts timestamps from the future and spreads them. Once its clock is right again those timestamps are in the log for good, and only a later one can replace the values they carry. So such a server goes on accepting timestamps **up to the newest one its log holds**, and says so in the handshake (`acceptsTimestampsThrough`). Devices go on working at once. Nobody can reach noticeably further into the future than the log already does, and the exception ends by itself when real time catches up.
 
 Until then, changes to a value that carries a future timestamp are ordered by who had seen what, not by real time, so of two concurrent changes to it either may win.
 
