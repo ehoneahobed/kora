@@ -410,6 +410,8 @@ describe('SyncEngine timestamp rebase', () => {
 	test('rebases queued future ops before delta, replaces the queue, and pushes only new ids', async () => {
 		const { client, server } = createMemoryTransportPair()
 		const now = Date.now()
+		// The corrected time follows the clock: it must not tick between the two.
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
 		const future = now + 10 * 60_000
 		const oldOp1 = futureOp('old-1', 1, future)
 		const oldOp2 = futureOp('old-2', 2, future + 1)
@@ -451,6 +453,7 @@ describe('SyncEngine timestamp rebase', () => {
 		expect(rebaseSpy).toHaveBeenCalledTimes(1)
 		expect(rebaseSpy.mock.calls[0]?.[0]).toEqual(['old-1', 'old-2'])
 		expect(rebaseSpy.mock.calls[0]?.[1]).toBe(now)
+		clock.mockRestore()
 
 		const rebaseEvents = emitter.events.filter((e) => e.type === 'sync:clock-rebase')
 		expect(rebaseEvents).toHaveLength(1)
