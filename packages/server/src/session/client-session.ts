@@ -9065,7 +9065,7 @@ function nextScanLimit(
 		bytes += roughSize(operation.data) + roughSize(operation.previousData) + 200
 	}
 	const fits = Math.floor((SCAN_BATCHES * batchBytes) / (bytes / chunk.length))
-	return Math.max(1, Math.min(fits, most, limit * 5))
+	return Math.max(1, Math.min(fits, most, limit * 4))
 }
 
 /** About how many characters a value takes, without serializing it. */
