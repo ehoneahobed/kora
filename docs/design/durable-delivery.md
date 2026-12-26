@@ -156,6 +156,12 @@ of the last group in the unit.
   The server compares the digest at the handshake: the same, and it goes on after the last page
   stored; different, and it plans a new unit. A group joined after `through` is not part of the
   digest, so it does not throw a download away. It comes with the stream.
+- **A record never arrives before one it names.** The device's database checks foreign keys as each
+  record is written, so such a record would block its page for good. Parent collections are walked
+  first. `rescope-parents.ts` finds the parents that order does not cover (created or moved in after
+  the walk passed, in the same collection, outside the unit and newer than the watermark) and puts
+  them just before the record. A record whose parent cannot be sent at all is left out of the pages
+  and logged. If the device may still hold that parent from before, the record is tried first.
 - **It always makes progress.** One page stored is one page fewer, whatever ends the connection.
 - **Leftovers go.** The narrowing of a new plan drops what an abandoned download may have left of a
   group joined since that download was planned: the history gate hides the retractions that would

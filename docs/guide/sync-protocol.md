@@ -163,6 +163,10 @@ more than one message should hold. The server sends it in pages:
   far the download got. The device keeps it like any other key and names it when it reconnects, so a
   cut connection or a restarted server continues after the last page stored. The key is opaque to the
   device, and a forged one gains nothing: what is sent always comes from the rules in force.
+- A record goes out after the records its relation fields name, because the device's database checks
+  foreign keys. If one it names is deleted (`onDelete: 'no-action'`) or not the user's to read, the
+  device could not store it: it is left out, and the server logs `rescope.records_left_out`. Give
+  everyone who may read a record read access to the records it names.
 - After the last page the ordinary stream goes on from the watermark and brings what changed
   meanwhile. The real key follows once the device's watermark is past that. Until then the device is
   not `synced`.

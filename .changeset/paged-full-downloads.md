@@ -8,6 +8,7 @@ Under access rules, a device's first download, and the full re-scope after a rul
 - **Bounded by bytes.** Pages and all other delivery batches hold at most `deliveryBatchBytes` of operations (new option, 1 MiB by default), besides the `batchSize` count. A larger single record goes alone. A page is read from the store only after the device stored the one before, with bulk reads instead of several queries per record.
 - **Resumes.** A cut connection or a restarted server costs at most one page. If the user's grants or the rules change meanwhile, the download is planned anew.
 - **Takes turns.** At most `fullDownloads.maxConcurrent` paged downloads (4) run at once. `createSharedServer` takes `fullDownloads` for the whole process, with `maxPerStore` (2), and its runtimes take turns. Ordinary sync never waits.
+- **Follows relations.** A record is sent after the records it names, also when they are in the same collection, have no access rules, or changed during the download. A record that names a deleted one, or one the user may not read, is left out and logged as `rescope.records_left_out`. Before, such records could block a new device for good.
 - **Never "synced" half way.** While part of a download is still to come, `status` is `'syncing'`, and `initialSync.complete`, `activeViewComplete` and the offline completion stay false.
 
 Devices on 1.0.0-beta.15 get pages too, without an update. An updated device works with a beta.15 server as before.
