@@ -196,7 +196,7 @@ describe('the missing record comes later', () => {
 		const row = await device.store.collection('comments').findById('p')
 		expect(row).toMatchObject({ documentId: 'd2' })
 		// Made when it was made, not when a place was kept for it.
-		if (made !== undefined) expect(row?.createdAt ?? made).toBe(made)
+		if (made !== undefined) expect(row?.createdAt ?? Number(made)).toBe(Number(made))
 		// And it goes again, while the record that names it stays.
 		await revoke('d2')
 		await expectAll(device)
