@@ -20,6 +20,8 @@ export interface PreparedInsert {
 	readonly recordId: string
 	/** Record-shaped, at-rest values (secret fields hashed / encrypted). */
 	readonly data: Record<string, unknown>
+	/** The caller chose the id, so a record with it may already exist here. */
+	readonly recordIdGiven?: boolean
 }
 
 /**

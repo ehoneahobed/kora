@@ -9,6 +9,7 @@ import {
 	PROVISIONAL_OPS_TABLE,
 } from '../fold/record-folder'
 import { deserializeOperationWithCollection, serializeOperation } from '../serialization/serializer'
+import { CLOCK_SCAN_META_KEY } from '../store/clock-floor'
 import { SEQ_CONFLICTS_TABLE, insertConflictRow } from '../store/sequence-repair'
 import {
 	type LocalNodeRecord,
@@ -191,6 +192,8 @@ export async function restoreReplace(
 		// The fold states of the restored collections are deleted above: the next open must
 		// rebuild them even if this restore stops before the store does.
 		await tx.execute('DELETE FROM _kora_meta WHERE key = ?', [FOLD_MATERIALIZATION_META_KEY])
+		// The next open reads the restored log for the newest stamp the clock must start after.
+		await tx.execute('DELETE FROM _kora_meta WHERE key = ?', [CLOCK_SCAN_META_KEY])
 
 		// Version vector. Without a collection filter, remote nodes take the backup's
 		// values; this database's own nodes never go backwards. With a filter, MAX only.

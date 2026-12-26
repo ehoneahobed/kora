@@ -1,5 +1,5 @@
 import type { Operation, OperationInput } from '@korajs/core'
-import { HybridLogicalClock, foldRecord, materialize } from '@korajs/core'
+import { HybridLogicalClock, createOperation, foldRecord, materialize } from '@korajs/core'
 import { computeOperationId } from '@korajs/core/internal'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { BetterSqlite3Adapter } from '../../src/adapters/better-sqlite3-adapter'
@@ -204,24 +204,36 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 		await store.open()
 		const todos = store.collection('todos')
 
-		// Future insert (will be rebased) followed by a normal-time update that
-		// owns the row's current _version (local updates always stamp the row).
-		const record = await withClockAt(realNow + CLOCK_AHEAD_MS, async () =>
-			todos.insert({ title: 'v1' }),
-		)
-		await todos.update(record.id, { title: 'v2' })
-
-		const allOps = await store.getAllOperations()
-		const insertOp = allOps.find((op) => op.type === 'insert')
-		const updateOp = allOps.find((op) => op.type === 'update')
-		if (!insertOp || !updateOp) throw new Error('setup failed')
+		// Future insert (will be rebased) followed by another node's update that owns the
+		// row's current _version.
+		const updateOp = await withClockAt(realNow + CLOCK_AHEAD_MS, async () => {
+			const record = await todos.insert({ title: 'v1' })
+			const op = await createOperation(
+				{
+					nodeId: 'another-node',
+					type: 'update',
+					collection: 'todos',
+					recordId: record.id,
+					data: { title: 'v2' },
+					previousData: { title: 'v1' },
+					sequenceNumber: 1,
+					causalDeps: [],
+					schemaVersion: 1,
+				},
+				new HybridLogicalClock('another-node', { now: () => realNow + CLOCK_AHEAD_MS + 1_000 }),
+			)
+			await store.applyRemoteOperation(op)
+			return op
+		})
+		const insertOp = (await store.getAllOperations()).find((op) => op.type === 'insert')
+		if (!insertOp) throw new Error('setup failed')
 
 		await store.rebaseUnsyncedOperations([insertOp.id], realNow)
 
 		// The row version belongs to the (non-rebased) update op and must survive.
 		const row = await adapter.query<{ _version: string }>(
 			'SELECT _version FROM todos WHERE id = ?',
-			[record.id],
+			[insertOp.recordId],
 		)
 		expect(row[0]?._version).toBe(serializeRowVersion(updateOp.timestamp))
 	})
@@ -250,6 +262,26 @@ describe('Integration: rebaseUnsyncedOperations', () => {
 		const folded = foldRecord(log, fullSchema).state
 		expect(row).toMatchObject(folded ? (materialize(folded) ?? {}) : {})
 		expect(row?.title).toBe('v1')
+	})
+
+	test("the node's other future operations are re-stamped with the named ones, and the clock comes back", async () => {
+		const todos = store.collection('todos')
+		await withClockAt(realNow + CLOCK_AHEAD_MS, async () => {
+			await todos.insert({ title: 'named' })
+			await todos.insert({ title: 'not named' })
+		})
+		const named = (await store.getAllOperations())[0]
+		if (!named) throw new Error('setup failed')
+		expect(store.getClockWallTime()).toBeGreaterThan(realNow + CLOCK_AHEAD_MS - 1)
+
+		const result = await store.rebaseUnsyncedOperations([named.id], realNow)
+		expect(result.rebasedCount).toBe(2)
+		expect(store.getClockWallTime()).toBeLessThan(realNow + 60_000)
+		await withClockAt(realNow, async () => {
+			await todos.insert({ title: 'after' })
+		})
+		const newest = Math.max(...(await store.getAllOperations()).map((op) => op.timestamp.wallTime))
+		expect(newest).toBeLessThan(realNow + 60_000)
 	})
 
 	test('empty input and unknown ids are no-ops', async () => {

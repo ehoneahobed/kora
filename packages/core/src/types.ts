@@ -497,6 +497,11 @@ export type ConnectionQuality = (typeof CONNECTION_QUALITIES)[number]
  */
 export interface TimeSource {
 	now(): number
+	/**
+	 * Optional: milliseconds from a clock no one can set, counted from any fixed point, or
+	 * null when there is none. Lets the HLC notice the wall clock being set back while it runs.
+	 */
+	monotonic?(): number | null
 }
 
 /**
