@@ -6698,6 +6698,13 @@ export class ClientSession {
 				continue
 			}
 			if (tombstone !== null) {
+				if (
+					(tombstone.deletion || tombstone.sendOperation) &&
+					(await this.restoredOutOfReach(delivered.operation, rows))
+				) {
+					deliverable.push({ ...delivered, retraction: true })
+					continue
+				}
 				if (tombstone.deletion) {
 					// Shares the write's sequence and precedes it, like a scope entry: a resend
 					// from any watermark regenerates it, and a batch never ends between them.
@@ -6732,6 +6739,14 @@ export class ClientSession {
 				endUnit(unit)
 				continue
 			}
+			if (
+				visible &&
+				delivered.operation.type === 'delete' &&
+				(await this.restoredOutOfReach(delivered.operation, rows))
+			) {
+				deliverable.push({ ...delivered, retraction: true })
+				continue
+			}
 			if (visible) {
 				// The scope-entry shares the trigger's delivery sequence and precedes it,
 				// so a resend from any watermark regenerates it (same id) with its trigger.
@@ -6763,6 +6778,33 @@ export class ClientSession {
 			}
 		}
 		return deliverable
+	}
+
+	/**
+	 * Whether a record that was deleted at an operation still to be sent lives again, outside what
+	 * the user may read now. A device that got the record as it is now (in a page, before the group
+	 * was taken away) keeps it hidden with its later state. The old delete would come after the
+	 * narrowing that hid it, and joined with that state the record is not deleted: it would be
+	 * shown again. A retraction there says the same to any other device.
+	 */
+	private async restoredOutOfReach(op: Operation, rows: RecordRows | null): Promise<boolean> {
+		const access = this.store.getSchema()?.access
+		if (
+			!access ||
+			this.accessGrant === null ||
+			!Object.prototype.hasOwnProperty.call(access.collections, op.collection)
+		) {
+			return false
+		}
+		const row = await this.lookupRecordFields(op.collection, op.recordId, rows)
+		const grant = Object.prototype.hasOwnProperty.call(this.accessGrant, op.collection)
+			? this.accessGrant[op.collection]
+			: undefined
+		return (
+			row !== undefined &&
+			!row._deleted &&
+			(grant === undefined || !recordMatchesCollectionScope({ ...row, id: op.recordId }, grant))
+		)
 	}
 
 	/**

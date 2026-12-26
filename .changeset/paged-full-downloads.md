@@ -24,6 +24,7 @@ Faults of record delivery under access rules that are fixed with it:
 - A device that lost a group while it was cut off right after receiving it kept the group's records.
 - A record that moved from a group the user had just joined to one they already had could be missing on their device.
 - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
+- A record that was deleted, and restored in another group, could show again on a device that lost that group during its download.
 - A device's own unsent write to a group it left and joined again could disappear from that device.
 
 Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.

@@ -220,13 +220,16 @@ one batch is held to the same.
 - **A unit in the middle of the stream** (a connected device joins a large group) that does not fit
   ends the session, and the handshake sends it in pages.
 
-Two rules of the ordinary stream cover records that move between groups while a unit is read:
+Three rules of the ordinary stream cover records that move between groups while a unit is read:
 
 - An operation that moves a record from one group the user may read to another, or brings a deleted
   record back, carries the whole record. The unit may have been read when the record was in neither
   the part the device gained nor the part it had.
 - An operation that moves a record from a group the user has into one they join later retracts it.
   The join brings it back.
+- A delete of a record that was restored since, in a group the user cannot read, goes out as a
+  retraction. A device that got the record's later state from a page would take the old delete for
+  something already undone, and show the record again.
 
 ## Guarantees
 

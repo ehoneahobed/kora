@@ -274,6 +274,28 @@ describe('a place kept for a record', () => {
 	}, 30_000)
 })
 
+test('a record deleted in one group and restored in another goes with the second', async () => {
+	await setup(PAGED)
+	await fill()
+	await grant('d1')
+	await grant('d2')
+	await write('insert', 'comments/a', comment())
+	await write('delete', 'comments/a')
+	await write('update', 'comments/a', { body: 'restored', documentId: 'd2' })
+	const device = await newDevice()
+	// Its page shows it as it is now, while the device has yet to hear of the delete.
+	device.hears = 4
+	await device.connect()
+	await vi.waitFor(async () =>
+		expect((await device.rows('comments')).map(({ id }) => id)).toContain('a'),
+	)
+	await device.disconnect()
+	device.hears = Number.POSITIVE_INFINITY
+	await revoke('d2')
+	await expectAll(device)
+	expect((await device.rows('comments')).map(({ id }) => id)).not.toContain('a')
+}, 30_000)
+
 test('access rules taken away half way: the device gets everything and says so', async () => {
 	const made = await setup(PAGED)
 	await fill()
