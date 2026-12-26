@@ -4334,18 +4334,12 @@ export class ClientSession {
 		const first = resumed ? null : await pager.page()
 		if (first?.last) {
 			settled()
-			// A group joined above the watermark arrives with this unit, before the operation that
-			// says so. Until the client's watermark is past that one, a device that is cut off and
-			// loses the group while away would look, by its watermark, as if it never had it, and
-			// keep its records. So it does not get the real key before.
-			const lastJoined = Math.max(0, ...live.map((i) => i.joinedSeq))
-			if (full || reported !== rulesKey || lastJoined > watermark) {
-				this.owedKey = {
-					key: rulesKey,
-					until: Math.max(lastJoined, watermark),
-					meanwhile: tail,
-					sentWith: new Set(),
-				}
+			// The unit shows what the user has at `through`, above the place the client says it is at:
+			// groups they joined since, and none they lost since. Until the watermark is past
+			// `through`, a later session (or a server put back to a place in between) would judge by the
+			// watermark alone what the client holds, and be wrong. So it does not get the real key before.
+			if (full || reported !== rulesKey || basis.narrowing !== null) {
+				this.owedKey = { key: rulesKey, until: through, meanwhile: tail, sentWith: new Set() }
 			}
 			return rescopeItems(watermark, basis.narrowing, first.entries)
 		}

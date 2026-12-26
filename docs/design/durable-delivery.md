@@ -183,8 +183,8 @@ None of them needs the unit to be one *message*. A unit that does not fit `deliv
 at the handshake as pages: batches that start and end at the watermark (1), each with a provisional
 rules key instead of the real one (2), parent collections first, in the order of the store's record ids. After the last page the
 ordinary stream runs from the watermark. It repeats what the entries already show, and brings what
-changed since a page was read. The real key follows when the watermark reaches `through`, or the join
-of the last group in the unit.
+changed since a page was read. The real key follows when the watermark reaches `through`; a unit of
+one batch is held to the same.
 
 - **Nothing the device may not read is sent.** The memberships are read again before each page, after
   its records were read. If the plan no longer stands, the session ends.
@@ -251,7 +251,10 @@ Two rules of the ordinary stream cover records that move between groups while a 
   start over each time. A batch applied operation by operation (after its transaction failed, or
   with a narrowing) and cut off half way leaves what it applied under the old watermark.
 - Without a `historyEpoch`, a restore is recognized only by position and anchor, and only an
-  operation's author sends it again.
+  operation's author sends it again. The stream skips a record that was deleted further on, and a unit
+  in the middle of it leaves out a group that was lost further on. A device cut off in between, whose
+  server is then put back to a point in between, lacks them and is not told. Declare a `historyEpoch`
+  for restores.
 - The client-to-server direction still relies on the version vector plus server
   acknowledgements, not on a delivery watermark.
 

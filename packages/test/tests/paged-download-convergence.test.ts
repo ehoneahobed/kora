@@ -579,6 +579,37 @@ describe('a download whose records name each other', () => {
 		}, 60_000)
 	}
 
+	test('a server put back to a place where the user had a group, and a device cut off past it', async () => {
+		const file = new FileStore()
+		const made = new World(
+			await clientPackages(),
+			file.open(),
+			{ deliveryBatchBytes: 1024 * 1024, batchSize: 5 },
+			true,
+			file,
+		)
+		await made.store.setSchema(made.schema)
+		const insert = (collection: string, recordId: string, data: Record<string, unknown>) =>
+			made.server.getKoraContext().apply({ type: 'insert', collection, recordId, data })
+		const membership = { userId: 'bob', group: ['documents', 'd1'] as ['documents', string] }
+		await insert('documents', 'd1', { title: 'one', ownerId: 'ann' })
+		await insert('comments', 'c1', comment())
+		await made.server.access.grant({ ...membership, role: 'view' })
+		for (let i = 0; i < 20; i++) await insert('kinds', `k${i}`, { name: 'later' })
+		await made.stopAnd('keepCopy')
+		await made.server.access.revoke(membership)
+		const device = new Device(made, 'bob', 'bob')
+		await device.open()
+		made.devices.push(device)
+		// It gets as far as a place where bob was in the group, and was told he is not.
+		await device.connect(4)
+		await until(() => !device.connected(), 'the line to be cut')
+		await made.stopAnd('putBack')
+		await device.catchUp()
+		expect(await ids(device)).toEqual(['c1'])
+		await made.close()
+	}, 60_000)
+
 	// Released clients save the proof of which log they follow after the batch, not with it.
 	test.skipIf(CLIENT_FROM !== undefined)(
 		'a server put back from before a removal, and an app that died right after storing it',
