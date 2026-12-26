@@ -39,6 +39,14 @@ const CREATE_SEQ_CONFLICTS_SQL = `CREATE TABLE IF NOT EXISTS ${SEQ_CONFLICTS_TAB
   recorded_at INTEGER NOT NULL
 )`
 
+/**
+ * Every write to a record looks here for more of its history. The entries of a full download
+ * share one node and number, so a device that joined a large app has a row for nearly every
+ * record: without the index each write would read them all.
+ */
+const INDEX_SEQ_CONFLICTS_SQL = `CREATE INDEX IF NOT EXISTS idx${SEQ_CONFLICTS_TABLE}_record
+  ON ${SEQ_CONFLICTS_TABLE} (collection, record_id)`
+
 /** Name of the unique `(node_id, sequence_number)` index on a collection's op log. */
 export function uniqueSequenceIndexName(collection: string): string {
 	return `uidx_kora_ops_${collection.length}_${collection}_node_seq`
@@ -103,6 +111,7 @@ export async function repairSequenceUniqueness(
 ): Promise<SequenceRepairResult> {
 	const own = new Set(typeof ownNodeIds === 'string' ? [ownNodeIds] : ownNodeIds)
 	await adapter.execute(CREATE_SEQ_CONFLICTS_SQL)
+	await adapter.execute(INDEX_SEQ_CONFLICTS_SQL)
 	const collections = Object.keys(schema.collections)
 	const result: SequenceRepairResult = { resequenced: 0, retained: 0 }
 

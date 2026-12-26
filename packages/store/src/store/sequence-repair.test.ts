@@ -387,3 +387,32 @@ describe('sequence uniqueness repair (W6)', () => {
 		}
 	})
 })
+
+describe('looking up the kept operations of one record', () => {
+	test('uses an index, also in a database that has the table from before', async () => {
+		const path = nextDbPath()
+		const plan = async (): Promise<string> => {
+			const adapter = new BetterSqlite3Adapter(path)
+			await adapter.open(schema)
+			const rows = await adapter.query<{ detail: string }>(
+				`EXPLAIN QUERY PLAN SELECT id FROM ${SEQ_CONFLICTS_TABLE} WHERE collection = ? AND record_id = ? AND reemitted_as IS NULL`,
+				['todos', 'a'],
+			)
+			await adapter.close()
+			return rows.map((row) => row.detail).join(' ')
+		}
+		const openOnce = async (): Promise<void> => {
+			const store = new Store({ schema, adapter: new BetterSqlite3Adapter(path), nodeId: 'node-1' })
+			await store.open()
+			await store.close()
+		}
+		await openOnce()
+		const adapter = new BetterSqlite3Adapter(path)
+		await adapter.open(schema)
+		await adapter.execute(`DROP INDEX idx${SEQ_CONFLICTS_TABLE}_record`)
+		await adapter.close()
+		expect(await plan()).toMatch(/^SCAN/)
+		await openOnce()
+		expect(await plan()).toMatch(/^SEARCH .*\(collection=\? AND record_id=\?\)/)
+	})
+})
