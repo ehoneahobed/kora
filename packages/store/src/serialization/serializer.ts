@@ -231,13 +231,18 @@ export function deserializeOperationWithCollection(
 	collection: string,
 ): Operation {
 	const op = deserializeOperation(row)
-	if (op.nodeId === SCOPE_ENTRY_NODE_ID && op.id.startsWith(PLACEHOLDER_ID_PREFIX)) {
+	if (isParentPlaceholder(op)) {
 		return { ...op, collection, foldState: placeholderState(collection, op.recordId) }
 	}
 	return { ...op, collection }
 }
 
-const PLACEHOLDER_ID_PREFIX = `${SCOPE_ENTRY_ID_PREFIX}parent-`
+export const PLACEHOLDER_ID_PREFIX = `${SCOPE_ENTRY_ID_PREFIX}parent-`
+
+/** Whether the server made `op` up only to keep a place for a record that another one names. */
+export function isParentPlaceholder(op: Pick<Operation, 'id' | 'nodeId'>): boolean {
+	return op.nodeId === SCOPE_ENTRY_NODE_ID && op.id.startsWith(PLACEHOLDER_ID_PREFIX)
+}
 
 /**
  * The state a server's placeholder brought (an insert that only keeps a place for a record
