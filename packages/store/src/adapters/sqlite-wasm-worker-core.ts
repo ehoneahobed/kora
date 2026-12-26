@@ -12,6 +12,7 @@
  * the real-browser suite.
  */
 
+import { monotonicNow } from '@korajs/core/internal'
 import {
 	STORED_FORMAT_SQL,
 	STORED_SCHEMA_VERSION_SQL,
@@ -122,7 +123,7 @@ export function createSqliteWasmCore(options: SqliteWasmCoreOptions = {}): Sqlit
 		created: false,
 		migratedFromLegacy: false,
 	}
-	let lastProgressBeat = 0
+	let lastProgressBeat = Number.NEGATIVE_INFINITY
 
 	function reporterFor(resource: 'pool' | 'legacy-pool', name: string): BlockingReporter {
 		return {
@@ -162,7 +163,7 @@ export function createSqliteWasmCore(options: SqliteWasmCoreOptions = {}): Sqlit
 			target.pointer,
 			PROGRESS_HANDLER_OPS,
 			() => {
-				const now = Date.now()
+				const now = monotonicNow()
 				if (now - lastProgressBeat >= PROGRESS_HEARTBEAT_MS) {
 					lastProgressBeat = now
 					options.onProgress?.()

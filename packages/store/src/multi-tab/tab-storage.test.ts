@@ -615,6 +615,31 @@ describe('multi-tab tab storage RPC', () => {
 			vi.useRealTimers()
 		})
 
+		test.each([3_600_000, -3_600_000])(
+			'a device clock set by %d ms neither fails requests of a live leader nor hides a hung one',
+			async (step) => {
+				vi.useFakeTimers()
+				const channelName = `kora-storage-clock-db-${step}`
+				const { bridge } = slowBridge()
+				const stop = startLeaderRpcRelay(channelName, bridge, { heartbeatMs: 20 })
+				const follower = new FollowerBroadcastBridge(channelName, 5000, 20)
+				let failed: unknown = null
+				follower.send({ id: 1, type: 'query', sql: 'SELECT 1' }).catch((error: unknown) => {
+					failed = error
+				})
+				await vi.advanceTimersByTimeAsync(65)
+				vi.setSystemTime(Date.now() + step)
+				await vi.advanceTimersByTimeAsync(15)
+				expect(failed).toBeNull()
+				stop()
+				vi.setSystemTime(Date.now() + step)
+				await vi.advanceTimersByTimeAsync(200)
+				expect(failed).toMatchObject({ code: 'LEADER_UNRESPONSIVE' })
+				follower.terminate()
+				vi.useRealTimers()
+			},
+		)
+
 		test('a leader that goes silent fails pending requests with a retriable LeaderUnresponsiveError', async () => {
 			vi.useFakeTimers()
 			const channelName = 'kora-storage-hung-db'

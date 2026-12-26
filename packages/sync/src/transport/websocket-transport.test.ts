@@ -73,6 +73,18 @@ function createMockWSFactory(): {
 
 describe('WebSocketTransport', () => {
 	describe('connect', () => {
+		test('a disconnect settles a connect still waiting for its socket', async () => {
+			class SilentSocket extends MockWebSocket {
+				override readyState = 2 // Never opens.
+			}
+			const transport = new WebSocketTransport({
+				WebSocketImpl: SilentSocket as unknown as WebSocketConstructor,
+			})
+			const connecting = transport.connect('ws://test')
+			await transport.disconnect()
+			await expect(connecting).rejects.toThrow('abandoned')
+		})
+
 		test('creates WebSocket and resolves on open', async () => {
 			const { factory } = createMockWSFactory()
 			const transport = new WebSocketTransport({ WebSocketImpl: factory })
@@ -370,11 +382,10 @@ describe('WebSocketTransport', () => {
 		test('a warm socket older than the cap is not adopted', async () => {
 			vi.useFakeTimers()
 			try {
-				vi.setSystemTime(1_000_000)
 				const { factory, all } = countingFactory()
 				const transport = new WebSocketTransport({ WebSocketImpl: factory })
 				transport.warmUp('ws://test-server')
-				vi.setSystemTime(1_000_000 + 7_000)
+				vi.advanceTimersByTime(7_000)
 				const connecting = transport.connect('ws://test-server')
 				await vi.advanceTimersByTimeAsync(0)
 				await connecting

@@ -8,18 +8,13 @@ import {
 } from '../src/index'
 
 /**
- * End-to-end clock-integrity flow across store + sync + server:
+ * End-to-end clock-integrity flow across store + sync + server: a device whose clock is wrong
+ * keeps syncing, tells the app how wrong it is, and never stores a write stamped in the
+ * future anywhere.
  *
- *  1. A device whose clock is fast queues operations offline, then connects to a
- *     server whose clock is correct → sync blocks with `clock-error`.
- *  2. The clock is corrected and the device reconnects → the queued operations
- *     are rebased through the real Store.rebaseUnsyncedOperations path wired into
- *     the sync engine, and sync to the server under valid timestamps.
- *  3. A second client converges to the same state.
- *
- * The fast clock is simulated by mocking `Date.now()` on the device while a
- * transport wrapper injects the server's true time into the handshake, so the
- * skew the engine measures is real even though both run in one process.
+ * The wrong clock is simulated by mocking `Date.now()` on the device while a transport
+ * wrapper injects the server's true time into the handshake, so the skew the engine measures
+ * is real even though both run in one process.
  */
 
 const schema = defineSchema({
@@ -56,66 +51,80 @@ function devices(...indices: number[]): TestDevice[] {
 	})
 }
 
-describe('Clock integrity: skew detection, block, rebase, convergence', () => {
-	test('fast clock blocks sync, then queued ops rebase and converge after correction', async () => {
-		// The server always reports its true wall clock, independent of the
-		// device's mocked Date.now().
+describe('Clock integrity: a wrong clock is corrected and reported', () => {
+	test('a fast device syncs, says so, and cannot win over later writes of others', async () => {
 		network = await createTestNetwork(schema, {
 			devices: 2,
 			wrapTransport: (pair) => wrapTransportPairWithServerClock(pair, REAL_NOW),
 		})
 		const [fast, other] = devices(0, 1)
+		const severities: string[] = []
+		fast.emitter.on('sync:clock-skew', (event) => {
+			severities.push(event.severity)
+		})
+		const serverHoldsNoFuture = (): void => {
+			const limit = REAL_NOW() + SERVER_FUTURE_TOLERANCE_MS
+			for (const op of network?.server.getAllOperations() ?? []) {
+				expect(op.timestamp.wallTime).toBeLessThanOrEqual(limit)
+			}
+		}
 
-		// --- Phase 1: device clock runs fast; queue several ops offline. ---
+		// Written offline under the fast clock, then synced while it is still fast.
 		const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => REAL_NOW() + CLOCK_AHEAD_MS)
+		let id = ''
 		try {
-			await fast.collection('todos').insert({ title: 'first' })
+			id = (await fast.collection('todos').insert({ title: 'first' })).id
 			await fast.collection('todos').insert({ title: 'second' })
-			await fast.collection('todos').insert({ title: 'third' })
-
-			// Connect while the clock is still fast → sync must block.
 			await fast.sync()
 
-			// (1) Sync enters clock-error and blocks while the clock is fast.
-			const engine = fast.getSyncEngine()
-			expect(engine?.isClockBlocked()).toBe(true)
-			expect(engine?.getStatus().status).toBe('clock-error')
-			// Blocked before the delta exchange → nothing reached the server.
-			expect(network.server.getAllOperations()).toHaveLength(0)
+			const status = fast.getSyncEngine()?.getStatus()
+			expect(status?.status).toBe('synced')
+			expect(status?.clockWarning).toBe('fast')
+			expect(Math.abs((status?.clockSkewMs ?? 0) + CLOCK_AHEAD_MS)).toBeLessThan(5000)
+			expect(severities).toEqual(['fast-corrected'])
+
+			// A write made while connected is stamped by the server's time at once.
+			await fast.collection('todos').update(id, { title: 'fast' })
+			await fast.sync()
+			expect(network.server.getAllOperations()).toHaveLength(3)
+			serverHoldsNoFuture()
 		} finally {
 			clockSpy.mockRestore()
 		}
 
-		// --- Phase 2: clock corrected (Date.now real again); reconnect. ---
-		let rebaseEvents = 0
-		fast.emitter.on('sync:clock-rebase', () => {
-			rebaseEvents++
-		})
-
-		await fast.disconnect()
-		await fast.sync()
-
-		// (2) The queued operations were rebased and successfully synced.
-		expect(rebaseEvents).toBeGreaterThan(0)
-		expect(fast.getSyncEngine()?.isClockBlocked()).toBe(false)
-		expect(fast.getSyncEngine()?.getStatus().status).not.toBe('clock-error')
-		expect(network.server.getAllOperations()).toHaveLength(3)
-
-		// (3) The server holds only valid (non-future) timestamps.
-		const futureLimit = REAL_NOW() + SERVER_FUTURE_TOLERANCE_MS
-		for (const op of network.server.getAllOperations()) {
-			expect(op.timestamp.wallTime).toBeLessThanOrEqual(futureLimit)
-		}
-
-		// (4) A second client converges to the same state.
+		// A device with a right clock edits what it saw: its edit wins everywhere.
+		await other.sync()
+		await other.collection('todos').update(id, { title: 'later' })
 		await other.sync()
 		await expectConvergedEventually([fast, other], schema, { timeoutMs: 8000 })
-		const otherTodos = await other.getState('todos')
-		expect(otherTodos).toHaveLength(3)
-		expect(otherTodos.map((r) => (r as Record<string, unknown>).title).sort()).toEqual([
-			'first',
-			'second',
-			'third',
-		])
+		const titles = (await fast.getState('todos')).map((r) => (r as Record<string, unknown>).title)
+		expect(titles.sort()).toEqual(['later', 'second'])
+
+		// Once the clock is right the warning goes away with the next handshake.
+		await fast.disconnect()
+		await fast.sync()
+		expect(fast.getSyncEngine()?.getStatus().clockWarning).toBeNull()
+	}, 30000)
+
+	// That a slow device's edit of what it saw wins is tested where the server has a clock of
+	// its own (kora: clocks-and-lines.property.test.ts): here `Date.now()` is one for both.
+	test('a slow device syncs and says so', async () => {
+		network = await createTestNetwork(schema, {
+			devices: 1,
+			wrapTransport: (pair) => wrapTransportPairWithServerClock(pair, REAL_NOW),
+		})
+		const [slow] = devices(0)
+		const clockSpy = vi.spyOn(Date, 'now').mockImplementation(() => REAL_NOW() - 60 * 60_000)
+		try {
+			await slow.collection('todos').insert({ title: 'mine' })
+			await slow.sync()
+			expect(slow.getSyncEngine()?.getStatus()).toMatchObject({
+				status: 'synced',
+				pendingOperations: 0,
+				clockWarning: 'slow',
+			})
+		} finally {
+			clockSpy.mockRestore()
+		}
 	}, 30000)
 })

@@ -9,6 +9,7 @@
  * frozen leader (NEW-STORE-9).
  */
 
+import { monotonicNow } from '@korajs/core/internal'
 import {
 	gatedLeaderIdentityLockPrefix,
 	gatedLeaderLockName,
@@ -599,7 +600,7 @@ export class FollowerBroadcastBridge implements WorkerBridge {
 	private readonly timeoutMs: number
 	private readonly heartbeatMs: number
 	private terminated = false
-	private lastHeardAt = 0
+	private lastHeardAt = Number.NEGATIVE_INFINITY
 	private heardSinceWatch = false
 	/** Epoch of the leader relay whose heartbeat was heard last. */
 	private lastRelayEpoch: string | undefined
@@ -870,7 +871,7 @@ export class FollowerBroadcastBridge implements WorkerBridge {
 	}
 
 	private markHeard(): void {
-		this.lastHeardAt = Date.now()
+		this.lastHeardAt = monotonicNow()
 		this.heardSinceWatch = true
 	}
 
@@ -878,7 +879,7 @@ export class FollowerBroadcastBridge implements WorkerBridge {
 		if (this.watchdog !== undefined) return
 		// A recent beat means a leader is known to exist; otherwise the silence
 		// clock starts now.
-		const now = Date.now()
+		const now = monotonicNow()
 		this.heardSinceWatch = now - this.lastHeardAt < this.heartbeatMs * 2
 		if (!this.heardSinceWatch) {
 			this.lastHeardAt = now
@@ -907,7 +908,7 @@ export class FollowerBroadcastBridge implements WorkerBridge {
 			this.stopWatchdog()
 			return
 		}
-		const silentMs = Date.now() - this.lastHeardAt
+		const silentMs = monotonicNow() - this.lastHeardAt
 		const heard = this.heardSinceWatch
 		const limit = this.heartbeatMs * (heard ? MISSED_BEATS_UNRESPONSIVE : MISSED_BEATS_ABSENT)
 		if (silentMs >= limit) {

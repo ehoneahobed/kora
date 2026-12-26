@@ -22,6 +22,12 @@ export interface ClockRebaseResult {
 }
 
 /**
+ * How far ahead of its own clock a sync server accepts an operation. An operation stamped
+ * later than this was never stored by it, whatever this device remembers of sending it.
+ */
+export const SERVER_FUTURE_TOLERANCE_MS = 60_000
+
+/**
  * The serialized logical counter is zero-padded to 5 digits; a logical value
  * needing more digits would break the lexicographic ordering of the stored
  * timestamp / `_version` columns. Overflow spills into wallTime instead.
@@ -46,7 +52,12 @@ function emptyResult(): ClockRebaseResult {
  * The relative order of the rebased operations is preserved: they are sorted by
  * their original HLC total order and assigned consecutive logical counters on a
  * single new wall time, chosen to sort after every non-rebased operation in the
- * log (and after corrected "now").
+ * log (and after corrected "now"). An operation another one names as a cause always comes
+ * first, also when a slow clock once stamped the two the other way round.
+ *
+ * With `options.nodeId`, every operation of that node stamped further ahead than a server
+ * accepts is re-stamped too, named or not: it cannot have been stored, and left as it is it
+ * would hold this device's clock in the future.
  */
 export async function rebaseUnsyncedOperationsInLog(
 	adapter: StorageAdapter,
@@ -54,6 +65,8 @@ export async function rebaseUnsyncedOperationsInLog(
 	unsyncedOpIds: string[],
 	correctedNowMs: number,
 	options: {
+		/** The store's own node: its far-future operations are re-stamped as well. */
+		nodeId?: string
 		/**
 		 * Runs last in the rewrite's transaction, with the rewritten operations: what must be
 		 * durable with the rewrite (re-folding their records) commits with it.
@@ -61,11 +74,16 @@ export async function rebaseUnsyncedOperationsInLog(
 		inTransaction?: (
 			tx: Transaction,
 			operations: readonly Operation[],
-			rewrite: { idMapping: Record<string, string>; newMaxTimestamp: HLCTimestamp | null },
+			rewrite: {
+				idMapping: Record<string, string>
+				newMaxTimestamp: HLCTimestamp | null
+				/** The newest stamp a write must now sort after, or null when the log is empty. */
+				newestStamp: HLCTimestamp | null
+			},
 		) => Promise<void>
 	} = {},
 ): Promise<ClockRebaseResult> {
-	if (unsyncedOpIds.length === 0) {
+	if (unsyncedOpIds.length === 0 && options.nodeId === undefined) {
 		return emptyResult()
 	}
 	let result: ClockRebaseResult = emptyResult()
@@ -81,36 +99,54 @@ export async function rebaseUnsyncedOperationsInLog(
 		// Serialized HLC strings sort lexicographically in the same order as
 		// HybridLogicalClock.compare, so a plain string max is a timestamp max.
 		let maxOtherSerializedTs: string | null = null
+		// Rows beyond this are pending writes of another local node (a closed tab, a user who
+		// is not signed in): re-stamped when that node syncs. Sorting after them would keep
+		// this node's operations in the future as well, and refused with them.
+		const horizon = correctedNowMs + SERVER_FUTURE_TOLERANCE_MS
+		const isAhead = (stamp: string): boolean =>
+			HybridLogicalClock.deserialize(stamp).wallTime > horizon
 
 		for (const collectionName of Object.keys(schema.collections)) {
 			const rows = await tx.query<OperationRow>(
 				`SELECT * FROM ${quoteIdent(`_kora_ops_${collectionName}`)}`,
 			)
 			for (const row of rows) {
-				if (rebaseIds.has(row.id)) {
+				const ahead = isAhead(row.timestamp)
+				if (rebaseIds.has(row.id) || (ahead && row.node_id === options.nodeId)) {
 					rebased.push(deserializeOperationWithCollection(row, collectionName))
-				} else if (maxOtherSerializedTs === null || row.timestamp > maxOtherSerializedTs) {
+				} else if (
+					!ahead &&
+					(maxOtherSerializedTs === null || row.timestamp > maxOtherSerializedTs)
+				) {
 					maxOtherSerializedTs = row.timestamp
 				}
 			}
 		}
 
-		if (rebased.length === 0) return
+		const maxOther =
+			maxOtherSerializedTs === null ? null : HybridLogicalClock.deserialize(maxOtherSerializedTs)
+		if (rebased.length === 0) {
+			await options.inTransaction?.(tx, [], {
+				idMapping: {},
+				newMaxTimestamp: null,
+				newestStamp: maxOther,
+			})
+			return
+		}
 
 		// The new wall time must sort after both corrected real time and every
 		// operation that stays in the log, or the rebased ops could lose LWW
 		// conflicts they previously won locally (silent data reordering).
-		const maxOtherWallTime =
-			maxOtherSerializedTs === null
-				? Number.NEGATIVE_INFINITY
-				: HybridLogicalClock.deserialize(maxOtherSerializedTs).wallTime
+		const maxOtherWallTime = maxOther?.wallTime ?? Number.NEGATIVE_INFINITY
 		const baseWallTime = Math.max(correctedNowMs, maxOtherWallTime + 1)
 
 		// Preserve the ORIGINAL total order so causal relationships (dep before
 		// dependent) survive the re-stamp.
-		rebased.sort((a, b) => HybridLogicalClock.compare(a.timestamp, b.timestamp))
+		const ordered = causesFirst(
+			rebased.sort((a, b) => HybridLogicalClock.compare(a.timestamp, b.timestamp)),
+		)
 
-		const newTimestamps: HLCTimestamp[] = rebased.map((op, i) => ({
+		const newTimestamps: HLCTimestamp[] = ordered.map((op, i) => ({
 			// Spill into wallTime past the 5-digit logical serialization limit so the
 			// serialized order stays correct even for enormous offline queues.
 			wallTime: baseWallTime + Math.floor(i / LOGICAL_COUNTER_LIMIT),
@@ -127,8 +163,8 @@ export async function rebaseUnsyncedOperationsInLog(
 		// metadata keys already stripped, matching exactly what the creation path hashed.
 		const idMapping: Record<string, string> = {}
 		const newOperations: Operation[] = []
-		for (let i = 0; i < rebased.length; i++) {
-			const op = rebased[i]
+		for (let i = 0; i < ordered.length; i++) {
+			const op = ordered[i]
 			const ts = newTimestamps[i]
 			if (!op || !ts) {
 				continue
@@ -141,8 +177,8 @@ export async function rebaseUnsyncedOperationsInLog(
 
 		// Write phase, in the same transaction: a crash can never leave the log with a mix of
 		// old and new stamps (which would corrupt causal deps).
-		for (let i = 0; i < rebased.length; i++) {
-			const oldOp = rebased[i]
+		for (let i = 0; i < ordered.length; i++) {
+			const oldOp = ordered[i]
 			const newOp = newOperations[i]
 			if (!oldOp || !newOp) {
 				continue
@@ -201,17 +237,49 @@ export async function rebaseUnsyncedOperationsInLog(
 		}
 		// sequenceNumbers are intentionally unchanged, so `_kora_version_vector`
 		// needs no update: the version vector tracks sequences, not timestamps.
+		const newMaxTimestamp = newTimestamps[newTimestamps.length - 1] ?? null
 		await options.inTransaction?.(tx, newOperations, {
 			idMapping,
-			newMaxTimestamp: newTimestamps[newTimestamps.length - 1] ?? null,
+			newMaxTimestamp,
+			// Later than every other row by construction (see baseWallTime).
+			newestStamp: newMaxTimestamp,
 		})
 
 		result = {
 			operations: newOperations,
 			idMapping,
 			rebasedCount: newOperations.length,
-			newMaxTimestamp: newTimestamps[newTimestamps.length - 1] ?? null,
+			newMaxTimestamp,
 		}
 	})
 	return result
+}
+
+/** The operations in the given order, moved only where one names a later one as its cause. */
+function causesFirst(operations: readonly Operation[]): Operation[] {
+	const byId = new Map(operations.map((op) => [op.id, op]))
+	const placed = new Set<string>()
+	const ordered: Operation[] = []
+	for (const first of operations) {
+		// Depth first with an explicit stack: an offline queue can be one chain of thousands.
+		const stack = [first]
+		while (stack.length > 0) {
+			const op = stack[stack.length - 1] as Operation
+			if (placed.has(op.id)) {
+				stack.pop()
+				continue
+			}
+			const cause = op.causalDeps
+				.map((dep) => byId.get(dep))
+				.find((dep) => dep !== undefined && !placed.has(dep.id))
+			if (cause !== undefined) {
+				stack.push(cause)
+				continue
+			}
+			placed.add(op.id)
+			ordered.push(op)
+			stack.pop()
+		}
+	}
+	return ordered
 }

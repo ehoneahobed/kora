@@ -209,6 +209,7 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
 - A reconnect succeeds only once the new session reaches streaming. The backoff starts at
   `reconnectInterval` (1 s), doubles up to `maxReconnectInterval` (30 s) with 25% jitter, and
   resets only after a connection stayed up for 10 s.
+- A server that does not answer the handshake within 60 s is given up, and the client retries.
 
 ## Handshake fields
 

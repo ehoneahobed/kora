@@ -1,4 +1,5 @@
 import type { ConnectionQuality, TimeSource } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 
 /**
  * Configuration for the connection monitor.
@@ -28,7 +29,7 @@ export class ConnectionMonitor {
 	constructor(config?: ConnectionMonitorConfig) {
 		this.windowSize = config?.windowSize ?? 20
 		this.staleThreshold = config?.staleThreshold ?? 30000
-		this.timeSource = config?.timeSource ?? { now: () => Date.now() }
+		this.timeSource = config?.timeSource ?? { now: monotonicNow }
 		this.lastActivityTime = this.timeSource.now()
 	}
 

@@ -130,7 +130,7 @@ Thrown by `app.sync` methods or reported in `sync:*` events and `status.reason`.
 | Code | Where | Cause | Fix |
 |------|-------|-------|-----|
 | `SCHEMA_MISMATCH_BLOCKED` | `context.code` of a `SyncError` from `connect()` | The server does not accept this schema version (`status: 'schema-mismatch'`, `sync:schema-mismatch`). | Ship the app with a schema version the server supports, then `app.sync.clearSchemaBlock()` and `connect()`. |
-| `AUTH_REFRESH_PENDING` | `context.code` | The server ended the session as expired or revoked; sync waits for a refreshed token. | None; it reconnects after the auth client refreshes. |
+| `AUTH_REFRESH_PENDING` | `context.code` | The server ended the session as expired or revoked; sync waits for a refreshed token. | None; it retries with backoff until the auth client can refresh. |
 | `PRINCIPAL_CHANGED` | `context.code` | The signed-in user changed during the connection attempt; the attempt was abandoned so nothing uploads as the wrong user. | None; it reconnects as the new user. |
 | `HELD_ASSIGN_NO_USER` | `assignHeld` | Nobody is signed in. | Sign in first. |
 | `HELD_ASSIGN_USER_MISMATCH`, `HELD_ASSIGN_NOT_READY`, `HELD_ASSIGN_TARGET`, `HELD_ASSIGN_NO_SYNC`, `HELD_DISCARD_NO_SYNC`, `HELD_NODE_NOT_FOUND` | `assignHeld`, `discardHeld` | The open database belongs to another user than the one signed in now; the app is still opening; a target other than `'current-user'`; sync is not running; or no held writes belong to that node. | Reload (or finish signing in) for a mismatch; wait for `app.ready`; connect sync; pick a node from `status.heldNodes`. |
@@ -178,7 +178,7 @@ validator that throws is reported as a retriable `VALIDATION_ERROR`.
 | `SCHEMA_VALIDATION_ERROR`, `VALIDATION_ERROR` | The operation's values do not match the server's schema. | Align client and server schema versions. |
 | `OPERATION_TOO_LARGE` | Larger than the server's `maxOperationBytes`. | As for the local error. |
 | `RATE_LIMIT` | More than `maxOpsPerMinute` per connection (or `maxOpsPerMinutePerUser`). | Retried automatically after the window. |
-| `INVALID_TIMESTAMP` | Stamped more than 60 s ahead of server time. | Fix the device clock; queued writes are re-stamped automatically. |
+| `INVALID_TIMESTAMP` | Stamped more than 60 s ahead of server time. | None: the client reconnects and re-stamps the write by the server's time. |
 | `INVALID_OPERATION_ID` | The id is not the content hash of the operation. | A bug or tampering; the operation is never stored. |
 | `FORGED_DUPLICATE` | The upload reuses the id of a stored operation but differs from it in a hashed field. Nothing is applied; the server logs it and emits `sync:forged-duplicate`. | A bug or tampering. |
 | `INVALID_DELETE_PAYLOAD` | A delete carries `data`, `previousData` or `atomicOps`. It is never stored or relayed. | Send deletes with `data: null` and `previousData: null`, as Kora clients do. |
@@ -202,7 +202,7 @@ Sent before closing or refusing a session (`sync:disconnected`, `sync:auth-faile
 
 | Code | Cause | Fix |
 |------|-------|-----|
-| `AUTH_FAILED`, `DEVICE_REVOKED` | The auth provider refused the token, or (a server that sends it) revoked this device. The client suspends sync (`device-revoked` for the second). | Sign in again. |
+| `AUTH_FAILED`, `DEVICE_REVOKED` | The auth provider refused the token, or (a server that sends it) revoked this device. With an auth client, `AUTH_FAILED` is answered with one forced token refresh first (a slow device does not notice that its token expired). Then the client suspends sync (`device-revoked` for the second). | Sign in again. |
 | `AUTH_EXPIRED`, `AUTH_REVOKED` | The credential expired or was revoked during the session. | None; the client refreshes and reconnects (or signs out on a definitive refusal). |
 | `SCOPE_CHANGED` | The user's grant changed (for example removed from a team). | None; the client reconnects with the new grant. |
 | `UNSCOPED_SHARING_REFUSED` | The server runs with `unscopedSharing: 'refuse'` and this signed-in session's grant restricts no collection. | Return per-user scopes from the auth provider and bind them with schema sync rules. |

@@ -418,7 +418,9 @@ class HybridLogicalClock {
 - The HLC must be monotonic: each call to `now()` returns a timestamp strictly greater than the previous one.
 - Clock drift is reported, never write-blocking: if `Date.now()` is more than 60 seconds behind the HLC wallTime the clock calls `onDriftWarning`, more than 5 minutes `onDriftError`, and `now()` keeps issuing monotonic timestamps (wall time frozen, logical counter advancing). The user's data outranks the quality of its timestamps.
 - `receive()` validates a remote timestamp before adopting it: non-integer or negative fields, or `logical > MAX_LOGICAL` (99,999), throw `InvalidTimestampError`; more than 5 minutes ahead of reference-corrected time throws `RemoteClockDriftError`. Such operations are quarantined, not dropped.
-- The sync server refuses operations stamped more than 60 seconds ahead of server time (`INVALID_TIMESTAMP`); a device whose clock is more than 60 seconds fast pauses sync (`clock-error`) and re-stamps its queued writes once the clock is corrected.
+- The sync server refuses operations stamped more than 60 seconds ahead of server time (`INVALID_TIMESTAMP`); a device whose clock is more than 60 seconds fast keeps syncing: it stamps new writes by the server's time and re-stamps queued ones before they upload (`clockWarning: 'fast'`). Only a store that can do neither pauses sync (`clock-error`).
+- A clock never starts from the device's time alone. `Store.open` restores it past the newest timestamp the database holds (`clock_mark`), and a write moves past the version of the record it changes. A new code path that stores a timestamp must raise the mark (`raiseClockMark`).
+- Corrections only move a stamp back, never forward (`setReferenceOffset`).
 
 ### Version Vectors
 

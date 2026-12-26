@@ -401,6 +401,7 @@ function SyncIndicator() {
 | `localDurability` | `'degraded'` when the local database cannot persist; uploads continue so the server keeps a copy |
 | `serverProtocolVersion`, `protocolDeprecated` | The server's sync protocol, and whether it is older than the client's |
 | `clockSkewMs` | Server time minus local time at the last handshake |
+| `clockWarning` | `'fast'` or `'slow'` when the person should be told to set this device's clock, else `null` |
 | `initialSync` | First-sync progress: `complete`, `receivedBatches`, `totalBatches`, `progress` |
 | `deliveryWatermark`, `serverFrontier` | How far delivery has been applied, and how far the server is |
 | `blockedFailure` | An inbound operation that blocks delivery, with its code |

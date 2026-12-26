@@ -185,7 +185,10 @@ import {
 	removeOfflinePinHold,
 } from '../sync/offline-pins'
 import type { ClockRebaseResult } from '../sync/rebase-unsynced-operations'
-import { rebaseUnsyncedOperationsInLog } from '../sync/rebase-unsynced-operations'
+import {
+	SERVER_FUTURE_TOLERANCE_MS,
+	rebaseUnsyncedOperationsInLog,
+} from '../sync/rebase-unsynced-operations'
 import { renumberOperationRow, rewriteDependentsInTx } from '../sync/rehash-operation'
 import type { ResequenceResult } from '../sync/rehash-operation'
 import { dropRewrittenQueueEntries } from '../sync/rotate-node-id'
@@ -256,6 +259,12 @@ import type {
 	Transaction,
 	VersionVectorRow,
 } from '../types'
+import {
+	loadClockFloor,
+	raiseClockMark,
+	serverHoldsStampAfter,
+	settleClockMark,
+} from './clock-floor'
 import { dropLegacyIndexes } from './legacy-indexes'
 import {
 	acquireNodeLock,
@@ -860,6 +869,11 @@ export class Store implements OperationLog {
 			this.releaseNodeLock = granted
 		}
 		this.clock = new HybridLogicalClock(this.nodeId)
+		// Everything this device has seen, whatever its physical clock says today: a flat
+		// battery, a corrected clock or a time step must not make a new change sort before
+		// the value it changes. Before the migrations below, whose backfills are writes too.
+		const seen = await loadClockFloor(this.adapter, this.schema)
+		if (seen !== null) this.clock.restore(seen)
 		this.causalTracker = new CausalTracker()
 
 		// The fold is active for writes as soon as the database's rows are known to be
@@ -1152,10 +1166,28 @@ export class Store implements OperationLog {
 	/**
 	 * Records the offset between server time and this device's clock
 	 * (serverTime - localTime), learned at sync handshake. Lets the store's HLC
-	 * validate remote timestamps correctly even when the local clock is wrong.
+	 * validate remote timestamps correctly even when the local clock is wrong, and stamp
+	 * new writes by the server's time when this device's clock is ahead of it.
 	 */
 	setClockReferenceOffset(offsetMs: number): void {
 		this.clock?.setReferenceOffset(offsetMs)
+	}
+
+	/**
+	 * The offset set with {@link setClockReferenceOffset}, corrected when this device's clock
+	 * was set back since; null when none was set.
+	 */
+	getClockReferenceOffset(): number | null {
+		return this.clock?.getReferenceOffset() ?? null
+	}
+
+	/**
+	 * The wall time new writes are stamped at or after (the clock's newest timestamp), in
+	 * milliseconds; 0 when nothing was ever stamped. Compared with a trusted time it tells
+	 * whether this device's log runs ahead (see {@link rebaseUnsyncedOperations}).
+	 */
+	getClockWallTime(): number {
+		return this.clock?.currentWallTime() ?? 0
 	}
 
 	getNodeId(): string {
@@ -1571,6 +1603,7 @@ export class Store implements OperationLog {
      ON CONFLICT(node_id) DO UPDATE SET sequence_number = MAX(sequence_number, excluded.sequence_number)`,
 					[op.nodeId, op.sequenceNumber],
 				)
+				await raiseClockMark(tx, op.fieldVersions ? newestFieldVersion(op) : op.timestamp)
 				// The position can move while the statements above ran; checked again
 				// before the commit so a stale delivery's write rolls back.
 				this.assertDeliveryStillCurrent(stored.id)
@@ -1622,6 +1655,9 @@ export class Store implements OperationLog {
 			await this.adapter.transaction(async (tx) => {
 				this.assertDeliveryStillCurrent(op.id)
 				outcome = await this.applyRemoteFoldedInTx(tx, op, fold, deliveryPosition)
+				if (!outcome.duplicate) {
+					await raiseClockMark(tx, op.fieldVersions ? newestFieldVersion(op) : op.timestamp)
+				}
 				// Checked again before the commit: the position can move while the fold ran.
 				this.assertDeliveryStillCurrent(op.id)
 				completed = true
@@ -1806,6 +1842,8 @@ export class Store implements OperationLog {
 		// The newest operation this attempt added to the log (not a duplicate): all or none
 		// of the transaction landed, so finding it proves the whole batch did.
 		let probe: Operation | null = null
+		// The newest stamp of the batch: the clock mark is raised to it once, before the commit.
+		let newestStamp: HLCTimestamp | null = null
 		try {
 			await this.adapter.transaction(async (tx) => {
 				let savepoints = 0
@@ -1985,6 +2023,10 @@ export class Store implements OperationLog {
 						const result: ApplyResult = applied.duplicate ? 'duplicate' : 'applied'
 						if (!applied.duplicate) {
 							probe = op
+							const stamp = op.fieldVersions ? newestFieldVersion(op) : op.timestamp
+							if (newestStamp === null || HybridLogicalClock.compare(stamp, newestStamp) > 0) {
+								newestStamp = stamp
+							}
 							if (op.type === 'insert') {
 								const known = parents.get(op.collection) ?? new Set<string>()
 								known.add(op.recordId)
@@ -2054,6 +2096,7 @@ export class Store implements OperationLog {
 				value = await fn(batch)
 				await flushGroup()
 				if (deferred.length > 0) await fold.resolveDeferredPriors(tx, deferred)
+				if (newestStamp !== null) await raiseClockMark(tx, newestStamp)
 				completed = true
 			})
 		} catch (error) {
@@ -3567,6 +3610,7 @@ export class Store implements OperationLog {
 			schema: this.schema,
 			adapter: this.adapter,
 			clock: options?.clock ?? this.clock,
+			...(options?.clock ? { clockFollowsParent: true } : {}),
 			nodeId: this.nodeId,
 			onMutation: (collectionName, operation) =>
 				this.publishLocalOperation(collectionName, operation),
@@ -4775,6 +4819,18 @@ export class Store implements OperationLog {
 	}
 
 	/**
+	 * Whether the server already holds an operation stamped after `wallTime`: proof, when that
+	 * is the latest it would accept now, that the server's clock stepped back.
+	 *
+	 * @param serverVector - The server's version vector
+	 * @param wallTime - The latest stamp the server's clock would accept
+	 */
+	async serverHoldsStampAfter(serverVector: VersionVector, wallTime: number): Promise<boolean> {
+		this.ensureOpen()
+		return serverHoldsStampAfter(this.adapter, this.schema, serverVector, wallTime)
+	}
+
+	/**
 	 * Re-stamp never-acknowledged local operations after a fast device clock was
 	 * corrected, so sync can resume immediately. Safe because unacknowledged
 	 * operations are private to this device (like unpushed git commits);
@@ -4812,17 +4868,28 @@ export class Store implements OperationLog {
 					unsyncedOpIds,
 					correctedNowMs,
 					{
+						nodeId: this.nodeId,
 						inTransaction: async (tx, operations, rewrite) => {
 							await refold(tx, operations)
+							const newest = await settleClockMark(
+								tx,
+								rewrite.newestStamp ?? {
+									wallTime: correctedNowMs,
+									logical: 0,
+									nodeId: this.nodeId,
+								},
+								correctedNowMs + SERVER_FUTURE_TOLERANCE_MS,
+							)
 							// Last in the rewrite's transaction, before it commits: a local write queued
 							// behind it (writes build their causalDeps inside their own transaction)
 							// already sees the new ids and a clock past every rewritten stamp. The
 							// store's code after the transaction would run too late.
 							undoRemap = this.causalTracker?.remapIds(rewrite.idMapping)
-							if (rewrite.newMaxTimestamp && this.clock) {
-								// Only forward; harmless if the rewrite then rolls back.
-								this.clock.advanceTo(rewrite.newMaxTimestamp)
-							}
+							// Also backwards: nothing carries the future stamps any more, and a clock
+							// left there would stamp every new write in the future too. Harmless if the
+							// rewrite then rolls back: the next write reads the mark, which rolled back
+							// with it, and starts after it.
+							this.clock?.resetTo(newest)
 						},
 					},
 				)
@@ -5328,26 +5395,12 @@ export class Store implements OperationLog {
 			nodeId = rows[0]?.value ?? this.nodeId
 		}
 		await this.rebindToNode(nodeId)
-		const newest = await this.loadNewestLogTimestamp()
-		if (newest && this.clock) {
-			this.clock.advanceTo({ ...newest, nodeId: this.nodeId })
-		}
+		// The tables hold other rows than the ones read before: all of them count again.
+		const newest = await loadClockFloor(this.adapter, this.schema, { full: true })
+		if (newest !== null) this.clock?.advanceTo(newest)
 		for (const collection of Object.keys(this.schema.collections)) {
 			this.subscriptionManager.invalidate(collection)
 		}
-	}
-
-	/** The greatest HLC timestamp in the operation log (canonical strings sort by HLC). */
-	private async loadNewestLogTimestamp(): Promise<HLCTimestamp | null> {
-		let newest: string | null = null
-		for (const collection of Object.keys(this.schema.collections)) {
-			const rows = await this.adapter.query<{ t: string | null }>(
-				`SELECT MAX(timestamp) AS t FROM ${quoteIdent(`_kora_ops_${collection}`)}`,
-			)
-			const value = rows[0]?.t ?? null
-			if (value !== null && (newest === null || value > newest)) newest = value
-		}
-		return newest === null ? null : HybridLogicalClock.deserialize(newest)
 	}
 
 	/**

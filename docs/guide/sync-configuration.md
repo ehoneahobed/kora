@@ -61,7 +61,7 @@ with opening the local store. `app.sync` is `null` when `sync` is not configured
 | `batchSize` | `100` | Operations per upload batch. |
 | `strictHandshake` | `false` | Wait for the server's acknowledgment of each handshake delta batch before streaming. |
 | `bulkReplication` | on for browser OPFS | Apply a large first sync into a scratch in-memory database and merge it into yours once, instead of one journaled transaction per batch. Used only for a device's first sync of a view with at least 2000 server operations and more than one batch (`{ minOperations }` changes that; `0` stages every multi-batch first sync), and only where the database can stage. A scope above `maxOperations` (default 150000) is applied directly, and a replica that grows past `maxBytes` (default 256 MiB) is merged as it is and the rest of the stream applied directly. A browser OPFS database stages by default. Node's native SQLite (`better-sqlite3`) has no per-batch journaling cost to avoid, so it stages only when you ask (`true` or an object). IndexedDB and Tauri databases never stage. `false` applies the stream directly. Nothing of a staged stream is in your database, or counted in its sync watermark, until the merge: a reload mid-way starts the stream again. |
-| `autoReconnect` | `true` | Reconnect after an unexpected disconnect. |
+| `autoReconnect` | `true` | Keep trying while sync is wanted: after a lost connection, and after a `connect()` that failed. |
 | `reconnectInterval` | `1000` | First reconnect delay (ms). |
 | `maxReconnectInterval` | `30000` | Longest reconnect delay (ms). |
 
@@ -69,6 +69,12 @@ Reconnects back off exponentially from `reconnectInterval` to `maxReconnectInter
 jitter. The backoff resets only after a connection stayed up for 10 seconds, so a server that
 accepts sessions and drops them at once keeps being backed off. A reconnect counts as successful
 only when the new session reaches streaming.
+
+Once something asked for a connection (`autoConnect`, `connect()`, a sign-in), sync is always
+connected, connecting, or waiting for its next retry, also when an attempt failed before there was
+a connection to lose. Four things end that, each with its own way back: `disconnect()`, a schema
+mismatch, a locked encryption keyring, and a person who has to sign in. A `connect()` that fails
+still rejects, so the app can say so; the retries go on without it.
 
 ## Authentication
 
@@ -247,7 +253,7 @@ See [Sync Protocol](/guide/sync-protocol#delivery-watermark) for the mechanics.
 `SyncStatusInfo`: `status` (`connected`, `reconnecting`, `syncing`, `synced`, `offline`,
 `clock-error`, `error`, `schema-mismatch`, `auth-required`, `encryption-locked`), `phase`, `pendingOperations`,
 `heldOperations` and `heldNodes`, `localDurability`, `serverProtocolVersion` and
-`protocolDeprecated`, `clockSkewMs`, `initialSync` progress (`initialSync.first` is true only for
+`protocolDeprecated`, `clockSkewMs`, `clockWarning`, `initialSync` progress (`initialSync.first` is true only for
 the device's first download), `deliveryWatermark` and `serverFrontier`, and `blockedFailure`. See
 [React Hooks](/guide/react-hooks#usesyncstatus) for the full table.
 
@@ -345,4 +351,5 @@ await app.sync?.retryNow() // skip the current backoff
   and `blockedFailure`.
 - **A record never arrives.** Check the server's grant for the collection: the client cannot widen
   it. A child whose parent is outside the view is quarantined until the parent is present.
-- **`clock-error`.** This device's clock is too far ahead of the server; fix the device clock.
+- **`clockWarning` is set, or `clock-error`.** This device's clock is wrong by `clockSkewMs`. Sync
+  corrects for it; ask the person to set the clock. See [Clock Integrity](/guide/clock-integrity).

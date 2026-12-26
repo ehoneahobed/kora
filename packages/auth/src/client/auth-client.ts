@@ -309,12 +309,16 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
  * Returns true if the JWT's `exp` claim is in the past (with a small buffer).
  * If the token cannot be decoded, returns true (treat as expired).
  */
-function isTokenExpired(token: string, bufferSeconds = EXPIRY_BUFFER_SECONDS): boolean {
+function isTokenExpired(
+	token: string,
+	now: number,
+	bufferSeconds = EXPIRY_BUFFER_SECONDS,
+): boolean {
 	const payload = decodeJwtPayload(token)
 	if (!payload || typeof payload.exp !== 'number') {
 		return true
 	}
-	const nowSeconds = Math.floor(Date.now() / 1000)
+	const nowSeconds = Math.floor(now / 1000)
 	return payload.exp <= nowSeconds + bufferSeconds
 }
 
@@ -625,6 +629,13 @@ export class AuthClient {
 	private lastServerContactAt = 0
 	private failureCount = 0
 	private nextAttemptAt = 0
+	/** How long {@link nextAttemptAt} was away when it was set (see {@link mustWait}). */
+	private attemptDelay = 0
+	/**
+	 * The server's clock minus this device's, as the last rotation showed it: its new refresh
+	 * token says when the server issued it. 0 until a rotation in this run.
+	 */
+	private serverClockOffsetMs = 0
 	private retryTimer: ReturnType<typeof setTimeout> | null = null
 	private readonly detachEnvironment: () => void
 
@@ -769,7 +780,7 @@ export class AuthClient {
 		this.noteIssuedCredential(refreshToken)
 
 		// Access token still valid -- restore session from it
-		if (!isTokenExpired(accessToken)) {
+		if (!isTokenExpired(accessToken, this.serverNow())) {
 			await this.restoreSession(accessToken)
 			return
 		}
@@ -1185,7 +1196,7 @@ export class AuthClient {
 	async getAccessToken(): Promise<string | null> {
 		const accessToken = await this.storage.getAccessToken()
 
-		if (accessToken && !isTokenExpired(accessToken)) {
+		if (accessToken && !isTokenExpired(accessToken, this.serverNow())) {
 			if (this._state === 'authenticated' && this.sessionStatus !== 'fresh') {
 				// Another tab refreshed while this one was offline.
 				this.markFresh(await this.storage.getRefreshToken())
@@ -1436,10 +1447,14 @@ export class AuthClient {
 
 	/**
 	 * Restore a session from a valid access token by fetching the user profile.
-	 * A definitive 401 from `/auth/me` ends the session (NEW-AUTH-4); any other
-	 * failure restores it as authenticated-offline from the stored identity.
+	 * A definitive 401 from `/auth/me` ends the session (NEW-AUTH-4) unless the refresh
+	 * token still mints a new access token; any other failure restores it as
+	 * authenticated-offline from the stored identity.
 	 */
-	private async restoreSession(accessToken: string): Promise<void> {
+	private async restoreSession(
+		accessToken: string,
+		options: { afterRefresh?: boolean } = {},
+	): Promise<void> {
 		let response: RawResponse
 		try {
 			response = await this.rawRequest('/auth/me', { method: 'GET', token: accessToken })
@@ -1458,8 +1473,22 @@ export class AuthClient {
 			}
 		}
 		if (response.status === 401 && isDefinitiveRejection(response)) {
-			await this.endSession()
-			return
+			if (options.afterRefresh) {
+				await this.endSession()
+				return
+			}
+			// The server refuses the access token. On a device whose clock is slow it may just
+			// have expired without the device noticing, so only the refresh token decides: a
+			// session the server ended is refused there too, and ends.
+			const outcome = await this.refresh()
+			if (outcome.kind === 'ok') {
+				await this.restoreSession(outcome.accessToken, { afterRefresh: true })
+				return
+			}
+			if (outcome.kind === 'rejected') {
+				this.setState('unauthenticated', null)
+				return
+			}
 		}
 		await this.enterOfflineSession()
 	}
@@ -1471,7 +1500,7 @@ export class AuthClient {
 	private async enterOfflineSession(): Promise<void> {
 		const refreshToken = await this.storage.getRefreshToken()
 		const identity = await this.getStoredIdentity()
-		if (!refreshToken || !identity || isTokenExpired(refreshToken, 0)) {
+		if (!refreshToken || !identity || isTokenExpired(refreshToken, this.serverNow(), 0)) {
 			await this.endSession()
 			return
 		}
@@ -1488,7 +1517,9 @@ export class AuthClient {
 
 	/** Offline, or locked when the grace period ran out or the clock went backwards. */
 	private offlineStatus(): AuthSessionStatus {
-		const now = Date.now()
+		// In the server's time when it is known: a clock that is steadily slow is not one that
+		// was set back.
+		const now = this.serverNow()
 		if (
 			this.lastServerContactAt > 0 &&
 			now + CLOCK_ROLLBACK_TOLERANCE_MS < this.lastServerContactAt
@@ -1526,7 +1557,7 @@ export class AuthClient {
 
 	private markFresh(refreshToken: string | null): void {
 		this.resetBackoff()
-		this.lastServerContactAt = Math.max(this.lastServerContactAt, Date.now())
+		this.lastServerContactAt = Math.max(this.lastServerContactAt, this.serverNow())
 		this.noteIssuedCredential(refreshToken)
 		this.setSessionStatus('fresh')
 	}
@@ -1624,13 +1655,11 @@ export class AuthClient {
 		const refreshToken = await this.storage.getRefreshToken()
 		if (!refreshToken) return { kind: 'rejected' }
 
-		// A refresh token that has expired is unusable whatever the network says.
-		if (isTokenExpired(refreshToken, 0)) {
-			await this.endSession()
-			return { kind: 'rejected' }
-		}
+		// Past its end by this device's clock, which may be wrong: the server is asked, and
+		// only when it cannot be reached does the device's own judgement end the session.
+		const seemsExpired = isTokenExpired(refreshToken, this.serverNow(), 0)
 
-		if (Date.now() < this.nextAttemptAt) {
+		if (!seemsExpired && this.mustWait()) {
 			this.markOffline()
 			return { kind: 'transient' }
 		}
@@ -1643,7 +1672,11 @@ export class AuthClient {
 				const current = await this.storage.getRefreshToken()
 				if (!current) return { kind: 'rejected' } as const
 				const currentAccess = await this.storage.getAccessToken()
-				if (current !== refreshToken && currentAccess && !isTokenExpired(currentAccess)) {
+				if (
+					current !== refreshToken &&
+					currentAccess &&
+					!isTokenExpired(currentAccess, this.serverNow())
+				) {
 					return { kind: 'ok', accessToken: currentAccess } as const
 				}
 				return this.performRefresh(current)
@@ -1660,6 +1693,9 @@ export class AuthClient {
 			this.cachedDeviceId = null
 			this.sessionStatus = 'fresh'
 			this.setState('unauthenticated', null)
+		} else if (seemsExpired) {
+			await this.endSession()
+			return { kind: 'rejected' }
 		} else {
 			this.registerFailure(outcome.retryAfterMs)
 			this.markOffline()
@@ -1689,6 +1725,8 @@ export class AuthClient {
 				return { kind: 'transient' }
 			}
 			await this.storage.setTokens(tokens.accessToken, tokens.refreshToken)
+			const issued = tokenIssuedAtMs(tokens.refreshToken)
+			if (issued !== null) this.serverClockOffsetMs = issued - Date.now()
 			return { kind: 'ok', accessToken: tokens.accessToken }
 		}
 
@@ -1699,7 +1737,7 @@ export class AuthClient {
 				return { kind: 'rejected' }
 			}
 			const adopted = await this.storage.getAccessToken()
-			return adopted && !isTokenExpired(adopted)
+			return adopted && !isTokenExpired(adopted, this.serverNow())
 				? { kind: 'ok', accessToken: adopted }
 				: { kind: 'transient' }
 		}
@@ -1755,7 +1793,19 @@ export class AuthClient {
 		}
 		if (retryAfterMs !== undefined) delay = Math.max(delay, retryAfterMs)
 		this.nextAttemptAt = Date.now() + delay
+		this.attemptDelay = delay
 		this.scheduleRetry(Math.max(delay, this.backoffBaseMs))
+	}
+
+	/** The time by the server's clock, as far as this device knows it. */
+	private serverNow(): number {
+		return Date.now() + this.serverClockOffsetMs
+	}
+
+	/** Whether the refresh backoff still runs. A clock set back since does not prolong it. */
+	private mustWait(): boolean {
+		const left = this.nextAttemptAt - Date.now()
+		return left > 0 && left <= this.attemptDelay + 1
 	}
 
 	private resetBackoff(): void {

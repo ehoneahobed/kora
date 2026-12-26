@@ -1,4 +1,5 @@
 import { type KoraEvent, type KoraEventEmitter, generateUUIDv7 } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import type { ChunkProvider } from './blob-transfer'
 import {
 	type BlobChunkFailureReason,
@@ -102,7 +103,7 @@ export interface RemoteChunkProviderOptions {
 	maxThrottleDelayMs?: number
 	/** Receives `blob:request-retried` and `blob:request-failed`. */
 	emitter?: KoraEventEmitter
-	/** Clock and timers (default: `Date.now`, `setTimeout`, `clearTimeout`). */
+	/** Clock and timers (default: a monotonic clock, `setTimeout`, `clearTimeout`). */
 	clock?: ChunkProviderClock
 	/** Random source in [0, 1) for the jitter (default `Math.random`). */
 	random?: () => number
@@ -116,7 +117,7 @@ export const DEFAULT_BLOB_CHUNK_ATTEMPT_TIMEOUT_MS = 5_000
 export const DEFAULT_BLOB_CHUNK_MAX_ATTEMPT_TIMEOUT_MS = 30_000
 
 const DEFAULT_CLOCK: ChunkProviderClock = {
-	now: () => Date.now(),
+	now: monotonicNow,
 	setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
 	clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }

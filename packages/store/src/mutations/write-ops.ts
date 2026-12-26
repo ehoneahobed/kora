@@ -17,6 +17,7 @@ import { buildInsertQuery, buildSoftDeleteQuery, buildUpdateQuery } from '../que
 import { encodeRichtextFieldsForOpData } from '../serialization/op-data-encoding'
 import { deserializeRecord, serializeOperation, serializeRecord } from '../serialization/serializer'
 import { validateUpdateStateMachine } from '../state-machine/state-validator'
+import { parseStamp } from '../store/clock-floor'
 import type { CollectionRecord, RawCollectionRow } from '../types'
 import { toAtRestWriteData } from './secret-write'
 import { withoutUnchangedFields } from './unchanged-fields'
@@ -72,7 +73,12 @@ export async function prepareInsert(
 	// Secret fields reach their at-rest form BEFORE the operation is built, so
 	// plaintext never enters the op log, the row, or the wire (STORE-4).
 	const writeData = await toAtRestWriteData(validated, definition, env.secretKeyProvider)
-	return { collection, recordId: fixed?.recordId ?? generateUUIDv7(), data: writeData }
+	return {
+		collection,
+		recordId: fixed?.recordId ?? generateUUIDv7(),
+		data: writeData,
+		...(fixed?.recordId !== undefined ? { recordIdGiven: true } : {}),
+	}
 }
 
 /**
@@ -138,6 +144,7 @@ export async function writeInsertInTx(
 		data: insertOperationData(insert, definition),
 		previousData: null,
 		extraCausalDeps,
+		recordVersion: insert.recordIdGiven ? await readRowVersion(scope, insert) : null,
 	})
 
 	if (env.fold) {
@@ -217,6 +224,7 @@ export async function writeUpdateInTx(
 		data: encodeRichtextFieldsForOpData(writeData, definition.fields),
 		previousData: encodeRichtextFieldsForOpData(previousData, definition.fields),
 		extraCausalDeps,
+		recordVersion: currentRow._version,
 		...(Object.keys(atomicOps).length > 0 ? { atomicOps } : {}),
 	})
 
@@ -288,6 +296,7 @@ export async function writeDeleteInTx(
 		data: null,
 		previousData: null,
 		extraCausalDeps: options.extraCausalDeps ?? [],
+		recordVersion: currentRow._version,
 	})
 
 	if (!options.skipReferentialEnforcement && env.beforeLocalDelete) {
@@ -336,6 +345,12 @@ interface LocalOperationInput {
 	data: Record<string, unknown> | null
 	previousData: Record<string, unknown> | null
 	extraCausalDeps: readonly string[]
+	/**
+	 * `_version` of the record as the transaction read it: the newest write the record's
+	 * state holds. The operation must sort after it, or the change it makes to what the
+	 * user saw would lose to the very value it replaces.
+	 */
+	recordVersion: unknown
 	atomicOps?: Record<string, AtomicOp>
 }
 
@@ -353,6 +368,13 @@ async function buildLocalOperation(
 	const sequenceStartedAt = timers ? performance.now() : 0
 	const sequenceNumber = await scope.sequence.take()
 	timers?.add('sequence', performance.now() - sequenceStartedAt)
+	// After everything the database has seen (other tabs included), and after the record's
+	// newest write in any case: the record's row outlives a compacted log and a lost mark.
+	if (env.clockFollowsParent !== true) {
+		for (const seen of [scope.sequence.clockMark, parseStamp(input.recordVersion)]) {
+			if (seen !== null) env.clock.advanceTo(seen)
+		}
+	}
 	const causalDeps = scope.causal.depsFor(input.collection, input.extraCausalDeps)
 	const operation = await createOperation(
 		{
@@ -379,6 +401,7 @@ async function buildLocalOperation(
 	if (bytes > maxBytes) {
 		throw new OperationTooLargeError(input.collection, input.recordId, bytes, maxBytes)
 	}
+	scope.sequence.noteStamp(operation.timestamp)
 	scope.causal.record(input.collection, operation.id)
 	return operation
 }
@@ -389,6 +412,15 @@ async function appendOperationRow(scope: WriteScope, operation: Operation): Prom
 		serializeOperation(operation) as unknown as Record<string, unknown>,
 	)
 	await scope.tx.execute(opInsert.sql, opInsert.params)
+}
+
+/** `_version` of a record an insert names by id, which may exist already (deleted or not). */
+async function readRowVersion(scope: WriteScope, insert: PreparedInsert): Promise<unknown> {
+	const rows = await scope.tx.query<{ _version: unknown }>(
+		`SELECT _version FROM ${quoteIdent(insert.collection)} WHERE id = ?`,
+		[insert.recordId],
+	)
+	return rows[0]?._version ?? null
 }
 
 async function readLiveRow(

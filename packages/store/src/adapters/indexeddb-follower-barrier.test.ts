@@ -392,7 +392,7 @@ describe('IndexedDB fallback: a follower barrier is answered by the leader tab',
 	})
 
 	test('a leader killed mid-barrier never leaves the follower hanging or falsely durable', async () => {
-		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
 		const { leader, follower, killLeader } = await openTabs({ heartbeatMs: 20 })
 		const leaderExports = watchExports(leader)
 		await vi.advanceTimersByTimeAsync(20)
@@ -421,7 +421,7 @@ describe('IndexedDB fallback: a follower barrier is answered by the leader tab',
 	})
 
 	test('a leader replaced mid-barrier: the barrier is re-issued to the new leader and rejects for a write no snapshot held', async () => {
-		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
 		const { leader, follower, killLeader } = await openTabs({ heartbeatMs: 20 })
 		const leaderExports = watchExports(leader)
 		await vi.advanceTimersByTimeAsync(20)
@@ -460,7 +460,7 @@ describe('IndexedDB fallback: a follower barrier is answered by the leader tab',
 	})
 
 	test('a leader replaced mid-barrier: the barrier resolves when a stored snapshot already held the write', async () => {
-		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance'] })
 		const { leader, follower, killLeader } = await openTabs({ heartbeatMs: 20 })
 		const leaderExports = watchExports(leader)
 		await vi.advanceTimersByTimeAsync(20)

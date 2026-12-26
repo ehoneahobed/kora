@@ -475,6 +475,7 @@ function useSyncStatus(): SyncStatusInfo
 | `lastSuccessfulPush` / `lastSuccessfulPull` | `number \| null` | Last successful upload and download. |
 | `conflicts` | `number` | Merge conflicts seen this session. |
 | `clockSkewMs` | `number \| null` | Server time minus local time at the last handshake (negative: this device is fast). |
+| `clockWarning` | `'fast' \| 'slow' \| null` | Set when this device's clock is wrong enough to tell the person (more than 60 seconds fast or 10 minutes slow). Sync goes on. |
 | `initialSync` | `{ complete, receivedBatches, totalBatches, progress }` | First-sync progress. |
 | `deliveryWatermark` / `serverFrontier` | `number` / `number \| null` | Delivery applied without gaps, and the server's newest delivery sequence. |
 | `heldOperations` | `number` | Unsynced writes of another user who shared this local database. They wait (not counted in `pendingOperations`; writes still in memory before the store opens are) until that user signs in again on this device. |
@@ -496,7 +497,7 @@ The returned object keeps its identity while the status is unchanged, and so do 
 | `'offline'` | No connection to the server (or sync is not configured). The app keeps working locally. |
 | `'auth-required'` | Sync is suspended until a user signs in (or the credential is refreshed). |
 | `'encryption-locked'` | End-to-end encryption is on and the keyring is locked: sync pauses until `app.encryption.unlock(passphrase)`. Local reads and writes go on. |
-| `'clock-error'` | This device's clock is too far ahead of the server: sync pauses until it is fixed. Local writes go on and queue. |
+| `'clock-error'` | The server refuses this device's timestamps and they could not be corrected: sync waits and checks again by itself. Local writes go on and queue. A wrong clock that sync corrects shows as `clockWarning` instead. |
 | `'schema-mismatch'` | The server does not accept this client's schema version; upgrade the app. |
 | `'error'` | A sync error occurred. Operations stay queued and retry. |
 

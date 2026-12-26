@@ -26,6 +26,7 @@ import {
 	operationSchemaView,
 	operationTransformsFingerprint,
 } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 import { AwarenessManager } from '../awareness/awareness-manager'
 import type { AwarenessMessage, AwarenessState } from '../awareness/types'
 import { BlobChunkChannel } from '../blob/blob-chunk-channel'
@@ -273,6 +274,36 @@ const SESSION_BOUND_MESSAGES: ReadonlySet<SyncMessage['type']> = new Set([
 	'awareness-update',
 	'history-answer',
 ])
+
+/** How long the server may take to answer a handshake before the session is given up. */
+const HANDSHAKE_TIMEOUT_MS = 60_000
+
+/** Delays between new measurements while a remote operation seems to be from the future. */
+const REMEASURE_INITIAL_MS = 5000
+const REMEASURE_MAX_MS = 10 * 60_000
+
+/** How far ahead of its clock the server accepts an operation (its ingest check). */
+const SERVER_FUTURE_TOLERANCE_MS = 60_000
+
+/** A device clock ahead of the server by more than this is reported as fast. */
+const FAST_CLOCK_MS = SERVER_FUTURE_TOLERANCE_MS
+
+/** A device clock behind the server by more than this is reported as slow. */
+const SLOW_CLOCK_MS = 10 * 60_000
+
+/** This device's clocks at one moment. */
+interface ClockReading {
+	wall: number
+	/** Never set by anyone, or null where the platform has none. */
+	monotonic: number | null
+}
+
+function readClocks(): ClockReading {
+	return {
+		wall: Date.now(),
+		monotonic: typeof performance === 'undefined' ? null : performance.now(),
+	}
+}
 
 const VALID_TRANSITIONS: Record<SyncState, SyncState[]> = {
 	disconnected: ['connecting'],
@@ -543,13 +574,14 @@ export class SyncEngine {
 	 */
 	private stopRequests = 0
 	/**
-	 * The stop count a start attempt began with (after its own stop of an earlier session):
-	 * a stop() since then cancelled the attempt (see start).
+	 * The stop count the latest start attempt began with: a stop() since then cancelled it
+	 * (see start).
 	 */
-	private startAttemptStops: number | null = null
+	private startAttemptStops = 0
 	/** Set by destroy(): the engine never connects or arms a timer again. */
 	private destroyed = false
 	private readonly statusListeners = new Set<() => void>()
+	private readonly settledListeners = new Set<() => void>()
 	/**
 	 * Contiguous acknowledged prefix of this device's own operations (W3 step 2): every
 	 * own op with sequence <= this is stored on the server, terminally rejected and
@@ -578,6 +610,17 @@ export class SyncEngine {
 	private schemaBlocked = false
 	private clockBlocked = false
 	private clockSkewMs: number | null = null
+	/** This device's clock when the current handshake went out (see {@link measureClockSkew}). */
+	private handshakeSentAt: ClockReading | null = null
+	/** How often {@link remeasureClock} measured again without releasing every operation. */
+	private remeasures = 0
+	private remeasureTimer: ReturnType<typeof setTimeout> | null = null
+	/** The server's clock, not this device's, is the wrong one (see {@link isServerClockBehind}). */
+	private serverClockBehind = false
+	/** Uploads refused as future-stamped since the server last stored one. */
+	private timestampRefusals = 0
+	/** Operations the last clock rebase replaced, for a write that was still being queued. */
+	private rebasedOperations = new Map<string, Operation>()
 	private blobStorageEnabled = false
 	private blobPossessionProof = false
 	private suspensionReason: string | null = null
@@ -588,6 +631,11 @@ export class SyncEngine {
 	 * one the server just refused) and is cleared by an accepted handshake.
 	 */
 	private credentialRefreshRequired = false
+	/** A refused credential was already answered with a forced refresh (see handleError). */
+	private refusedCredentialRefreshed = false
+	/** The credential the current session presented, and the one a server refused. */
+	private presentedToken: string | undefined
+	private refusedToken: string | undefined
 	private serverFrontier: number | null = null
 	private hasInFlightDeliveryBatch = false
 	private blockedFailure: import('../types').ActiveApplyFailure | null = null
@@ -630,6 +678,11 @@ export class SyncEngine {
 	private startPromise: Promise<void> | null = null
 	private stopPromise: Promise<void> | null = null
 	private reconnectPromise: Promise<void> | null = null
+	/** {@link stopRequests} when the running reconnect began: a later stop() cancels it. */
+	private reconnectStops = 0
+	/** Starts waiting for a cancelled attempt to settle. */
+	private queuedStarts = 0
+	private handshakeTimer: ReturnType<typeof setTimeout> | null = null
 	/** A node-id rotation started by NODE_ID_CLAIMED; the next connect waits for it (RT-21). */
 	private nodeRotation: Promise<void> | null = null
 	/** The retired node's operations this session's handshake asked the server about. */
@@ -947,24 +1000,79 @@ export class SyncEngine {
 	 * Start the sync engine: connect → handshake → delta exchange → streaming.
 	 */
 	async start(): Promise<void> {
-		if (this.state === 'streaming') return
-		if (this.startPromise) return this.startPromise
+		if (this.state === 'streaming' && !this.stopPromise) return
+		if (this.startPromise) {
+			if (!this.startCancelled()) return this.startPromise
+			// That attempt was stopped and is only winding down: joining it would leave the
+			// engine disconnected with nobody to retry. Start again once it has settled.
+			return this.afterCancelled(this.startPromise, () => this.start())
+		}
 
-		this.startAttemptStops = null
+		this.startAttemptStops = this.stopRequests
 		this.startPromise = this.startInternal()
 			.catch((error: unknown) => {
 				// stop() or destroy() ran during this attempt (app.close() destroys the engine and
 				// then closes the store): a read the attempt still had in flight can fail on the
 				// closed store. The attempt was cancelled on purpose, so it settles quietly (#150);
 				// any other failure stays visible.
-				const stops = this.startAttemptStops
-				if (this.destroyed || (stops !== null && this.stopRequests !== stops)) return
+				if (this.destroyed || this.startCancelled()) return
 				throw error
 			})
 			.finally(() => {
 				this.startPromise = null
+				this.notifySettled()
 			})
 		return this.startPromise
+	}
+
+	/** stop() ran since the current start attempt began. */
+	private startCancelled(): boolean {
+		return this.stopRequests !== this.startAttemptStops
+	}
+
+	/** Run `again` once a cancelled attempt has settled, unless another stop() came first. */
+	private async afterCancelled(attempt: Promise<void>, again: () => Promise<void>): Promise<void> {
+		const stops = this.stopRequests
+		this.queuedStarts++
+		try {
+			await attempt.catch(() => undefined)
+		} finally {
+			this.queuedStarts--
+		}
+		if (this.destroyed || this.stopRequests !== stops) return
+		return again()
+	}
+
+	/** A start, stop or reconnect is under way, so the state it will end in is still open. */
+	isTransitioning(): boolean {
+		return (
+			this.queuedStarts > 0 ||
+			this.startPromise !== null ||
+			this.stopPromise !== null ||
+			this.reconnectPromise !== null
+		)
+	}
+
+	/**
+	 * Subscribe to the end of every start, stop and reconnect, whether it succeeded or not.
+	 * With {@link onStateChange} this is all a retry policy needs: an attempt can fail before
+	 * the state ever changed, and no event says so.
+	 */
+	onAttemptSettled(listener: () => void): () => void {
+		this.settledListeners.add(listener)
+		return () => {
+			this.settledListeners.delete(listener)
+		}
+	}
+
+	private notifySettled(): void {
+		if (this.isTransitioning()) return
+		for (const listener of this.settledListeners) listener()
+	}
+
+	/** Sync waits for a person to sign in: the server refused the credentials. */
+	isAuthRejected(): boolean {
+		return this.authRejected
 	}
 
 	private async startInternal(principalRestarts = 0): Promise<void> {
@@ -977,10 +1085,10 @@ export class SyncEngine {
 		if (this.nodeRotation) {
 			await this.nodeRotation
 		}
+		if (this.destroyed || this.startCancelled()) return
 		if (this.state === 'streaming') return
-		if (this.destroyed) return
 		if (this.state !== 'disconnected') {
-			await this.stop()
+			await this.endSession()
 		}
 		// Let the ended session's queued messages settle first. Its session-bound messages
 		// are dropped and its handlers stop at their next epoch check, but a store write
@@ -991,11 +1099,9 @@ export class SyncEngine {
 		this.rejectKeyRequests('a new sync session is starting')
 		this.rejectHistoryReplies('a new sync session is starting')
 		await this.messageChain
-		const stopsAtStart = this.stopRequests
-		this.startAttemptStops = stopsAtStart
 		// Destroyed (app closed, or the tab retired for a newer build) while this start
 		// awaited: nothing of it may touch persisted sync state or open a transport.
-		if (this.destroyed) return
+		if (this.destroyed || this.startCancelled()) return
 		if (this.authRejected) {
 			this.emitter?.emit({
 				type: 'sync:suspended',
@@ -1039,21 +1145,21 @@ export class SyncEngine {
 		this.adoptionStalled = false
 		if (
 			this.fullResyncDeferred &&
-			Date.now() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS
+			monotonicNow() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS
 		) {
 			this.fullResyncDeferred = false
-			this.lastFullResyncAt = Date.now()
+			this.lastFullResyncAt = monotonicNow()
 			await this.resetDeliveryForFullResync()
 		}
 		if (this.destroyed) return
 		if (!(await this.withPrincipalLock(() => this.applyPrincipal()))) return
-		if (this.destroyed || this.stopRequests !== stopsAtStart) return
+		if (this.destroyed || this.startCancelled()) return
 		// The user this session's node was chosen for (RT-52): re-checked after the
 		// credential fetch, before the handshake.
 		const boundPrincipal = this.principal
 		await this.chooseSessionNode()
 		// stop() ran while this start prepared: nothing below may touch the store or the transport.
-		if (this.destroyed || this.stopRequests !== stopsAtStart) return
+		if (this.destroyed || this.startCancelled()) return
 		{
 			const sessionNode = this.currentNodeId()
 			if (this.nodeTokenNodeId !== sessionNode) {
@@ -1158,6 +1264,7 @@ export class SyncEngine {
 				{ code: 'SCHEMA_MISMATCH_BLOCKED' },
 			)
 		}
+		if (this.startCancelled()) return
 		this.transitionTo('connecting')
 
 		try {
@@ -1179,6 +1286,16 @@ export class SyncEngine {
 					},
 				)
 			}
+
+			if (forceRefresh && this.refusedToken !== undefined && authToken === this.refusedToken) {
+				// The refresh had nothing newer than what the server refused: only a person
+				// signing in again can help.
+				this.credentialRefreshRequired = false
+				this.ensureDisconnected()
+				this.suspendForAuth('auth-rejected', 'The server refused the credentials')
+				return
+			}
+			this.presentedToken = authToken
 
 			await this.transport.connect(this.config.url, { authToken })
 			if (this.state !== 'connecting' || this.destroyed) {
@@ -1276,6 +1393,8 @@ export class SyncEngine {
 				// Which writes of a retired local node the server stores (by id).
 				...(probeOperationIds.length > 0 ? { probeOperationIds } : {}),
 			}
+			this.handshakeSentAt = readClocks()
+			this.armHandshakeTimer(handshakeEpoch)
 			this.transport.send(handshake)
 		} catch (err) {
 			// Transport error/close handlers may have already transitioned to disconnected.
@@ -1289,10 +1408,18 @@ export class SyncEngine {
 	 * Stop the sync engine. Disconnects the transport.
 	 */
 	async stop(): Promise<void> {
+		// Counted also when it joins a stop under way: it cancels a start queued behind that.
+		this.stopRequests++
+		return this.endSession()
+	}
+
+	/** What stop() does, without cancelling the start attempt that is running. */
+	private async endSession(): Promise<void> {
 		if (this.stopPromise) return this.stopPromise
 
 		this.stopPromise = this.stopInternal().finally(() => {
 			this.stopPromise = null
+			this.notifySettled()
 		})
 		return this.stopPromise
 	}
@@ -1309,7 +1436,6 @@ export class SyncEngine {
 		// Every timer goes first, before any early return (SYNC-10): an engine that is
 		// already disconnected (the server closed the session) still owns the awareness
 		// cleanup interval and a pending query-subset reconnect.
-		this.stopRequests++
 		this.clearAllTimers()
 		this.sessionEpoch++
 		const stagingDropped = this.dropStaging('the sync engine stopped')
@@ -1353,6 +1479,7 @@ export class SyncEngine {
 		this.endAdoption()
 		this.dropPendingProbe()
 		this.statusListeners.clear()
+		this.settledListeners.clear()
 		this.metricsCollector.dispose()
 	}
 
@@ -1366,7 +1493,28 @@ export class SyncEngine {
 			this.querySubsetReconnectTimer = null
 		}
 		this.clearAdoptionRetryTimer()
+		this.clearHandshakeTimer()
+		this.clearRemeasureTimer()
 		this.clearDeviceStatusTimer()
+	}
+
+	/**
+	 * A line that dies under the handshake may never report it, and the transport's own
+	 * liveness check starts only with the answer: without this the engine would wait for ever.
+	 */
+	private armHandshakeTimer(epoch: number): void {
+		this.clearHandshakeTimer()
+		this.handshakeTimer = setTimeout(() => {
+			this.handshakeTimer = null
+			if (epoch !== this.sessionEpoch || this.state !== 'handshaking') return
+			this.abandonSession('The server did not answer the handshake')
+		}, HANDSHAKE_TIMEOUT_MS)
+	}
+
+	private clearHandshakeTimer(): void {
+		if (!this.handshakeTimer) return
+		clearTimeout(this.handshakeTimer)
+		this.handshakeTimer = null
 	}
 
 	private clearAdoptionRetryTimer(): void {
@@ -1499,7 +1647,9 @@ export class SyncEngine {
 	 * surfaced as `sync:operation-rejected` (code `OUT_OF_UPLINK_SCOPE`) rather than
 	 * kept as a silent local fork.
 	 */
-	async pushOperation(op: Operation): Promise<void> {
+	async pushOperation(created: Operation): Promise<void> {
+		// Committed just before a clock rebase re-stamped it: the log holds the new copy.
+		const op = this.rebasedOperations.get(created.id) ?? created
 		// A committed write publishes all of its operations synchronously (a delete and
 		// its cascades, a transaction). The streaming flush waits until every push that
 		// started is enqueued, so the commit block uploads in one batch: the server then
@@ -1530,6 +1680,10 @@ export class SyncEngine {
 				this.trackOwnOperation(op, true)
 			})
 			await this.refreshPendingCount()
+		} catch (error) {
+			// The app closed its store while this write was being queued. It is in the
+			// operation log, from which the next start fills the queue again.
+			if (!this.destroyed) throw error
 		} finally {
 			const left = (this.pushingRecords.get(recordKey) ?? 1) - 1
 			if (left > 0) this.pushingRecords.set(recordKey, left)
@@ -1593,7 +1747,8 @@ export class SyncEngine {
 			serverProtocolVersion: this.serverProtocolKnown ? this.serverProtocolVersion : null,
 			protocolDeprecated:
 				this.serverProtocolKnown && this.serverProtocolVersion < SYNC_PROTOCOL_VERSION,
-			clockSkewMs: this.clockSkewMs,
+			clockSkewMs: this.currentClockSkew(),
+			clockWarning: this.clockWarning(),
 			inFlightUploadOperations: this.inFlightUploadCount(),
 			hasInFlightDeliveryBatch: this.hasInFlightDeliveryBatch,
 			activeViewId: this.deliverySignature(),
@@ -1629,7 +1784,7 @@ export class SyncEngine {
 		if (locked) return { ...base, status: 'encryption-locked' }
 		switch (this.state) {
 			case 'disconnected':
-				// A durable block outranks plain offline: the user must act
+				// A block outranks plain offline: the user must act
 				// (fix the clock / upgrade the schema) before sync can resume.
 				if (this.clockBlocked) {
 					return { ...base, status: 'clock-error' }
@@ -1640,6 +1795,10 @@ export class SyncEngine {
 				return { ...base, status: 'offline' }
 			case 'connecting':
 			case 'handshaking':
+				// Still blocked until a handshake measures the clock again: the attempts that
+				// check it must not make the status flicker.
+				if (this.clockBlocked) return { ...base, status: 'clock-error' }
+				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'syncing':
 				return { ...base, status: this.reconnecting ? 'reconnecting' : 'syncing' }
 			case 'streaming':
@@ -1729,7 +1888,68 @@ export class SyncEngine {
 
 	/** serverTime - localTime measured at the last handshake, or null before first connect. */
 	getClockSkewMs(): number | null {
-		return this.clockSkewMs
+		return this.currentClockSkew()
+	}
+
+	/**
+	 * The skew measured at the last handshake, or what it is now when the store noticed the
+	 * device's clock being set back since.
+	 */
+	private currentClockSkew(): number | null {
+		if (this.clockSkewMs === null) return null
+		return this.store.getClockReferenceOffset?.() ?? this.clockSkewMs
+	}
+
+	/**
+	 * The server passed on an operation that looks far in the future. It accepts none, so the
+	 * likelier fault is this session's measurement: the server's clock, or this device's, has
+	 * been set since. A new handshake measures again, and replays the quarantine if that
+	 * changed anything. At once the first time, then ever more rarely until none is set aside
+	 * any more: the clock at fault may be put right at any time, and an operation that really
+	 * is from the future (an old server stored it) must not restart sync over and over. The
+	 * measured value does not count: on a poor line it differs a little every time.
+	 */
+	private remeasureClock(): void {
+		if (this.clockSkewMs === null || this.remeasureTimer !== null) return
+		const delay =
+			this.remeasures === 0
+				? 0
+				: Math.min(REMEASURE_INITIAL_MS * 2 ** (this.remeasures - 1), REMEASURE_MAX_MS)
+		this.remeasures++
+		this.remeasureTimer = setTimeout(() => {
+			this.remeasureTimer = null
+			if (this.state !== 'syncing' && this.state !== 'streaming') return
+			if (this.staging !== null) {
+				// A large first download is under way: a new session would start it again.
+				this.remeasureClock()
+				return
+			}
+			void this.reconnect().catch(() => {
+				// The app's retry policy sees the failed attempt (onAttemptSettled).
+			})
+		}, delay)
+	}
+
+	private clearRemeasureTimer(): void {
+		if (this.remeasureTimer === null) return
+		clearTimeout(this.remeasureTimer)
+		this.remeasureTimer = null
+	}
+
+	/** Whether the person should be told to set this device's clock, and which way it is off. */
+	private clockWarning(): 'fast' | 'slow' | null {
+		const skew = this.currentClockSkew()
+		if (skew === null || this.serverClockBehind) return null
+		if (skew < -FAST_CLOCK_MS) return 'fast'
+		return skew > SLOW_CLOCK_MS ? 'slow' : null
+	}
+
+	/** Whether the store can stamp and re-stamp operations by the server's time. */
+	private correctsClock(): boolean {
+		return (
+			this.store.setClockReferenceOffset !== undefined &&
+			this.store.rebaseUnsyncedOperations !== undefined
+		)
 	}
 
 	/**
@@ -1886,6 +2106,7 @@ export class SyncEngine {
 		if (this.schemaBlocked) return
 		this.encryptionLocked = false
 		this.authRejected = false
+		this.refusedCredentialRefreshed = false
 		this.suspensionReason = null
 		if (this.state === 'disconnected' || this.state === 'error') {
 			this.reconnecting = false
@@ -2017,17 +2238,25 @@ export class SyncEngine {
 	 */
 	async reconnect(): Promise<void> {
 		if (this.schemaBlocked) return
-		if (this.reconnectPromise) return this.reconnectPromise
+		if (this.reconnectPromise) {
+			if (this.stopRequests === this.reconnectStops) return this.reconnectPromise
+			// stop() cancelled that reconnect: see start().
+			return this.afterCancelled(this.reconnectPromise, () => this.reconnect())
+		}
 
 		this.reconnecting = false
 		this.reconnectPromise = this.reconnectInternal().finally(() => {
 			this.reconnectPromise = null
+			this.notifySettled()
 		})
 		return this.reconnectPromise
 	}
 
 	private async reconnectInternal(): Promise<void> {
-		await this.stop()
+		const stopped = this.stop()
+		this.reconnectStops = this.stopRequests
+		await stopped
+		if (this.stopRequests !== this.reconnectStops) return
 		await this.start()
 	}
 
@@ -2586,6 +2815,7 @@ export class SyncEngine {
 	private connectionGeneration = 0
 
 	private enqueueMessage(message: SyncMessage): void {
+		if (message.type === 'handshake-response') this.clearHandshakeTimer()
 		// The server sends a credential-ending error and closes the socket right away.
 		// The close is handled synchronously (and may start a reconnect) before this
 		// queued message is processed, so record the need to refresh now (AUTH-11).
@@ -2815,18 +3045,27 @@ export class SyncEngine {
 	 * Negative skew = this device's clock is fast (dangerous for LWW and rejected
 	 * by server ingest beyond 60s). Positive skew = slow (accepted but surfaced).
 	 * Zero developer work required: the result flows into sync status and events.
+	 *
+	 * A fast clock is corrected, not waited out: the store stamps new operations by the
+	 * server's time and the queued ones are re-stamped before they upload, so nothing leaves
+	 * this device stamped in the future and nothing waits for a person to set the clock. Only
+	 * a store that can do neither pauses sync, until a later handshake measures a right clock.
 	 */
-	private evaluateClockSkew(serverTime: number): KoraEvent & { type: 'sync:clock-skew' } {
-		const skewMs = serverTime - Date.now()
+	private evaluateClockSkew(
+		serverTime: number,
+		receivedAt: ClockReading,
+	): KoraEvent & { type: 'sync:clock-skew' } {
+		const skewMs = this.measureClockSkew(serverTime, receivedAt)
 		this.clockSkewMs = skewMs
-		// The replica's clock validates the staged stream: it needs the offset the live clock gets.
-		this.staging?.replica.setClockReferenceOffset?.(skewMs)
-		const FAST_BLOCK_MS = 60_000
-		const SLOW_WARN_MS = 10 * 60_000
-		let severity: 'info' | 'slow-warning' | 'fast-blocked' = 'info'
-		if (skewMs < -FAST_BLOCK_MS) {
-			severity = 'fast-blocked'
-		} else if (skewMs > SLOW_WARN_MS) {
+		if (!this.serverClockBehind) {
+			this.store.setClockReferenceOffset?.(skewMs)
+			// The replica's clock validates the staged stream: it needs the live clock's offset.
+			this.staging?.replica.setClockReferenceOffset?.(skewMs)
+		}
+		let severity: 'info' | 'slow-warning' | 'fast-corrected' | 'fast-blocked' = 'info'
+		if (skewMs < -FAST_CLOCK_MS) {
+			severity = this.correctsClock() && !this.serverClockBehind ? 'fast-corrected' : 'fast-blocked'
+		} else if (skewMs > SLOW_CLOCK_MS) {
 			severity = 'slow-warning'
 		}
 		// Returned, not emitted: the caller announces it once the engine is in the state it
@@ -2850,11 +3089,44 @@ export class SyncEngine {
 		return event
 	}
 
+	/**
+	 * The server holds operations its clock would refuse today, so that clock stepped back
+	 * since. Following it would stamp this device's work before the values it replaces, and
+	 * last-write-wins would drop it: sync waits until the server's clock is right instead.
+	 */
+	private async isServerClockBehind(serverTime: number, held: VersionVector): Promise<boolean> {
+		const limit = serverTime + SERVER_FUTURE_TOLERANCE_MS
+		// Nothing in the database is stamped later than its clock stands.
+		if ((this.store.getClockWallTime?.() ?? 0) <= limit) return false
+		return (await this.store.serverHoldsStampAfter?.(held, limit)) ?? false
+	}
+
+	/**
+	 * serverTime - localTime, without counting the network's delay as skew: the server read
+	 * its clock some time between this device sending the handshake and receiving the answer.
+	 * A clock that agrees with some moment in between is right (0); outside it, the distance
+	 * to the nearer end is how wrong it certainly is.
+	 */
+	private measureClockSkew(serverTime: number, received: ClockReading): number {
+		const sent = this.handshakeSentAt ?? received
+		// By the monotonic clock where there is one: the wall clock may have been set in
+		// between, and its distance would then be taken for the network's delay.
+		const delay =
+			sent.monotonic !== null && received.monotonic !== null
+				? received.monotonic - sent.monotonic
+				: received.wall - sent.wall
+		const sentAt = received.wall - Math.max(0, delay)
+		if (serverTime < sentAt) return Math.round(serverTime - sentAt)
+		if (serverTime > received.wall) return serverTime - received.wall
+		return 0
+	}
+
 	private async handleHandshakeResponse(msg: HandshakeResponseMessage): Promise<void> {
 		// The session this response belongs to: a stop (and a new start) while it is
 		// processed ends it, and nothing of it may run after that.
 		const responseEpoch = this.sessionEpoch
 		if (this.state !== 'handshaking') return
+		const receivedAt = readClocks()
 
 		this.blobStorageEnabled = msg.blobStorageEnabled === true
 		this.blobPossessionProof = msg.blobPossessionProof === true
@@ -2864,7 +3136,12 @@ export class SyncEngine {
 		this.clearDeviceStatusTimer()
 
 		if (typeof msg.serverTime === 'number') {
-			const skew = this.evaluateClockSkew(msg.serverTime)
+			this.serverClockBehind = await this.isServerClockBehind(
+				msg.serverTime,
+				wireToVersionVector(msg.versionVector),
+			)
+			if (!this.stillHandshaking(responseEpoch)) return
+			const skew = this.evaluateClockSkew(msg.serverTime, receivedAt)
 			if (this.clockBlocked) {
 				this.metricsCollector.updateStatus('error')
 				this.transitionTo('error')
@@ -2873,10 +3150,32 @@ export class SyncEngine {
 				return
 			}
 			this.emitter?.emit(skew)
+			const held = (await this.getQuarantinedOperations()).some(
+				(entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT,
+			)
+			if (!this.stillHandshaking(responseEpoch)) return
+			if (held) {
+				// They were judged by an earlier measurement, which a clock set since made wrong.
+				await this.replayQuarantine()
+				if (!this.stillHandshaking(responseEpoch)) return
+				const still = await this.getQuarantinedOperations()
+				if (!this.stillHandshaking(responseEpoch)) return
+				if (still.some((entry) => entry.code === QUARANTINE_CODES.REMOTE_CLOCK_DRIFT)) {
+					// Measured a moment ago: doing it again at once would tell nothing new.
+					this.remeasures = Math.max(this.remeasures, 1)
+					this.remeasureClock()
+				} else {
+					this.remeasures = 0
+				}
+			} else {
+				this.remeasures = 0
+			}
 		}
 
 		if (msg.accepted) {
 			this.credentialRefreshRequired = false
+			this.refusedCredentialRefreshed = false
+			this.refusedToken = undefined
 			// W7: server node ids authoritative for merge('server-authoritative') fields.
 			// Read structurally: the protocol field lands with protocol v2.
 			const authoritative = (msg as { authoritativeNodeIds?: unknown }).authoritativeNodeIds
@@ -3690,37 +3989,54 @@ export class SyncEngine {
 		// Optional store capability — hand-rolled SyncStore implementations
 		// without it silently keep the old (blocked-until-time-catches-up) behavior.
 		const rebase = this.store.rebaseUnsyncedOperations?.bind(this.store)
-		if (!rebase) return
+		if (!rebase || this.serverClockBehind) return
 
-		// Only operations that never reached the wire may be re-stamped (W3 step 4): a
-		// sent one may already be stored on the server with its ack lost, and re-stamping
-		// it would upload the same change twice under two ids.
+		// Mirror the server's ingest tolerance: ops within +60s of server time
+		// would be accepted as-is, so rewriting them would churn ids for nothing.
+		const limit = serverTime + SERVER_FUTURE_TOLERANCE_MS
+
+		// An operation that reached the wire may already be stored on the server with its ack
+		// lost, and re-stamping it would upload the same change twice under two ids (W3 step
+		// 4), unless it is stamped beyond what the server accepts even now: then it was refused.
 		const queued = this.outboundQueue
 			.getAll()
-			.filter((op) => op.nodeId === this.currentNodeId() && !this.outboundQueue.wasSent(op.id))
-		if (queued.length === 0) return
+			.filter(
+				(op) =>
+					op.nodeId === this.currentNodeId() &&
+					(!this.outboundQueue.wasSent(op.id) || op.timestamp.wallTime > limit),
+			)
 
-		let maxQueuedWallTime = Number.NEGATIVE_INFINITY
+		// The clock itself counts too: one that ran ahead before a restart, or while another
+		// session's operations were re-stamped, would stamp the next write in the future.
+		let maxQueuedWallTime = this.store.getClockWallTime?.() ?? Number.NEGATIVE_INFINITY
 		for (const op of queued) {
 			if (op.timestamp.wallTime > maxQueuedWallTime) {
 				maxQueuedWallTime = op.timestamp.wallTime
 			}
 		}
 
-		// Mirror the server's ingest tolerance: ops within +60s of server time
-		// would be accepted as-is, so rewriting them would churn ids for nothing.
-		const SERVER_FUTURE_TOLERANCE_MS = 60_000
-		if (maxQueuedWallTime <= serverTime + SERVER_FUTURE_TOLERANCE_MS) return
+		if (maxQueuedWallTime <= limit) return
 
 		try {
 			const result = await rebase(
 				queued.map((op) => op.id),
 				serverTime,
 			)
+			if (result.rebasedCount === 0) return
+			// The store re-stamps every future operation of its node, also those this queue has
+			// not read from the log yet: only what was queued is queued again.
+			const byNewId = new Map(result.operations.map((op) => [op.id, op]))
+			const replacements = new Map<string, Operation>()
+			for (const [oldId, newId] of Object.entries(result.idMapping)) {
+				const op = byNewId.get(newId)
+				if (op) replacements.set(oldId, op)
+			}
+			this.rebasedOperations = replacements
 			await this.withOwnTracking(async () => {
+				const stale = this.outboundQueue.getAll().filter((op) => replacements.has(op.id))
 				await this.outboundQueue.replace(
-					queued.map((op) => op.id),
-					result.operations,
+					stale.map((op) => op.id),
+					stale.flatMap((op) => replacements.get(op.id) ?? []),
 				)
 				// The rewritten ops keep their sequence numbers but get new ids.
 				for (const [oldId, newId] of Object.entries(result.idMapping)) {
@@ -5237,8 +5553,9 @@ export class SyncEngine {
 		// A far-future timestamp is never applied: adopting it would make every later
 		// local edit lose to it until real time caught up (SYNC-7). The HLC also refuses
 		// it once warm; this check covers a cold clock and does not depend on the store.
-		const reference = Date.now() + (this.clockSkewMs ?? 0)
+		const reference = Date.now() + (this.currentClockSkew() ?? 0)
 		if (op.timestamp.wallTime > reference + MAX_REMOTE_FUTURE_MS) {
+			this.remeasureClock()
 			return quarantine(
 				op,
 				QUARANTINE_CODES.REMOTE_CLOCK_DRIFT,
@@ -5965,7 +6282,7 @@ export class SyncEngine {
 		if (!(await verifyInboundOperation(op, { encrypted: stored.encrypted !== undefined })).ok) {
 			return false
 		}
-		const reference = Date.now() + (this.clockSkewMs ?? 0)
+		const reference = Date.now() + (this.currentClockSkew() ?? 0)
 		if (op.timestamp.wallTime > reference + MAX_REMOTE_FUTURE_MS) return false
 		op = await canonicalizeProvenLegacyClear(op)
 		const targetSchemaVersion = this.config.schemaVersion ?? DEFAULT_SCHEMA_VERSION
@@ -6068,6 +6385,7 @@ export class SyncEngine {
 			const now = Date.now()
 			this.lastSyncedAt = now
 			this.lastSuccessfulPush = now
+			this.timestampRefusals = 0
 		}
 		await this.withOwnTracking(async () => {
 			for (const op of acknowledged) this.markOwnResolved(op)
@@ -6127,7 +6445,7 @@ export class SyncEngine {
 		if (msg.code === 'INVALID_TIMESTAMP') {
 			// The server refused the batch at its first future-stamped operation and stored
 			// none of the future-stamped ones, so a clock rebase may re-stamp them.
-			const limit = Date.now() + (this.clockSkewMs ?? 0) + 60_000
+			const limit = Date.now() + (this.currentClockSkew() ?? 0) + SERVER_FUTURE_TOLERANCE_MS
 			const refused = this.outboundQueue
 				.getInFlight()
 				.filter((op) => op.timestamp.wallTime > limit)
@@ -6177,31 +6495,43 @@ export class SyncEngine {
 				this.nodeRotation = null
 			})
 		}
-		if (msg.code === 'AUTH_FAILED' || msg.code === 'DEVICE_REVOKED') {
+		if (
+			msg.code === 'AUTH_FAILED' &&
+			this.config.authState !== undefined &&
+			this.config.auth !== undefined &&
+			!this.refusedCredentialRefreshed
+		) {
+			// A device whose clock is slow presents a token that expired without it noticing.
+			// The auth client's refresh is judged by the server: ask it once before sync waits
+			// for a person to sign in. A session that really ended is refused there and signs
+			// out; a new token refused as well suspends sync below.
+			this.refusedCredentialRefreshed = true
+			this.refusedToken = this.presentedToken
+			this.credentialRefreshRequired = true
+			void this.dropStaging('the server rejected the credentials')
+		} else if (msg.code === 'AUTH_FAILED' || msg.code === 'DEVICE_REVOKED') {
 			// A replica staged for a session the server no longer accepts is never merged.
 			void this.dropStaging('the server rejected the credentials')
-			this.authRejected = true
-			this.suspensionReason = msg.code === 'DEVICE_REVOKED' ? 'device-revoked' : 'auth-rejected'
-			this.emitter?.emit({ type: 'sync:auth-failed', reason: msg.message })
-			this.emitter?.emit({ type: 'sync:suspended', reason: this.suspensionReason })
+			this.suspendForAuth(
+				msg.code === 'DEVICE_REVOKED' ? 'device-revoked' : 'auth-rejected',
+				msg.message,
+			)
 		}
 		if (msg.code === 'INVALID_TIMESTAMP') {
-			// The server refused an operation stamped too far in the future: this
-			// device's clock is (or was) fast. Block sync so the queue is preserved
-			// and the app can tell the user to fix the clock.
-			this.clockBlocked = true
-			this.emitter?.emit({
-				type: 'sync:clock-skew',
-				skewMs: this.clockSkewMs ?? Number.NaN,
-				severity: 'fast-blocked',
-				source: 'server-reject',
-			})
-			if (live) {
-				this.emitter?.emit({ type: 'sync:disconnected', reason: msg.message })
+			// The server refused an operation stamped too far in the future: this device's clock
+			// ran ahead since the handshake measured it. End the session like any other failure:
+			// the next handshake measures the clock again and re-stamps what was refused. Refused
+			// again, or with a store that cannot re-stamp, the app is told to have the clock set.
+			this.timestampRefusals++
+			if (this.timestampRefusals > 1 || !this.correctsClock()) {
+				this.clockBlocked = true
+				this.emitter?.emit({
+					type: 'sync:clock-skew',
+					skewMs: this.currentClockSkew() ?? Number.NaN,
+					severity: 'fast-blocked',
+					source: 'server-reject',
+				})
 			}
-			// Stay in 'error' (clock-error status) until the server closes the session or
-			// the app clears the block; the block, not the socket, is what stops sync.
-			return
 		}
 		if (live) {
 			this.emitter?.emit({ type: 'sync:disconnected', reason: msg.message })
@@ -6209,6 +6539,14 @@ export class SyncEngine {
 			// The engine ended this session: release the socket too (SYNC-5).
 			void this.closeTransportQuietly()
 		}
+	}
+
+	/** Pause sync until the credentials change: the server does not accept these. */
+	private suspendForAuth(reason: 'auth-rejected' | 'device-revoked', message: string): void {
+		this.authRejected = true
+		this.suspensionReason = reason
+		this.emitter?.emit({ type: 'sync:auth-failed', reason: message })
+		this.emitter?.emit({ type: 'sync:suspended', reason })
 	}
 
 	/**
@@ -6632,9 +6970,12 @@ export class SyncEngine {
 		this.clearAdoptionRetryTimer()
 		if (this.destroyed || this.state !== 'streaming') return
 		if (this.currentNodeId() !== this.store.getNodeId()) return
+		const now = Date.now()
 		let earliest = Number.POSITIVE_INFINITY
 		for (const deferred of this.deferredAdoptions) {
-			if (deferred.reason === 'parked') earliest = Math.min(earliest, deferred.untilMs)
+			if (deferred.reason !== 'parked') continue
+			// Parked in the future: the clock was set back since (see loadSchedule).
+			earliest = Math.min(earliest, deferred.parkedAtMs > now ? now : deferred.untilMs)
 		}
 		if (!Number.isFinite(earliest)) return
 		const epoch = this.sessionEpoch
@@ -6643,7 +6984,7 @@ export class SyncEngine {
 				this.adoptionRetryTimer = null
 				void this.onAdoptionRetryTimer(epoch)
 			},
-			Math.max(0, earliest - Date.now()),
+			Math.max(0, earliest - now),
 		)
 	}
 
@@ -7234,7 +7575,16 @@ export class SyncEngine {
 			}
 		}
 		this.scheduleHasParked = Object.keys(schedule.parked).length > 0
-		return { progress: schedule.progress, parked: { ...schedule.parked } }
+		const now = Date.now()
+		// Parked in the future: the clock was set back since, and nobody can tell how long ago
+		// that was. One early retry is better than waiting for the clock to catch up.
+		const parked = Object.fromEntries(
+			Object.entries(schedule.parked).map(([nodeId, entry]) => [
+				nodeId,
+				entry.parkedAtMs > now ? { ...entry, untilMs: now } : entry,
+			]),
+		)
+		return { progress: schedule.progress, parked }
 	}
 
 	private async saveSchedule(schedule: AdoptionScheduleInfo): Promise<void> {
@@ -7817,8 +8167,8 @@ export class SyncEngine {
 		// A full resync downloads the whole dataset again: at most one per interval
 		// (RT-44, a clone this store cannot move away from keeps colliding). A later
 		// one is deferred to the first session start after the interval.
-		if (Date.now() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS) {
-			this.lastFullResyncAt = Date.now()
+		if (monotonicNow() - this.lastFullResyncAt >= FULL_RESYNC_MIN_INTERVAL_MS) {
+			this.lastFullResyncAt = monotonicNow()
 			await this.resetDeliveryForFullResync()
 			this.ownRecoveryPending = true
 		} else {
@@ -7949,6 +8299,7 @@ export class SyncEngine {
 			deferred.reason === 'causal'
 				? progressed
 				: now >= deferred.untilMs ||
+					now < deferred.parkedAtMs ||
 					(progressed &&
 						schedule.progress > deferred.progressMark &&
 						now - deferred.parkedAtMs >= ADOPTION_YIELD_MIN_MS),
@@ -8041,6 +8392,7 @@ export class SyncEngine {
 	private handleTransportClose(reason: string): void {
 		this.rejectKeyRequests(reason)
 		this.rejectHistoryReplies(reason)
+		this.clearHandshakeTimer()
 		this.dropPendingProbe()
 		this.clearOutboundRetryTimer()
 		this.awarenessManager.stopCleanupTimer()
@@ -8244,7 +8596,9 @@ export class SyncEngine {
 				return
 			}
 			if (this.state === 'streaming' || this.state === 'syncing' || this.state === 'handshaking') {
-				void this.reconnectForQuerySubsets()
+				void this.reconnectForQuerySubsets().catch(() => {
+					// The app's retry policy sees the failed attempt (onAttemptSettled).
+				})
 			}
 		}, 500)
 	}

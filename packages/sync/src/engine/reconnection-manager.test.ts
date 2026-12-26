@@ -223,4 +223,39 @@ describe('ReconnectionManager', () => {
 			vi.useRealTimers()
 		})
 	})
+
+	describe('stopping while an attempt runs', () => {
+		beforeEach(() => {
+			vi.useFakeTimers()
+		})
+		afterEach(() => {
+			vi.useRealTimers()
+		})
+
+		test('a stopped run no longer takes a retry request, so a new run starts', async () => {
+			const manager = new ReconnectionManager({ initialDelay: 100, jitter: 0 })
+			let finishOld: (ok: boolean) => void = () => {}
+			const old = manager.start(
+				() =>
+					new Promise<boolean>((resolve) => {
+						finishOld = resolve
+					}),
+			)
+			await vi.advanceTimersByTimeAsync(100)
+			manager.stop()
+
+			// Taken by the dying run, the request would be lost and nothing would retry.
+			expect(manager.requestRetry()).toBe(false)
+			manager.reset()
+			const attempt = vi.fn(async () => true)
+			const next = manager.start(attempt)
+			finishOld(false)
+			expect(await old).toBe(false)
+			expect(manager.isRunning()).toBe(true)
+			await vi.advanceTimersByTimeAsync(100)
+			expect(await next).toBe(true)
+			expect(attempt).toHaveBeenCalledTimes(1)
+			expect(manager.isRunning()).toBe(false)
+		})
+	})
 })

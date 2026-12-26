@@ -98,11 +98,15 @@ export function App() {
 				</div>
 			</div>
 
-			{status.status === 'clock-error' && (
+			{status.clockWarning && (
 				<div className="clock-error-banner">
-					<strong>This device's clock looks wrong.</strong> Your changes are safe on this device,
-					but they can't sync until the clock is corrected. Open Settings, find Date &amp; Time, and
-					turn on "Set automatically".
+					<strong>
+						This device's clock looks wrong (about{' '}
+						{Math.round(Math.abs(status.clockSkewMs ?? 0) / 60000)} min{' '}
+						{status.clockWarning === 'slow' ? 'behind' : 'ahead'}).
+					</strong>{' '}
+					Your changes are saved. Open Settings, find Date &amp; Time, and turn on "Set
+					automatically".
 				</div>
 			)}
 

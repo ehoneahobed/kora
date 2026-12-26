@@ -53,7 +53,7 @@ off()
 | `sync:suspended` | `reason` (`auth-loading`, `auth-required`, `auth-rejected`, `device-revoked`, `encryption-locked`, ...) | sync is paused on purpose | yes |
 | `sync:auth-failed` | `reason` | the server refused the credentials | yes |
 | `sync:schema-mismatch` | `clientSchemaVersion`, `serverSchemaVersion`, `supportedMin`, `supportedMax`, `reason` | the server does not accept this schema version | yes |
-| `sync:clock-skew` | `skewMs`, `severity` (`info`, `slow-warning`, `fast-blocked`), `source` | clock skew measured at the handshake or reported by the server | yes |
+| `sync:clock-skew` | `skewMs`, `severity` (`info`, `slow-warning`, `fast-corrected`, `fast-blocked`), `source` | clock skew measured at the handshake or reported by the server | yes |
 | `sync:clock-rebase` | `rebasedCount`, `maxSkewMs` | unsynced future-dated operations were re-stamped | yes |
 | `sync:history-rebase` | `phase` (`started`, `postponed`, `completed`), `epoch`, `previousEpoch?`, `resupplied?`, `postponed?`, `refused?`, `unrecovered?`, `unrecoveredCount?`, `compactedNodeIds?` | the server's history was replaced: this device resyncs and sends back the operations it lost | yes |
 | `sync:node-id-rotated` | `previousNodeId`, `nodeId`, `reenqueuedCount`, `heldCount?` | the server refused this device's node id; writes moved to a new node | yes |

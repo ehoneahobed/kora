@@ -52,6 +52,7 @@ export function createSyncControl(options: CreateSyncControlOptions): SyncContro
 			const engine = state.syncEngine
 			if (engine) {
 				state.intentionalDisconnect = false
+				state.syncWanted = true
 				state.reconnectionManager?.stop()
 				state.reconnectionManager?.reset()
 				await trackSyncAttempt(state, () => engine.start())
@@ -73,6 +74,7 @@ export function createSyncControl(options: CreateSyncControlOptions): SyncContro
 			const engine = state.syncEngine
 			if (engine) {
 				state.intentionalDisconnect = false
+				state.syncWanted = true
 				state.reconnectionManager?.stop()
 				state.reconnectionManager?.reset()
 				await trackSyncAttempt(state, () => engine.reconnect())
@@ -155,6 +157,9 @@ export function createSyncControl(options: CreateSyncControlOptions): SyncContro
 			refuseIfSuperseded()
 			const engine = state.syncEngine
 			if (engine) {
+				// Asking to retry is asking to be connected, also after a disconnect().
+				if (!engine.isSchemaBlocked()) state.intentionalDisconnect = false
+				state.syncWanted = true
 				await trackSyncAttempt(state, () => engine.retryNow())
 			}
 		},

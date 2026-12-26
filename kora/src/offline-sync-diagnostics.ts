@@ -18,6 +18,7 @@ export function offlineSyncDiagnostics(config: KoraConfig): SyncDiagnostics {
 			lastSuccessfulPull: null,
 			conflicts: 0,
 			clockSkewMs: null,
+			clockWarning: null,
 			inFlightUploadOperations: 0,
 			hasInFlightDeliveryBatch: false,
 			activeViewId: '',

@@ -303,8 +303,12 @@ class HybridLogicalClock {
 |--------|-------------|
 | `now(): HLCTimestamp` | A timestamp strictly greater than every earlier one from this clock. Never throws: when the physical clock moves backwards, the wall time freezes and the logical counter advances; drift over 60 s calls `onDriftWarning`, over 5 minutes `onDriftError`. |
 | `receive(remote): HLCTimestamp` | Merges a remote timestamp. Throws `InvalidTimestampError` (`INVALID_TIMESTAMP_FIELDS`) for non-integer or negative fields or `logical > MAX_LOGICAL`, and `RemoteClockDriftError` (`REMOTE_CLOCK_DRIFT`) for a timestamp more than 5 minutes ahead of reference-corrected time, before changing any state. |
-| `setReferenceOffset(ms)` | Records the server-minus-local offset learned at the handshake, so drift and remote validation use corrected time. |
+| `setReferenceOffset(ms)` | Records the server-minus-local offset learned at the handshake, so drift and remote validation use corrected time, and `now()` stamps by it when the device runs ahead (never when it runs behind). |
+| `getReferenceOffset(): number \| null` | That offset, corrected when the device's clock was set back since. |
 | `advanceTo(ts)` | Moves the clock forward to at least `ts` (never backwards). |
+| `restore(ts)` | Like `advanceTo`, for the newest timestamp a store holds when it opens. Does not count as observed time. |
+| `resetTo(ts)` | Sets the clock to `ts`, also backwards. Only for a store that has just re-stamped every operation beyond it. |
+| `currentWallTime(): number` | The wall time the clock stands at. |
 | `hasObservedTime(): boolean` | `true` once the clock has issued or received a timestamp. |
 | `static compare(a, b)` | Total order: `wallTime`, then `logical`, then `nodeId`. |
 | `static serialize(ts)` / `static deserialize(s)` | Lexicographically sortable string form. |
@@ -322,8 +326,9 @@ const merged = clock.receive(remote)
 HybridLogicalClock.compare(merged, remote) // > 0
 ```
 
-The sync engine measures clock skew at every handshake: a device whose clock is far ahead is told
-so (`sync:clock-skew`) and its unsynced writes are re-stamped (`sync:clock-rebase`). See
+The sync engine measures clock skew at every handshake: a device whose clock is wrong is told
+so (`sync:clock-skew`, `status.clockWarning`), and unsynced writes stamped in the future are
+re-stamped (`sync:clock-rebase`). See
 [Clock integrity](/guide/clock-integrity).
 
 ---

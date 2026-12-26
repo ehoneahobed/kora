@@ -1,4 +1,5 @@
 import type { TimeSource } from '@korajs/core'
+import { monotonicNow } from '@korajs/core/internal'
 
 /**
  * A single bandwidth measurement sample: bytes transferred over a known duration.
@@ -27,7 +28,7 @@ export class BandwidthEstimator {
 	 */
 	constructor(maxSamples = 20, timeSource?: TimeSource) {
 		this.maxSamples = maxSamples
-		this.timeSource = timeSource ?? { now: () => Date.now() }
+		this.timeSource = timeSource ?? { now: monotonicNow }
 	}
 
 	/**

@@ -1,5 +1,6 @@
 import type {
 	CausalTracker,
+	HLCTimestamp,
 	HybridLogicalClock,
 	Operation,
 	SchemaDefinition,
@@ -8,6 +9,7 @@ import type {
 import { KoraError } from '@korajs/core'
 import type { RecordFolder } from '../fold/record-folder'
 import type { RelationEnforcer } from '../relations/relation-enforcer'
+import { CLOCK_MARK_SUBQUERY, parseStamp, raiseClockMark } from '../store/clock-floor'
 import { WriteBehindTransaction } from '../transaction/write-behind'
 import type { Transaction } from '../types'
 
@@ -28,6 +30,12 @@ export type LocalDeleteHook = (operation: Operation, tx: Transaction) => Promise
 export interface WriteEnv {
 	readonly schema: SchemaDefinition
 	readonly clock: HybridLogicalClock
+	/**
+	 * `clock` runs right after another operation instead of with this device's time (the side
+	 * effects of a remote delete): its stamps must equal the ones every other replica gives
+	 * the same writes, so nothing this device has seen may move it.
+	 */
+	readonly clockFollowsParent?: boolean
 	readonly nodeId: string
 	readonly relationEnforcer: RelationEnforcer | null
 	readonly secretKeyProvider?: SecretKeyProvider
@@ -134,6 +142,8 @@ export class CausalScope {
 export class SequenceBlock {
 	private last: number | null = null
 	private persisted = 0
+	private mark: HLCTimestamp | null = null
+	private newest: HLCTimestamp | null = null
 
 	constructor(
 		private readonly tx: Transaction,
@@ -143,10 +153,10 @@ export class SequenceBlock {
 	/** The next number of the block. */
 	async take(): Promise<number> {
 		if (this.last === null) {
-			const rows = await this.tx.query<{ sequence_number: number }>(
+			const rows = await this.tx.query<{ sequence_number: number; clock_mark: string | null }>(
 				`INSERT INTO _kora_version_vector (node_id, sequence_number) VALUES (?, 1)
      ON CONFLICT(node_id) DO UPDATE SET sequence_number = sequence_number + 1
-     RETURNING sequence_number`,
+     RETURNING sequence_number, ${CLOCK_MARK_SUBQUERY} AS clock_mark`,
 				[this.nodeId],
 			)
 			const first = rows[0]?.sequence_number
@@ -159,14 +169,36 @@ export class SequenceBlock {
 			}
 			this.last = first
 			this.persisted = first
+			this.mark = parseStamp(rows[0]?.clock_mark)
 			return first
 		}
 		this.last += 1
 		return this.last
 	}
 
-	/** Persist the end of the block. Must run inside the transaction, before commit. */
+	/**
+	 * The newest stamp the database had seen when the block was reserved: what another tab
+	 * wrote is in it, so an operation stamped after it sorts after everything the database
+	 * holds. Null before the first {@link take}, or when nothing was ever stamped.
+	 */
+	get clockMark(): HLCTimestamp | null {
+		return this.mark
+	}
+
+	/** Record the stamp of an operation built in this block; {@link close} persists the last. */
+	noteStamp(stamp: HLCTimestamp): void {
+		this.newest = stamp
+	}
+
+	/**
+	 * Persist the end of the block and the clock mark. Must run inside the transaction,
+	 * before commit.
+	 */
 	async close(): Promise<void> {
+		if (this.newest !== null) {
+			await raiseClockMark(this.tx, this.newest)
+			this.newest = null
+		}
 		if (this.last === null || this.last === this.persisted) return
 		await this.tx.execute(
 			'UPDATE _kora_version_vector SET sequence_number = MAX(sequence_number, ?) WHERE node_id = ?',

@@ -537,8 +537,8 @@ export class TestDevice {
 	private async waitForPendingOps(): Promise<void> {
 		if (!this.syncEngine) return
 		const maxWait = 2000
-		const start = Date.now()
-		while (Date.now() - start < maxWait) {
+		const start = performance.now()
+		while (performance.now() - start < maxWait) {
 			const status = this.syncEngine.getStatus()
 			if (status.pendingOperations === 0) return
 			await new Promise<void>((resolve) => setTimeout(resolve, 10))

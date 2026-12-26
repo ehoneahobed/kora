@@ -239,7 +239,7 @@ function SyncIndicator() {
 | `'offline'` | No connection to the sync server. Also a signed-in user whose access token ran out while the server can't be reached (`reason: 'auth-loading'`): sync resumes by itself |
 | `'auth-required'` | Sync waits for someone to sign in |
 | `'encryption-locked'` | Sync waits for `app.encryption.unlock()` (end-to-end encryption) |
-| `'clock-error'` | Device clock is too far ahead of the server to sync safely |
+| `'clock-error'` | The server refuses this device's timestamps and they cannot be corrected; sync checks again by itself. A wrong clock alone does not cause it: see `clockWarning` |
 | `'error'` | Connection failed (will retry automatically) |
 | `'schema-mismatch'` | Client and server schema versions are incompatible |
 

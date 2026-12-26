@@ -1,3 +1,4 @@
+import { monotonicNow } from '@korajs/core/internal'
 import { KoraError } from '@korajs/core/lite'
 import type { HeldNodeInfo } from '@korajs/sync'
 import { bounded, recordKey, targetRecordId, withTimeout } from './pre-ready-support'
@@ -142,7 +143,7 @@ export async function recoverJournal(context: RecoveryContext): Promise<Readonly
 		const foreign = entries.filter((entry) => entry.session !== context.session)
 		if (foreign.length === 0) return
 		const live = await liveSessions(context.locks, context.callTimeoutMs)
-		const started = Date.now()
+		const started = monotonicNow()
 		let stopped = false
 		const expired: JournalEntry[] = []
 		const waiting: JournalEntry[] = []
@@ -175,7 +176,7 @@ export async function recoverJournal(context: RecoveryContext): Promise<Readonly
 				}
 				continue
 			}
-			if (stopped || Date.now() - started > context.budgetMs) {
+			if (stopped || monotonicNow() - started > context.budgetMs) {
 				if (!stopped) {
 					console.warn(
 						'[kora] Recovering the writes a closed tab left took longer than its budget; the rest is applied at the next start.',

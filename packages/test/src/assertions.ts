@@ -97,9 +97,9 @@ export async function expectConvergedEventually(
 
 	const timeoutMs = options?.timeoutMs ?? 5000
 	const intervalMs = options?.intervalMs ?? 25
-	const deadline = Date.now() + timeoutMs
+	const deadline = performance.now() + timeoutMs
 
-	while (Date.now() < deadline) {
+	while (performance.now() < deadline) {
 		const result = await checkConvergence(devices, schema)
 		if (result.converged) {
 			return

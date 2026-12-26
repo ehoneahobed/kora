@@ -1754,6 +1754,42 @@ describe('RT-53: a parked adoption is retried when its backoff runs out', () => 
 		}
 	})
 
+	test.each(['before the start', 'during the session'])(
+		'a clock set back 60 days %s neither prolongs the wait nor spins',
+		async (when) => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true })
+			try {
+				const p = persistence({ nodes: [nodeInfo(NODE), nodeInfo('closed')] })
+				const parkedAtMs = Date.now()
+				await p.state.saveAdoptionSchedule?.({
+					progress: 0,
+					parked: {
+						closed: { progressMark: 0, untilMs: parkedAtMs + 30_000, count: 1, parkedAtMs },
+					},
+				})
+				const setBack = () => vi.setSystemTime(Date.now() - 60 * 86_400_000)
+				if (when === 'before the start') setBack()
+				const { client, server } = createMemoryTransportPair()
+				const srv = scriptedServer(server)
+				const engine = new SyncEngine({
+					transport: client,
+					store: fakeStore([op(1, 'closed')], { claimLocalNode: vi.fn(async () => () => {}) }),
+					syncState: p.state,
+					config: { url: 'ws://t' },
+				})
+				await engine.start()
+				await vi.advanceTimersByTimeAsync(100)
+				if (when === 'during the session') setBack()
+				await vi.advanceTimersByTimeAsync(40_000)
+				await vi.waitFor(() => expect(srv.uploaded).toEqual([op(1, 'closed').id]))
+				expect(srv.handshakes.length).toBeLessThan(5)
+				await engine.stop()
+			} finally {
+				vi.useRealTimers()
+			}
+		},
+	)
+
 	test('no timer when nothing is parked, and none outlives the session', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true })
 		try {
