@@ -361,6 +361,10 @@ export class Device {
 	hears = Number.POSITIVE_INFINITY
 	/** Batches lost on the way, whichever it says. */
 	loses: (message: Extract<SyncMessage, { type: 'operation-batch' }>) => boolean = () => false
+	/** Asked about every message of the server; false: the line died before it, and is cut. */
+	carries: (message: SyncMessage) => boolean = () => true
+	/** Messages of any kind that are lost on the way, on a line that goes on. */
+	drops: (message: SyncMessage) => boolean = () => false
 	/** How long a message takes to reach it, in milliseconds. */
 	delay = 0
 	/** Its engine does not hear of writes (one is being replaced): the next one finds them in the log. */
@@ -417,7 +421,14 @@ export class Device {
 		const { client } = pair
 		let batches = 0
 		const deliver = client._receiveFromServer.bind(client)
+		let dead = false
 		client._receiveFromServer = (message: SyncMessage) => {
+			if (dead || !this.carries(message)) {
+				if (!dead) setImmediate(() => void client.disconnect())
+				dead = true
+				return
+			}
+			if (this.drops(message)) return
 			// Cut after 0: the answer to the handshake arrives, and nothing of what follows it.
 			if (cutAfter === 0 && message.type === 'operation-batch') {
 				void client.disconnect()

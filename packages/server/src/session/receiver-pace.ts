@@ -7,7 +7,7 @@ export const FIRST_LINE_PACE_BYTES = 64 * 1024
 /** Most the size changes at once, either way. */
 const STEP = 4
 /** A batch below this says little about a slow line: it took long for some other reason. */
-const TELLING_BYTES = 4 * 1024
+export const TELLING_BYTES = 4 * 1024
 /** How many times the target a single record may take. The client gives up at 12.5. */
 const HOPELESS = 6
 /** A batch cut off sooner than this share of the target says nothing about the line. */
@@ -67,6 +67,14 @@ export class LinePace {
 		this.judgeLast = judge
 	}
 
+	/**
+	 * The session that began with this `judge` ended, and has reported what it had outstanding. The
+	 * pace outlives it by days, and must not keep it in memory. A newer session's stays.
+	 */
+	end(judge: () => void): void {
+		if (this.judgeLast === judge) this.judgeLast = null
+	}
+
 	/** The client stored `bytes` in `ms`, counted from when the line was free for them. */
 	stored(bytes: number, ms: number): void {
 		if (bytes <= 0) return
@@ -78,6 +86,15 @@ export class LinePace {
 		} else if (bytes >= TELLING_BYTES) {
 			this.target = this.lowered(fits)
 		}
+	}
+
+	/**
+	 * The client stored `bytes` that were sent more than once, `ms` after the first time. Which copy
+	 * it answered is unknown, so this never raises the size. But it was too much for the line, or
+	 * the line is a poor one, and the next batch gets more time before it is sent again.
+	 */
+	storedLate(bytes: number, ms: number): void {
+		if (ms > this.targetMs) this.stored(bytes, ms)
 	}
 
 	/** The line went down `ms` after `bytes` were sent, and before the client had stored them. */

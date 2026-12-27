@@ -224,7 +224,16 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 			const dice = next()
 			if (dice < 0.3) {
 				const cut = next() < 0.75 ? 1 + int(12) : Number.POSITIVE_INFINITY
-				log.push(`${device.name} connects, cut after ${cut}`)
+				// Some lines die just before the device hears that its writes were stored.
+				const unanswered = next() < 0.2
+				device.carries = (message) => {
+					if (!unanswered || message.type !== 'acknowledgment') return true
+					device.carries = () => true
+					return false
+				}
+				log.push(
+					`${device.name} connects, cut after ${cut}${unanswered ? ' or before an answer' : ''}`,
+				)
 				await device.connect(cut)
 			} else if (dice < 0.36) {
 				log.push(`${device.name} disconnects`)

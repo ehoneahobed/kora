@@ -77,6 +77,33 @@ describe('how much a device is sent at a time', () => {
 		expect(paces.of('other').bytes).toBe(FIRST_LINE_PACE_BYTES)
 	})
 
+	test('a session that ended is forgotten, but not the one that replaced it', () => {
+		const pace = new LinePace(MIB)
+		const told: string[] = []
+		const [first, second] = ['first', 'second'].map((name) => () => {
+			told.push(name)
+		}) as [() => void, () => void]
+		pace.begin(first)
+		pace.end(first)
+		pace.begin(second)
+		expect(told).toEqual([])
+		// The first one hears late that its line is gone.
+		pace.end(first)
+		pace.begin(() => {})
+		expect(told).toEqual(['second'])
+	})
+
+	test('a batch sent more than once only ever makes the next one smaller', () => {
+		const pace = new LinePace(MIB)
+		pace.storedLate(FIRST_LINE_PACE_BYTES, 4_000)
+		expect(pace.bytes).toBe(FIRST_LINE_PACE_BYTES)
+		pace.storedLate(FIRST_LINE_PACE_BYTES, 10_000)
+		expect(pace.bytes).toBe(FIRST_LINE_PACE_BYTES / 2)
+		expect(pace.lastBatchMs).toBe(10_000)
+		pace.storedLate(300, 60_000)
+		expect(pace.bytes).toBe(FIRST_LINE_PACE_BYTES / 2)
+	})
+
 	test('with a shorter heartbeat a client gives up sooner, and batches are shorter', () => {
 		expect(linePaceTargetMs(25_000)).toBe(5_000)
 		expect(linePaceTargetMs(0)).toBe(5_000)

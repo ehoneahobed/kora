@@ -244,13 +244,25 @@ one batch is held to the same.
   updated device names its newest own write on the acknowledgment of the narrowing (`ownSequence`):
   the narrowing cannot have met a later one, so nothing goes back for it. A record a device made itself stays only where its user may write but
   not read; one in a group they could read then and have lost since goes (`ownWriteLeavesGrant`).
+  A write may also have been stored in an earlier session, whose line died before the answer. The
+  device then takes it for unsent through any narrowing and sends it again, and the stream has long
+  been past it. So when an upload holds writes that were stored before, the server judges their
+  records and retracts those outside the grant (`retractOwnWrites`). The retraction goes out before
+  the answer, beside the stream, and the answer waits until the device confirmed it (15 s at most).
+  The device keeps the retraction on disk and carries it out once no write of the record is
+  unanswered. So a line that dies again at any point leaves a device that has the retraction or
+  sends the writes once more, and a later write that is really unsent keeps its record until it is
+  judged. This works with released clients.
 - **Batches follow the line.** A client hears nothing until a message is complete, and gives a line up
   after 62.5 s of silence. A page that takes longer would start again for ever. So every page and
   batch is as large as the device stores in about 5 s (`LinePace`): 64 KiB for a device nothing is
   known of, then up to four times more or less each time, between one record and `deliveryBatchBytes`.
   A line that dies under a batch lowers it too. The size is kept per device, across its sessions and
-  in memory. On a slow line two batches may be unacknowledged, not `deliveryMaxUnackedBytes`, so that a
-  loss of access does not queue behind minutes of history.
+  in memory: a few numbers for each of the last 10,000 devices, and nothing of a session that ended.
+  A batch that had to be sent again counts from its first copy, and only ever lowers the size: with a
+  proxy that answers pings itself, that is the only sign of a slow line. On a slow line two batches
+  may be unacknowledged, not `deliveryMaxUnackedBytes`, so that a loss of access does not queue
+  behind minutes of history.
 - **Only what is lost is sent again.** A batch under way on a slow line sits in buffers the server
   cannot see. Before it sends anything again, it asks the transport whether the first copy arrived
   (`whenReceived`; a WebSocket ping, which a client answers by itself and in order). Only from then on
