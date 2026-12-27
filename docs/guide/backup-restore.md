@@ -285,13 +285,36 @@ could not send:
 | `reason` | Why |
 |----------|-----|
 | `server-authored` | The server wrote it (`getKoraContext()`, a derived effect). No device may upload one: run the job again. |
-| `author-only` | Another device wrote it, and the server is not [taking back other devices' writes](#take-back-other-devices-writes). Its author sends it back when it reconnects. |
+| `author-only` | It was written under another node, and the server is not [taking back other devices' writes](#take-back-other-devices-writes). Its author sends it back when it reconnects. If that is this device under an earlier account, see [below](#devices-added-again). |
 | `out-of-scope` | The device may read it but not write it. A device that may write it sends it back. |
 | `encrypted` | Another device's operation under end-to-end encryption. The server can't check it, so only its author can send it back. |
+| `counts-twice` | This device wrote it under an earlier account, and a copy could count twice elsewhere. See [below](#devices-added-again). |
 
 `compactedNodeIds` names devices whose lost operations this device had already compacted out of its
 log: their records are intact here but can't be sent back. Compaction pauses while a recovery is
 under way.
+
+#### Devices added again
+
+A restored server no longer knows accounts and devices that joined after the backup. Such a device
+is added again under a new account, and so under a new node id. What it wrote before stays with the
+earlier account (`status.heldNodes`), also what the server had taken and lost, until the app
+decides whose it is. Work the app gives to the new account goes to the server like this:
+
+- What no server ever took goes as the new account's.
+- What the old server had taken may be on other devices too, under its first id. The server refuses
+  that id from the new account, because after the restore nothing proves whose it was. So the device
+  sends a copy, with the time the change was made. A copy that inserts, deletes or sets a value
+  changes nothing on a device that holds the first.
+- A copy of an increment would count again there, on any version of Kora. The same goes for a change
+  of a `merge('counter')` field, `op.append` and `op.remove` on a list with `merge('lww')`, and a
+  change of a field with your own resolver. These are not sent. The device keeps them, and reports
+  each as `counts-twice`: in `unrecovered` of the `sync:local-node` event with the action
+  `retired-repaired`, and in `app.getSyncEngine()?.getHistoryEpoch()?.report`, which lasts until the
+  next epoch.
+
+To get those back as well, [take back other devices' writes](#take-back-other-devices-writes) in the
+restore, or afterwards with another new epoch: then everything goes back under its first id.
 
 #### Take back other devices' writes
 

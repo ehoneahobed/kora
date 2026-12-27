@@ -6,13 +6,17 @@ import {
 	ACCEPTED_CYCLE_META_KEY,
 	LOCAL_NODES_TABLE,
 	findTerminalRejections,
+	forgetLocalNode,
 	listLocalNodes,
 	loadAcceptedCycle,
 	markLocalNodeAccepted,
 	markLocalNodeRefused,
+	recallForgottenNodes,
 	recordTerminalRejections,
 	registerLocalNode,
+	retireLocalNode,
 	seedTerminalRejectionsOnce,
+	setLocalNodePrincipal,
 } from './local-sync-records'
 import { loadOwnAckedThrough, ownAckedThroughKey, saveOwnAckedThrough } from './sync-durability'
 import { loadNodeToken, nodeTokenKey, saveNodeToken } from './sync-state'
@@ -142,6 +146,30 @@ describe('local node registry (RT-38, RT-40)', () => {
 		)
 		expect(cycle[0]?.value).toBe('2')
 		expect(LOCAL_NODES_TABLE).toBe('_kora_local_nodes')
+	})
+})
+
+describe('nodes that had sent everything', () => {
+	test('are forgotten, and come back with their users when the server lost operations', async () => {
+		const { store, adapter } = await openStore()
+		const own = store.getNodeId()
+		await setLocalNodePrincipal(adapter, 'hers', 'ama', 'fresh')
+		await markLocalNodeAccepted(adapter, 'hers')
+		await retireLocalNode(adapter, 'moved-off', 'kofi', 'database')
+		await registerLocalNode(adapter, 'only-queued', { fromQueue: true })
+		const before = await listLocalNodes(adapter)
+		for (const nodeId of [own, 'hers', 'moved-off', 'only-queued']) {
+			await forgetLocalNode(adapter, nodeId)
+		}
+		expect((await listLocalNodes(adapter)).map((node) => node.nodeId)).toEqual([own])
+
+		// One in use again meanwhile stays as it is.
+		await setLocalNodePrincipal(adapter, 'moved-off', 'ama', 'server')
+		await recallForgottenNodes(adapter)
+		const after = new Map((await listLocalNodes(adapter)).map((node) => [node.nodeId, node]))
+		expect([...after.keys()].sort()).toEqual([own, 'hers', 'moved-off'].sort())
+		expect(after.get('hers')).toEqual(before.find((node) => node.nodeId === 'hers'))
+		expect(after.get('moved-off')).toMatchObject({ principal: 'ama', retired: false })
 	})
 })
 

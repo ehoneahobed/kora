@@ -282,6 +282,10 @@ export class StoreSyncStatePersistence implements SyncStatePersistence {
 	async forgetLocalNode(nodeId: string): Promise<void> {
 		await this.store.forgetLocalNode(nodeId)
 	}
+
+	async recallForgottenNodes(): Promise<void> {
+		await this.store.recallForgottenNodes()
+	}
 }
 
 /** Unreadable is as good as none: the device then rebases once more. */

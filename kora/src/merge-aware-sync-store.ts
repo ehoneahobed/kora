@@ -237,6 +237,11 @@ export class MergeAwareSyncStore implements SyncStore {
 		return this.store.reauthorIntoOwnNode(fromNodeId, ids)
 	}
 
+	/** Delegates to the store: which writes must never be applied twice. */
+	findCountedTwice(operations: readonly Operation[]): Set<string> {
+		return this.store.findCountedTwice(operations)
+	}
+
 	/** Move back to a node id this database used before (RT-38). */
 	clearSignedInUser(): void {
 		this.store.clearSignedInUser()

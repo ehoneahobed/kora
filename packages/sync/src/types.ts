@@ -380,8 +380,10 @@ export interface UnrecoveredOperation {
 	 * `author-only`: another device wrote it, and the server takes it back only from there.
 	 * `out-of-scope`: this device may read it but not write it.
 	 * `encrypted`: another device's sealed operation, whose id the server can't check.
+	 * `counts-twice`: this device wrote it under an earlier node. Only a copy could be sent, and
+	 * a device that holds the first would apply an increment again.
 	 */
-	readonly reason: 'server-authored' | 'author-only' | 'out-of-scope' | 'encrypted'
+	readonly reason: 'server-authored' | 'author-only' | 'out-of-scope' | 'encrypted' | 'counts-twice'
 }
 
 /** What a device sent back after the server's history was replaced. */
@@ -509,7 +511,8 @@ export interface SyncStatePersistence {
 	saveOwnAckedThrough?(nodeId: string, sequence: number): Promise<void>
 	/**
 	 * The highest prefix ever saved for a node id. It stays when the prefix is lowered because
-	 * the server lost operations: other devices may hold them, so they never get another id.
+	 * the server lost operations: other devices may hold them, so one that would count twice
+	 * never gets another id.
 	 */
 	loadOwnSharedThrough?(nodeId: string): Promise<number>
 	/**
@@ -610,6 +613,11 @@ export interface SyncStatePersistence {
 	loadAcceptedCycle?(): Promise<number>
 	/** Forget a non-current local node with nothing left to upload (bounds the registry). */
 	forgetLocalNode?(nodeId: string): Promise<void>
+	/**
+	 * Put the forgotten nodes back in the registry, with their users: the server's history was
+	 * replaced, and what it lost of theirs is on this device.
+	 */
+	recallForgottenNodes?(): Promise<void>
 	/**
 	 * Which adoptions of other local nodes are parked (RT-46), and an upload-progress
 	 * counter. Optional: without it the schedule lives for the engine's lifetime.

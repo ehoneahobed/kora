@@ -50,6 +50,9 @@ export interface HistoryRecoveryPort {
 	send(operations: Operation[]): Promise<ReadonlySet<string>>
 }
 
+/** Why a lost operation was not sent back as it is. */
+type NotSentReason = Exclude<UnrecoveredOperation['reason'], 'counts-twice'>
+
 export interface HistoryRecoveryOutcome {
 	/** Operations sent back that the server now holds. */
 	resupplied: number
@@ -58,7 +61,7 @@ export interface HistoryRecoveryOutcome {
 	/** Operations the server put off (a retriable refusal). Zero when the recovery is complete. */
 	postponed: number
 	/** Operations the server lost that this device holds but can't send back. */
-	unrecovered: UnrecoveredOperation[]
+	unrecovered: Array<UnrecoveredOperation & { readonly reason: NotSentReason }>
 	/**
 	 * By node this database wrote under, the lowest sequence the server lost and did not take
 	 * back here. The ordinary upload of that node takes it from there.
@@ -121,7 +124,7 @@ export async function recoverLostHistory(
 
 async function findLostOperations(port: HistoryRecoveryPort): Promise<{
 	lost: Operation[]
-	notSent: Array<{ op: Operation; reason: UnrecoveredOperation['reason'] }>
+	notSent: Array<{ op: Operation; reason: NotSentReason }>
 }> {
 	const missing: Operation[] = []
 	let waiting: Operation[] = []
@@ -149,7 +152,7 @@ async function findLostOperations(port: HistoryRecoveryPort): Promise<{
 	missing.push(...(await askInChunks(port, waiting)))
 
 	const lost: Operation[] = []
-	const notSent: Array<{ op: Operation; reason: UnrecoveredOperation['reason'] }> = []
+	const notSent: Array<{ op: Operation; reason: NotSentReason }> = []
 	for (const op of missing) {
 		const reason = await whyNotSent(port, op)
 		if (reason === null) lost.push(op)
@@ -162,10 +165,7 @@ function writtenByServer(port: HistoryRecoveryPort, nodeId: string): boolean {
 	return isAuthoritativeNodeId(nodeId, port.authoritativeNodeIds)
 }
 
-async function whyNotSent(
-	port: HistoryRecoveryPort,
-	op: Operation,
-): Promise<UnrecoveredOperation['reason'] | null> {
+async function whyNotSent(port: HistoryRecoveryPort, op: Operation): Promise<NotSentReason | null> {
 	if (writtenByServer(port, op.nodeId)) return 'server-authored'
 	if (!port.acceptsOthers && op.nodeId !== port.sessionNodeId) return 'author-only'
 	if (port.encrypted && op.nodeId !== port.sessionNodeId) return 'encrypted'

@@ -232,14 +232,28 @@ export type KoraEvent =
 			/**
 			 * For `retired-repaired` (a node this database moved off, possibly shared with
 			 * another user's database): the server confirmed it stores `storedCount` of the
-			 * node's `operationCount` operations; the others were re-authored under
-			 * `reauthoredUnder` (see `sync:operations-rewritten`). For `queue-settled` (a node
+			 * node's `operationCount` operations; `reauthoredCount` were re-authored under
+			 * `reauthoredUnder` (see `sync:operations-rewritten`), and `unrecovered` are not
+			 * sent at all. For `queue-settled` (a node
 			 * known only from outbound-queue entries, possibly the user's other device): the
 			 * server stores `storedCount` of the `operationCount` asked about; those are
 			 * settled, the others stay held.
 			 */
 			storedCount?: number
 			reauthoredUnder?: string
+			reauthoredCount?: number
+			/**
+			 * Writes a server acknowledged and then lost (it was put back from an older copy) that
+			 * can't go back under this node: another device may hold them, and would apply a copy
+			 * a second time (`counts-twice`: an increment). They stay on this device.
+			 */
+			unrecovered?: ReadonlyArray<{
+				operationId: string
+				nodeId: string
+				collection: string
+				recordId: string
+				reason: 'counts-twice'
+			}>
 	  }
 	| {
 			type: 'sync:clock-rebase'
