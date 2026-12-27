@@ -69,6 +69,11 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 		/** Between taking the copy and putting it back: what is written now, the server forgets. */
 		let copied = false
 		const lost = new Set<string>()
+		/**
+		 * Records a released device deleted. It shows one again, outside its view, when the server
+		 * refuses the delete because its user lost the group: only an updated client hides it.
+		 */
+		const backAgain = new Set<string>()
 		let rulesChanged = false
 		const text = (): string => `${++made}-${'x'.repeat(int(300))}`
 		const apply = async (
@@ -175,6 +180,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 				} else if (shown) {
 					log.push(`${device.name} deletes ${shown.id}`)
 					gone.push({ collection: 'comments', id: shown.id })
+					if (CLIENT_FROM) backAgain.add(shown.id)
 					await comments.delete(shown.id)
 				} else {
 					const joined = (await world.readable(device.user)).documents ?? []
@@ -381,6 +387,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 						(row) =>
 							!expected.includes(row) &&
 							!forgotten(row) &&
+							!backAgain.has(row.slice(0, row.indexOf(' '))) &&
 							!mine.some((id) => row.startsWith(`${id} `)),
 					)
 					if (missing.length + extra.length > 0) {
@@ -428,7 +435,7 @@ async function runHistory(seed: number, client: ClientPackages): Promise<World> 
 					const held = async (from: Device): Promise<string[]> =>
 						comparable(await from.rows(collection)).filter((row) => {
 							const id = row.slice(0, row.indexOf(' '))
-							return !mine.has(id) && !lost.has(`${collection}/${id}`)
+							return !mine.has(id) && !backAgain.has(id) && !lost.has(`${collection}/${id}`)
 						})
 					const [there, here] = [await held(reference), await held(device)]
 					const differs = there
