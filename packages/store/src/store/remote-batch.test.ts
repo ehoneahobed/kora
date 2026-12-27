@@ -223,6 +223,34 @@ describe('Store.applyRemoteBatch', () => {
 		expect(row?.title).toBe('back')
 	})
 
+	test('hides no record that was just written to and that nobody was told of yet', async () => {
+		await store.applyRemoteOperation(insert('x', 1))
+		// The local write is committed; the answer to its commit is still on the way.
+		const original = adapter.transaction.bind(adapter)
+		let answer = (): void => {}
+		const committed = new Promise<void>((resolve) => {
+			adapter.transaction = async (fn) => {
+				adapter.transaction = original
+				await original(fn)
+				resolve()
+				await new Promise<void>((done) => {
+					answer = done
+				})
+			}
+		})
+		const writing = store.collection('todos').update('x', { title: 'mine' })
+		await committed
+		await expect(
+			store.applyRemoteBatch((batch) => batch.applyScopeRetraction('todos', 'x', 3)),
+		).rejects.toThrow()
+		answer()
+		await writing
+		expect((await store.collection('todos').findById('x'))?.title).toBe('mine')
+		// Once it is known, whoever asks for the hide decides.
+		await store.applyRemoteBatch((batch) => batch.applyScopeRetraction('todos', 'x', 3))
+		expect(await store.collection('todos').findById('x')).toBeNull()
+	})
+
 	describe('a commit whose outcome is unknown (M2)', () => {
 		test('a batch that landed although its commit rejected publishes its effects and resolves', async () => {
 			adapter.ending = 'committed-then-rejected'

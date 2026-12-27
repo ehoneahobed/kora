@@ -57,11 +57,17 @@ const newDevice = (name = 'bob-node'): Device => ({
  * Connect `device` as bob: it stores batches as the released client does (whole, when they start
  * at its watermark), keeps the rules key and acknowledges. `stopAfter`: go silent after storing
  * that many batches, the last one unacknowledged. `stopAt`: go silent at that watermark.
+ * `answerAfter`: what the acknowledgment of a batch waits for.
  */
 function connect(
 	harness: Harness,
 	device: Device,
-	options: { stopAfter?: number; stopAt?: number; handshake?: Partial<SyncMessage> } = {},
+	options: {
+		stopAfter?: number
+		stopAt?: number
+		answerAfter?: (batch: DownloadBatch) => Promise<void> | undefined
+		handshake?: Partial<SyncMessage>
+	} = {},
 ): TestClient {
 	const c = harness.connect()
 	let stored = 0
@@ -80,7 +86,7 @@ function connect(
 			stored += 1
 			if (stored === options.stopAfter) return
 		}
-		queueMicrotask(() =>
+		void Promise.resolve(options.answerAfter?.(m)).then(() =>
 			c.send({
 				type: 'acknowledgment',
 				messageId: `ack-${Math.random()}`,
@@ -113,6 +119,9 @@ const finished = (c: TestClient): Promise<void> =>
 	vi.waitFor(() => expect(batchesOf(c.messages).some((m) => m.isFinal)).toBe(true), {
 		timeout: 10_000,
 	})
+
+/** The server learns that bob's device has a fast line: the first batches to it are small. */
+const lineKnown = (): Promise<void> => finished(connect(harness, newDevice()))
 
 /** The records a device holds after everything it stored; its own membership rows aside. */
 function holds(device: Device): string[] {
@@ -282,6 +291,7 @@ describe('a full download', () => {
 	test('waits for one batch when everything fits: small devices see no difference', async () => {
 		await setup({ deliveryBatchBytes: 1024 * 1024 })
 		await grant('d1')
+		await lineKnown()
 		const bob = newDevice()
 		const c = connect(harness, bob, { stopAfter: 0 })
 		await finished(c)
@@ -388,6 +398,7 @@ describe('a download that is cut off', () => {
 		// there, its watermark says that it never was a member.
 		await setup({ deliveryBatchBytes: 1024 * 1024, batchSize: 5 })
 		await grant('d1')
+		await lineKnown()
 		const bob = newDevice()
 		const first = connect(harness, bob, { stopAfter: 1 })
 		await vi.waitFor(() => expect(bob.stored).toHaveLength(1))
@@ -703,6 +714,75 @@ describe('downloads take turns', () => {
 		await finished(waiting)
 		for (const c of slow) expect(batchesOf(c.messages).some((m) => m.isFinal)).toBe(false)
 	})
+
+	// On a server that is written to all the time there is always more to stream, and a slow device
+	// would lose each turn to it again.
+	for (const when of ['while it had its turn', 'while its turn came'] as const) {
+		test(`a device that lost its turn to the stream (${when}) gets its next page first`, async () => {
+			await setup({ fullDownloads: { maxConcurrent: 1 } })
+			await makeDocument('d2')
+			await grant('d1')
+			const bob = newDevice()
+			await finished(connect(harness, bob))
+			await grant('d2')
+			const clock = controlClock()
+			const change = (recordId: string) =>
+				write([
+					{
+						collection: 'comments',
+						recordId,
+						data: { documentId: 'd1', body: 'new', authorId: 'ann' },
+					},
+				])
+			const carries = (m: DownloadBatch, id: string): boolean =>
+				m.operations.some(({ recordId }) => recordId === id)
+			let answer = (): void => {}
+			const answered = new Promise<void>((resolve) => {
+				answer = resolve
+			})
+			let turnBefore: TestClient | null = null
+			if (when === 'while its turn came') {
+				turnBefore = connect(harness, newDevice('before'), { stopAfter: 2 })
+				await vi.waitFor(() => expect(batchesOf(turnBefore?.messages ?? [])).toHaveLength(2))
+			}
+			let paged = 0
+			const c = connect(harness, bob, {
+				answerAfter: (m) => {
+					if (carries(m, 'd1-slow')) return answered
+					// The change is there before the page is answered, so it comes before the next one.
+					if (turnBefore || !m.operations.some(({ recordId }) => recordId.startsWith('d2'))) return
+					paged += 1
+					return paged === 1 ? change('d1-slow') : undefined
+				},
+			})
+			if (turnBefore) {
+				await vi.waitFor(() => expect(batchesOf(c.messages).length).toBeGreaterThan(0))
+				await change('d1-slow')
+			}
+			await vi.waitFor(() => expect(holds(bob)).toContain('comments/d1-slow'))
+			// One that keeps the turn once it has it.
+			const other = connect(harness, newDevice('other'), { stopAfter: 2 })
+			await vi.waitFor(() => expect(batchesOf(other.messages).length).toBeGreaterThan(0))
+			turnBefore?.client.disconnect()
+			await new Promise((resolve) => setTimeout(resolve, 300))
+			clock.advance(11_000)
+			await vi.waitFor(() => expect(batchesOf(other.messages)).toHaveLength(2), { timeout: 5_000 })
+			const pagesBefore = holds(bob).filter((key) => key.startsWith('comments/d2')).length
+			answer()
+			await change('d1-next')
+			await new Promise((resolve) => setTimeout(resolve, 500))
+			expect(holds(bob)).not.toContain('comments/d1-next')
+			// Its next page is the first thing it gets.
+			other.client.disconnect()
+			await vi.waitFor(() =>
+				expect(holds(bob).filter((key) => key.startsWith('comments/d2')).length).toBeGreaterThan(
+					pagesBefore,
+				),
+			)
+			await finished(c)
+			expect(holds(bob)).toContain('comments/d1-next')
+		})
+	}
 
 	test('a device goes on receiving its other groups while a large new one waits and comes', async () => {
 		await setup({ fullDownloads: { maxConcurrent: 1 } })
