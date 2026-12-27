@@ -306,6 +306,41 @@ describe('OutboundQueue: id release and sent flags (W3)', () => {
 		expect(reloaded.wasSent('op-1')).toBe(false)
 	})
 
+	test('keeps the server history an operation was first sent to, over restarts and refusals', async () => {
+		const storage = new MemoryQueueStorage()
+		const queue = new OutboundQueue(storage)
+		await queue.initialize()
+		await queue.enqueue(makeOp('noted', 1))
+		await queue.enqueue(makeOp('unknown', 2))
+		await queue.enqueue(makeOp('unsent', 3))
+		const send = async (on: OutboundQueue, epoch?: string): Promise<void> => {
+			const batch = on.takeBatch(1)
+			if (!batch) throw new Error('batch')
+			await on.markSent(batch.batchId, epoch)
+			on.returnBatch(batch.batchId)
+		}
+		await send(queue, 'first')
+		// Sent again to a server put back since, which refuses it: the first may still have had it.
+		await send(queue, 'second')
+		queue.clearSent(['noted'])
+		await send(queue, 'second')
+		const first = queue.takeBatch(1)
+		await send(queue)
+		if (first) queue.returnBatch(first.batchId)
+
+		const reloaded = new OutboundQueue(storage)
+		await reloaded.initialize()
+		for (const each of [queue, reloaded]) {
+			expect(each.wasSentBefore('noted', 'first')).toBe(false)
+			expect(each.wasSentBefore('noted', 'second')).toBe(true)
+			expect(each.wasSentBefore('unknown', 'first')).toBe(true)
+			expect(each.wasSentBefore('unsent', 'first')).toBe(false)
+		}
+		await reloaded.replace(['noted'], [])
+		await reloaded.enqueue(makeOp('noted', 1))
+		expect(reloaded.wasSentBefore('noted', 'second')).toBe(false)
+	})
+
 	test('rejectRecord (scope retraction) never takes an operation already on the wire', async () => {
 		const queue = new OutboundQueue(new MemoryQueueStorage())
 		await queue.initialize()

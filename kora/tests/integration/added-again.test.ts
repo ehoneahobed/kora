@@ -85,6 +85,24 @@ afterEach(async () => {
 	rmSync(dir, { recursive: true, force: true })
 })
 
+/** Another account signs in, hence another node. */
+async function become(on: ClockDevice, person: Person, name: string): Promise<void> {
+	const node = (): string => on.run((app) => app.getStore().getNodeId())
+	const before = node()
+	on.run(() => person.become(name))
+	await eventually(() => expect(node()).not.toBe(before))
+}
+
+/** The device is added again under another account, which gets the work of the first. */
+async function addAgain(on: ClockDevice, person: Person): Promise<void> {
+	await become(on, person, `${on.name}-again`)
+	on.online(true)
+	await on.synced()
+	await on.handOver()
+	await eventually(() => expect(repaired(on).length).toBeGreaterThan(0))
+	await on.synced()
+}
+
 /**
  * `b` joins after the backup, sells once and takes 1 from the stock while it is connected, and
  * once more, with 4, while it is not. Then the server is put back.
@@ -118,19 +136,7 @@ async function restored(takesBack: boolean, witness: boolean) {
 	copy(join(dir, 'copy.db'), join(dir, 'server.db'))
 	boot('after', takesBack)
 
-	/** The device is added again: another account, hence another node. */
-	const addAgain = async (name: string): Promise<void> => {
-		const node = (): string => b.run((app) => app.getStore().getNodeId())
-		const before = node()
-		b.run(() => person.become(name))
-		await eventually(() => expect(node()).not.toBe(before))
-		b.online(true)
-		await b.synced()
-		await b.handOver()
-		await eventually(() => expect(repaired(b).length).toBeGreaterThan(0))
-		await b.synced()
-	}
-	return { a, b, item, mine, addAgain }
+	return { a, b, item, mine, person, addAgain: () => addAgain(b, person) }
 }
 
 describe('a device added again after the server was put back', () => {
@@ -141,7 +147,7 @@ describe('a device added again after the server was put back', () => {
 		'sends the records the server had acknowledged and lost, %s',
 		async (_name, witness) => {
 			const { a, b, item, mine, addAgain } = await restored(false, witness)
-			await addAgain('b-again')
+			await addAgain()
 			a.online(true)
 			await a.synced()
 			const fresh = await device('fresh')
@@ -184,7 +190,7 @@ describe('a device added again after the server was put back', () => {
 
 	test('gives them back as they are to a server that takes them', async () => {
 		const { a, b, item, mine, addAgain } = await restored(true, true)
-		await addAgain('b-again')
+		await addAgain()
 		a.online(true)
 		await a.synced()
 		const fresh = await device('fresh')
@@ -204,7 +210,7 @@ describe('a device added again after the server was put back', () => {
 
 	test('gives them back after a second restore that says so', async () => {
 		const { a, b, item, mine, addAgain } = await restored(false, true)
-		await addAgain('b-again')
+		await addAgain()
 		await halt()
 		boot('after, and takes them back', true)
 		for (const each of devices) each.online(true)
@@ -255,5 +261,136 @@ describe('a device added again after the server was put back', () => {
 		const fresh = await device('fresh')
 		await eventually(async () => expect(await numbers(fresh)).toEqual([1]))
 		expect((await fresh.operations()).map((one) => one.id)).toEqual([first?.id])
+	}, 30_000)
+
+	test.each([
+		['and no restore ever', 0, false],
+		['after a restore', 1, false],
+		['after a restore, then a restart', 1, true],
+		['after two restores in a row', 2, false],
+	])(
+		'counts a change once that was sent into a dead line, %s',
+		async (_name, restores, restart) => {
+			boot('before')
+			const person = new Person('b')
+			const b = await device('b', person)
+			const item = await b.insert('items', { stock: 100 })
+			await b.synced()
+			for (let i = 0; i < restores; i++) {
+				await halt()
+				boot(`after ${i}`)
+				b.online(true)
+				await b.insert('sales', { n: i })
+				await b.synced()
+				await eventually(() => expect(report(b)?.epoch).toBe(`after ${i}`))
+			}
+			await b.sendIntoDeadLine(() => b.update('items', item.id, { stock: op.increment(-7) }))
+			if (restart) await b.restart()
+			await addAgain(b, person)
+			const fresh = await device('fresh')
+			await eventually(async () => expect(await stock(fresh, item.id)).toBe(93))
+			expect(await stock(b, item.id)).toBe(93)
+			expect(repaired(b)).toEqual([expect.objectContaining({ reauthoredCount: 1 })])
+			expect(report(b)?.unrecoveredCount ?? 0).toBe(0)
+		},
+		30_000,
+	)
+
+	test.each([
+		['one restore', 1, false],
+		['one restore and a restart', 1, true],
+		['two restores, the change sent again in between', 2, true],
+	])(
+		'never counts a change twice that another device holds and whose answer was lost: %s',
+		async (_name, restores, restart) => {
+			boot('before')
+			const a = await device('a')
+			const item = await a.insert('items', { stock: 100 })
+			await a.synced()
+			await halt()
+			copy(join(dir, 'server.db'), join(dir, 'copy.db'))
+			boot('before')
+			a.online(true)
+			const person = new Person('b')
+			const b = await device('b', person)
+			await eventually(async () => expect(await stock(b, item.id)).toBe(100))
+			await b.synced()
+			await a.synced()
+			b.line.deaf = true
+			await b.update('items', item.id, { stock: op.increment(-7) })
+			await eventually(async () => expect(await stock(a, item.id)).toBe(93))
+			const change = (await b.operations()).find((each) => each.type === 'update')
+			for (let i = 0; i < restores; i++) {
+				if (i > 0) {
+					// It goes to the next server as well, which never gets it.
+					b.line.dead = true
+					b.line.swallowed = 0
+					b.online(true)
+					await eventually(() => expect(b.line.swallowed).toBeGreaterThan(0))
+				}
+				await halt()
+				b.line.dead = false
+				b.line.deaf = false
+				copy(join(dir, 'copy.db'), join(dir, 'server.db'))
+				boot(`after ${i}`)
+				if (restart) await b.restart()
+			}
+			await addAgain(b, person)
+			a.online(true)
+			await a.synced()
+			const fresh = await device('fresh')
+			await fresh.synced()
+			expect(await stock(a, item.id)).toBe(93)
+			expect(await stock(b, item.id)).toBe(93)
+			expect(repaired(b)).toEqual([
+				expect.objectContaining({
+					reauthoredCount: 0,
+					unrecovered: [expect.objectContaining({ operationId: change?.id })],
+				}),
+			])
+			expect((await a.operations()).filter((each) => each.type === 'update')).toHaveLength(1)
+		},
+		30_000,
+	)
+
+	test('waits with its copies until the server had the chance to take the first ones back', async () => {
+		const { b, item, mine, person } = await restored(false, true)
+		await become(b, person, 'b-again')
+		b.online(true)
+		await b.synced()
+		await eventually(() => expect(report(b)?.epoch).toBe('after'))
+		await halt()
+		boot('after, and takes them back', true)
+		// Handed over before the device reaches that server: its first session is told of the
+		// new epoch, and asked which of the earlier account's writes to copy.
+		await expect(b.handOver()).rejects.toThrow('no line')
+		await b.restart()
+		b.online(true)
+		await eventually(() => expect(repaired(b).length).toBeGreaterThan(0))
+		await b.synced()
+		const fresh = await device('fresh')
+		await eventually(async () => expect(await stock(fresh, item.id)).toBe(95))
+		expect((await fresh.operations()).map((one) => one.id)).toEqual(
+			expect.arrayContaining(mine.filter((one) => one.sequenceNumber <= 2).map((one) => one.id)),
+		)
+		expect(report(b)).toMatchObject({ unrecovered: [], unrecoveredCount: 0 })
+	}, 30_000)
+
+	test('gives back after a second restore what nobody was given after the first', async () => {
+		const { b, item, mine, person } = await restored(false, true)
+		await become(b, person, 'b-again')
+		b.online(true)
+		await b.synced()
+		await eventually(() => expect(report(b)?.epoch).toBe('after'))
+		await halt()
+		boot('after, and takes them back', true)
+		b.online(true)
+		await eventually(() => expect(report(b)?.epoch).toBe('after, and takes them back'))
+		await b.synced()
+		const fresh = await device('fresh')
+		await eventually(async () => expect(await stock(fresh, item.id)).toBe(99))
+		expect((await fresh.operations()).map((one) => one.id)).toEqual(
+			expect.arrayContaining(mine.filter((one) => one.sequenceNumber <= 2).map((one) => one.id)),
+		)
 	}, 30_000)
 })

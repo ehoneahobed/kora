@@ -726,10 +726,19 @@ export interface QueueStorage {
 	 * operation may already be stored on the server (its ack can be lost), so it must
 	 * never be re-stamped by a clock rebase (W3 step 4). Optional: without it the flag
 	 * lives for the engine's lifetime only.
+	 *
+	 * @param epochs - By operation id, the server's history epoch when it was first sent, for
+	 *   those where one was named. Keep it with the flag: after the server was put back from a
+	 *   copy it tells what the old server may have stored from what only the new one was sent
 	 */
-	markSent?(ops: Operation[]): Promise<void>
+	markSent?(ops: Operation[], epochs?: ReadonlyMap<string, string>): Promise<void>
 	/** Ids of queued operations recorded by {@link markSent}. */
 	loadSentIds?(): Promise<string[]>
+	/**
+	 * The epochs recorded by {@link markSent}, by operation id. Optional: without it, an operation
+	 * sent before a restart counts as one the old server may have stored.
+	 */
+	loadSentEpochs?(): Promise<ReadonlyMap<string, string>>
 }
 
 /**

@@ -4219,7 +4219,7 @@ export class SyncEngine {
 		// batches), then make it all durable. sendUpload re-checks both, as no-ops; a
 		// failure here surfaces there, per batch, and postpones that batch.
 		try {
-			for (const entry of entries) await this.outboundQueue.markSent(entry.batch.batchId)
+			for (const entry of entries) await this.markSent(entry)
 			await this.awaitUploadDurability()
 		} catch {
 			// Reported by sendUpload, which retries the barrier before each batch.
@@ -4277,6 +4277,11 @@ export class SyncEngine {
 			entry.epoch === this.sessionEpoch &&
 			(this.state === 'syncing' || this.state === 'streaming')
 		)
+	}
+
+	/** Flag a taken batch as sent to the server whose history this device follows now. */
+	private markSent(entry: InFlightUpload): Promise<void> {
+		return this.outboundQueue.markSent(entry.batch.batchId, this.historyEpoch?.epoch)
 	}
 
 	/** Return one taken batch to the queue and forget its tracking. */
@@ -4369,7 +4374,7 @@ export class SyncEngine {
 		// must never hold an operation, or the device lack a sent flag, that a reload could
 		// lose. The in-memory flag is set synchronously, before the first await.
 		try {
-			await this.outboundQueue.markSent(entry.batch.batchId)
+			await this.markSent(entry)
 			await this.awaitUploadDurability()
 		} catch (error) {
 			if (this.inFlightUploads.get(entry.batch.batchId) === entry) this.returnUpload(entry)
@@ -8182,10 +8187,13 @@ export class SyncEngine {
 	 */
 	private async findLostByServer(nodeId: string, absent: Operation[]): Promise<Operation[]> {
 		const shared = (await this.syncState?.loadOwnSharedThrough?.(nodeId)) ?? 0
-		// Sent without an answer to a server that was put back since: it may have passed it on.
-		const replaced = (this.historyEpoch?.report ?? null) !== null
+		// Sent without an answer to a server that was put back since: it may have passed it on. What
+		// was only sent since then never reached a server, or this one would have it.
+		const record = this.historyEpoch
 		return absent.filter(
-			(op) => op.sequenceNumber <= shared || (replaced && this.outboundQueue.wasSent(op.id)),
+			(op) =>
+				op.sequenceNumber <= shared ||
+				(record?.report && this.outboundQueue.wasSentBefore(op.id, record.epoch)),
 		)
 	}
 
