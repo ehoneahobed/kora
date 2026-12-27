@@ -1,5 +1,28 @@
 # @korajs/auth
 
+## 1.0.0-beta.16
+
+### Patch Changes
+
+- db74fb6: The in-memory sign-in limiter uses a bounded amount of memory. Keys are forgotten once their window has passed, and at most 50,000 accounts and, separately, 50,000 client addresses are tracked one by one (a new third argument of `InMemoryRateLimiter`). Beyond that, the address seen longest ago makes room, while new accounts share a fixed set of budgets, so no account that still counts is dropped. An IPv6 address counts as its /64 on sign-in, sign-up and password routes. A custom `RateLimiter` sees address keys as `<action>:ip:<address>`, sign-up included (`signup:ip:...`, before the bare address). Sign-in refuses an email over 254 characters with `400` before counting it (sign-up already did).
+
+  The in-memory stores of OAuth sign-ins under way, device challenges and email send counts drop what has expired as new entries arrive.
+
+- 8c39318: A wrong device clock no longer signs the person out. A slow device did not notice that its access token had expired: the server refused it at start and the client ended the session. It now refreshes once first. A fast device that believes its refresh token has expired presents it to the server anyway. Without a connection the session is locked at most, never ended, and the credentials stay until the server has decided. A clock that stands before the last contact, after a flat battery for example, no longer locks an offline session: the client's own time never runs backwards, so setting the clock back gives no offline time back either. Custom `AuthTokenStorage`s take part by adding `getClock` and `setClock`. The client learns the server's time from each refreshed token and judges expiry by it.
+- 7bbb7e9: The PostgreSQL driver moves from postgres.js 3.4.x to 4.x (`postgres` peer range `^4.3.0`; new apps from `create-kora-app` and `kora deploy` get `^4.3.0`). postgres.js 3.4.8 to 3.4.11 crash the process when PostgreSQL ends a connection in the middle of a transaction: an uncaught `TypeError: Cannot read properties of null (reading 'write')` (from `nextWrite` in the driver's `connection.js`) escapes every handler, and every transaction waiting on that client hangs forever. Ended connections are routine: `pg_terminate_backend`, a password change retiring old logins, a managed database's maintenance or failover. 4.x rejects those calls with the server's error and the pool reconnects. Regression tests end the connections of the Postgres server store and of `PostgresUserStore` while a call is held inside its transaction (a row lock, no timers) and other calls run beside it and check that nothing escapes and nothing hangs; they fail on 3.4.8 and 3.4.11.
+
+  `postgres` is a peer dependency: an app gets the fix only once its own `postgres` dependency is `^4.3.0` (`pnpm add postgres@^4.3.0`). postgres.js 4 is an ES module (`require('postgres')` returns the module, its function is `.default`) and needs Node.js 18 or later; Kora's own Postgres stores and drizzle-orm 0.45's postgres-js adapter work with it unchanged. Read postgres.js's [4.0 upgrade notes](https://github.com/porsager/postgres/releases/tag/v4.0.0) for code of your own that uses the client directly: `sql.array()` is removed, the server now types untyped parameters (`infer: false`), and a statement after its transaction has ended rejects.
+
+  `kora doctor --db` and its migration dry run load `postgres` with `import()` instead of `require`, so they read an app's postgres.js 4 on every supported Node.js (`require` of an ES module needs Node.js 20.19 or 22.12).
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [dc280c0]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes

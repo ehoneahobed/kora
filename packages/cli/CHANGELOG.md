@@ -1,5 +1,56 @@
 # @korajs/cli
 
+## 1.0.0-beta.16
+
+### Minor Changes
+
+- 46608c3: New: `kora cloud data` shows when a Kora Cloud project's production data was last replaced, and from which import or backup, then what each backup holds (tables, rows, size, operations, files). `--tables` lists each table's rows. `--json` prints the same as one object, with a documented shape.
+- 82a6562: `kora deploy status` on Kora Cloud shows the running version and where its code came from, a newer deployment when there is one, the connected repository and branch, and whether a push deploys. `--json` prints the same as one object, with a documented shape. It also works in a folder that is linked to a project but never deployed from.
+
+  New: `kora cloud repo connect` opens the console page that connects or changes the repository, `kora cloud repo disconnect` disconnects it, and `kora cloud repo auto-deploy on|off` turns deploying on push on or off.
+
+  Fixed: `kora login --no-browser` opened the browser anyway, and a cancelled deployment showed as pending.
+
+### Patch Changes
+
+- 9a6a6c9: A yes/no flag is only ever a clear yes or no. `kora deploy --prod=no` deployed to production, because any value but `false` counted as a yes, and the same went for flags such as `--force`, `--merge` and `--yes` on every command. An answer other than `true` or `false`, or a yes and a no together, now stops the command before it does anything.
+
+  A flag may stand anywhere on the line, and never takes a command's own word for its value: `kora deploy rollback --confirm <id>` rolled back to the newest deployment instead of the one named. A word straight after an option the command doesn't have, as in `kora deploy rollback --tail 5`, stops the command, which names the option. Such options used to be ignored, so a script that passes one now has to leave it out: `kora dev --host 0.0.0.0`, for example, never reached Vite. `--dryRun` is read as `--dry-run` instead of being ignored.
+
+  `kora dev --no-sync` and `kora dev --no-watch` work again: both were ignored.
+
+- 7bbb7e9: The PostgreSQL driver moves from postgres.js 3.4.x to 4.x (`postgres` peer range `^4.3.0`; new apps from `create-kora-app` and `kora deploy` get `^4.3.0`). postgres.js 3.4.8 to 3.4.11 crash the process when PostgreSQL ends a connection in the middle of a transaction: an uncaught `TypeError: Cannot read properties of null (reading 'write')` (from `nextWrite` in the driver's `connection.js`) escapes every handler, and every transaction waiting on that client hangs forever. Ended connections are routine: `pg_terminate_backend`, a password change retiring old logins, a managed database's maintenance or failover. 4.x rejects those calls with the server's error and the pool reconnects. Regression tests end the connections of the Postgres server store and of `PostgresUserStore` while a call is held inside its transaction (a row lock, no timers) and other calls run beside it and check that nothing escapes and nothing hangs; they fail on 3.4.8 and 3.4.11.
+
+  `postgres` is a peer dependency: an app gets the fix only once its own `postgres` dependency is `^4.3.0` (`pnpm add postgres@^4.3.0`). postgres.js 4 is an ES module (`require('postgres')` returns the module, its function is `.default`) and needs Node.js 18 or later; Kora's own Postgres stores and drizzle-orm 0.45's postgres-js adapter work with it unchanged. Read postgres.js's [4.0 upgrade notes](https://github.com/porsager/postgres/releases/tag/v4.0.0) for code of your own that uses the client directly: `sql.array()` is removed, the server now types untyped parameters (`infer: false`), and a statement after its transaction has ended rejects.
+
+  `kora doctor --db` and its migration dry run load `postgres` with `import()` instead of `require`, so they read an app's postgres.js 4 on every supported Node.js (`require` of an ES module needs Node.js 20.19 or 22.12).
+
+- db74fb6: The generated service worker opens the cached app when the server answers a page request with `431` or `5xx`, as it does with no network. Its console says which path answered what. Every other answer (a redirect, `401`, `404`) is passed on, and so are a failed download (`Content-Disposition: attachment`) and the server's own answer when nothing is cached.
+
+  **Check your sign-in callbacks, downloads and server-rendered pages.** One that fails with a `5xx`, as HTML or as JSON, now opens the app instead of its own error. The default `bypass` covers `/auth`; list any other such path: `koraServiceWorker({ bypass: ['/kora-sync', '/auth', '/__kora', '/health', '/oauth/callback', '/downloads'] })`.
+
+  Installed apps get this with the next deploy built with this version.
+
+- 8c39318: A device whose clock is wrong keeps syncing, and the app can tell the person.
+
+  A clock more than 60 seconds fast used to stop sync (`clock-error`) until somebody set it right, and sometimes until real time caught up with writes already sent. Such a device now stamps new writes by the server's time and corrects the times of unsent ones before they upload, so nothing leaves it stamped in the future.
+
+  `status.clockWarning` is new: `'fast'`, `'slow'` (more than 10 minutes behind) or `null`, with the amount in `status.clockSkewMs`. The `sync:clock-skew` event has a new severity, `'fast-corrected'`. The time a handshake spends on the network no longer counts as skew.
+
+  **What to change:** an app that shows a clock message on `status === 'clock-error'` should show it on `clockWarning`. `clock-error` remains for custom stores that cannot re-stamp, for a device that agrees with timestamps its server holds from the server's future, and for one that refuses corrected timestamps twice in a row; sync then checks again by itself.
+
+  A remote operation set aside because it looked far in the future is now released as soon as a new measurement shows that it was the clock, not the operation. It used to wait for the next start.
+
+  A server that refuses the credentials (`AUTH_FAILED`) is now answered with one forced token refresh before sync asks for a sign-in: a slow device does not notice that its token expired.
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [dc280c0]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes

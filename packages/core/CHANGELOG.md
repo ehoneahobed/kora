@@ -1,5 +1,59 @@
 # @korajs/core
 
+## 1.0.0-beta.16
+
+### Minor Changes
+
+- 38a67fe: A change made offline keeps the time it was made at, whatever the device's clock said and whatever day it is sent.
+
+  One unsent change stamped in the future used to move the whole queue to the moment of sending, so an old offline price could beat a newer one from another device, and `createdAt` of records made over a weekend said Monday. The store now notes when each unsent change was made and corrects it by the measured error of the clock. This works for slow clocks as for fast ones, across restarts and sleep, and for all people who share a device. Where the clock was changed several times between two connections, the time stays within what is known; see the clock integrity guide.
+
+  The outbound queue follows the operation log in the same transaction. A device that was killed between the two (in this release's prereleases or earlier ones) repairs its queue when it opens.
+
+  A write that a server acknowledged once is never sent under another id where that could count twice, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could do so, and devices that held the first applied its increments twice.
+
+  When a server is put back and a device is added again under another account, what the server had taken from the earlier account and lost is sent again. A change that only sets a value goes as a copy; an increment is reported instead (`counts-twice`, in `unrecovered` of the `sync:local-node` event and in the report of the history epoch), or goes back as it was where the server takes back other devices' writes. This includes accounts of the device that had sent everything before: until now their writes were reported as another device's.
+
+  A queue storage of your own can keep the server's history epoch beside its sent flag (`markSent(operations, epochs)` and `loadSentEpochs()`, both optional). Without it, an increment that was sent before a restart and never answered is reported after a restore, rather than sent again.
+
+  Unsent changes of an earlier release are corrected as well, also those that never reached the queue and those made after going back to that release for a while.
+
+  While such a write waits for the server's clock, the status says so: `reason` and `waitsUntil` beside `clock-error`, shown by the React templates and `summarizeSyncStatus`.
+
+  More than 32,766 unsent changes no longer fail with "too many SQL variables", and a queue step that fails no longer reads as synced. Includes over large result sets are read in parts for the same reason.
+
+- 8c39318: Changes made after a restart are no longer lost when the device's clock is behind.
+
+  The store's clock started from the device's time at every open. With that time behind the last change (a flat battery, a clock put right, a time correction), new updates were stamped before the values they replaced, and last-write-wins dropped them without an error. The clock now starts after the newest timestamp the database holds, from this device or any other, and a write is always stamped after the version of the record it changes. The database keeps that newest timestamp as it goes, so a large log is not read at start; the first open after this upgrade reads it once.
+
+  `HybridLogicalClock` gains `restore`, `resetTo`, `currentWallTime` and `getReferenceOffset`. With a known offset to the server, a device stamps its writes by the server's time.
+
+- dc280c0: History epochs: a sync server can name the history its database holds (`syncOptions.historyEpoch`), with a new value whenever the database is replaced by an older backup. A device that last synced under another value receives everything again from the start, whatever its delivery position and anchor say, and sends back every operation of its own that the replacement lost, before it uploads its unsent writes. Until it confirms the new epoch its uploads are refused (`REBASE_REQUIRED`). What the server refuses is listed in `app.sync.getRejectedOperations()`, and `sync:history-rebase` reports what was sent back and what could not be. Compaction pauses until the recovery is done.
+
+  With `acceptResuppliedHistory: { until }`, devices also send back, until that time, lost operations they had received from others, so the writes of devices that never return are recovered. It is off by default because nothing proves who wrote a returned operation; the server takes only what it was offered and lacks, and nothing numbered implausibly far above what the author had sent (`HISTORY_NOT_ACCEPTED`, `IMPLAUSIBLE_SEQUENCE`). Devices from before this release still send back all of their own. A custom server store needs `reserveNodeForAuthor`, `getAuthorThrough` and `advanceAuthorThrough` for it.
+
+  Without a `historyEpoch`, and between older clients and servers, nothing changes.
+
+- 8c39318: A device whose clock is wrong keeps syncing, and the app can tell the person.
+
+  A clock more than 60 seconds fast used to stop sync (`clock-error`) until somebody set it right, and sometimes until real time caught up with writes already sent. Such a device now stamps new writes by the server's time and corrects the times of unsent ones before they upload, so nothing leaves it stamped in the future.
+
+  `status.clockWarning` is new: `'fast'`, `'slow'` (more than 10 minutes behind) or `null`, with the amount in `status.clockSkewMs`. The `sync:clock-skew` event has a new severity, `'fast-corrected'`. The time a handshake spends on the network no longer counts as skew.
+
+  **What to change:** an app that shows a clock message on `status === 'clock-error'` should show it on `clockWarning`. `clock-error` remains for custom stores that cannot re-stamp, for a device that agrees with timestamps its server holds from the server's future, and for one that refuses corrected timestamps twice in a row; sync then checks again by itself.
+
+  A remote operation set aside because it looked far in the future is now released as soon as a new measurement shows that it was the clock, not the operation. It used to wait for the next start.
+
+  A server that refuses the credentials (`AUTH_FAILED`) is now answered with one forced token refresh before sync asks for a sign-in: a slow device does not notice that its token expired.
+
+### Patch Changes
+
+- db74fb6: The in-memory sign-in limiter uses a bounded amount of memory. Keys are forgotten once their window has passed, and at most 50,000 accounts and, separately, 50,000 client addresses are tracked one by one (a new third argument of `InMemoryRateLimiter`). Beyond that, the address seen longest ago makes room, while new accounts share a fixed set of budgets, so no account that still counts is dropped. An IPv6 address counts as its /64 on sign-in, sign-up and password routes. A custom `RateLimiter` sees address keys as `<action>:ip:<address>`, sign-up included (`signup:ip:...`, before the bare address). Sign-in refuses an email over 254 characters with `400` before counting it (sign-up already did).
+
+  The in-memory stores of OAuth sign-ins under way, device challenges and email send counts drop what has expired as new entries arrive.
+
+- edd824c: Setting a device's clock no longer ends or prolongs Kora's own waits. Backoffs, timeouts and ages (the full download's minimum interval, the check that another tab still answers, attachment requests, wrong-passphrase backoff, presence, connection quality) run on a clock that only moves forward. Writes that a closed tab left and that wait for a retry are retried after the clock was set back, not only once it catches up.
+
 ## 1.0.0-beta.15
 
 ### Minor Changes

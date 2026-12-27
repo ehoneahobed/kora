@@ -1,5 +1,124 @@
 # @korajs/server
 
+## 1.0.0-beta.16
+
+### Minor Changes
+
+- db74fb6: Until a client's handshake is accepted, a WebSocket message may be at most `maxHandshakeBytes` (new in `syncOptions`, 1 MiB by default, never above `maxMessageBytes`); before, it was `maxMessageBytes` (32 MiB). A larger one closes the connection with 1009 before it is held whole or parsed, and logs `session.handshake_too_large`. Accepted clients keep the full `maxMessageBytes`.
+
+  A handshake carries about 46 bytes for every device that ever wrote to the data the client holds, plus its scope and live query views: ten thousand devices take about 550 KiB. If your app has more than about 15,000 devices writing to one shared data set, raise it.
+
+  A custom `ServerTransport` may implement the new optional `handshakeAccepted()`.
+
+- dc280c0: History epochs: a sync server can name the history its database holds (`syncOptions.historyEpoch`), with a new value whenever the database is replaced by an older backup. A device that last synced under another value receives everything again from the start, whatever its delivery position and anchor say, and sends back every operation of its own that the replacement lost, before it uploads its unsent writes. Until it confirms the new epoch its uploads are refused (`REBASE_REQUIRED`). What the server refuses is listed in `app.sync.getRejectedOperations()`, and `sync:history-rebase` reports what was sent back and what could not be. Compaction pauses until the recovery is done.
+
+  With `acceptResuppliedHistory: { until }`, devices also send back, until that time, lost operations they had received from others, so the writes of devices that never return are recovered. It is off by default because nothing proves who wrote a returned operation; the server takes only what it was offered and lacks, and nothing numbered implausibly far above what the author had sent (`HISTORY_NOT_ACCEPTED`, `IMPLAUSIBLE_SEQUENCE`). Devices from before this release still send back all of their own. A custom server store needs `reserveNodeForAuthor`, `getAuthorThrough` and `advanceAuthorThrough` for it.
+
+  Without a `historyEpoch`, and between older clients and servers, nothing changes.
+
+- be35b21: `operationalAuth: { mode: 'disabled' }` gives a production server no operational endpoint at all. Every path under `/__kora` (dashboard, status, events, metrics, insights, backups) answers `404` before any token is looked at, for every method, spelling and WebSocket upgrade, and the host's `KORA_ADMIN_TOKEN`, `KORA_METRICS_TOKEN`, `KORA_BACKUP_TOKEN` and `KORA_INSIGHTS_TOKEN` are not read. Use it when nobody outside the app, the hosting platform included, may read its data in bulk. A token or `allowPublic` beside it throws `InvalidServerConfigError`, so it cannot be half on. `/health` stays.
+- 76f009a: Under access rules, a device's first download, and the full re-scope after a rules deploy or a large grant, is now sent in pages. It used to be built whole in memory and sent as one message. Once that message passed `maxBufferedBytes` (32 MiB) the server cut the device off at every attempt, so no new device could join, and a larger one exhausted the server's memory.
+
+  - **Bounded by bytes.** Pages and all other delivery batches hold at most `deliveryBatchBytes` of operations (new option, 1 MiB by default), besides the `batchSize` count. A larger single record goes alone. A page is read from the store only after the device stored the one before, with bulk reads instead of several queries per record.
+  - **Resumes.** A cut connection or a restarted server costs at most one page. If the user's grants or the rules change meanwhile, the download is planned anew.
+  - **Slow lines finish.** Batches and pages are as large as the device stores in about 5 seconds: 64 KiB to begin with, then up to `deliveryBatchBytes` on a fast line and down to one record on a slow one. Before, one that took longer than a client waits (62.5 s) started again for ever, and pages still under way were sent again and took the line for themselves. What is on its way is no longer sent twice. A single record too large for the line is named in the log (`session.record_too_large_for_line`). `ServerTransport` has a new optional method for this, `whenReceived`.
+  - **Takes turns.** At most `fullDownloads.maxConcurrent` paged downloads (4) run at once. `createSharedServer` takes `fullDownloads` for the whole process, with `maxPerStore` (2), and its runtimes take turns. A device keeps its turn at most 30 seconds while others wait. Ordinary sync never waits.
+  - **Whatever a record names.** A record that names one the device lacks (deleted, not the user's to read, or still to come) arrives all the same, in pages, in one batch, or with the stream: the server sends a hidden placeholder with nothing but the id first. Before, such a record could block a device for good while it said `synced`. The app sees what a device that was online all the time sees: the id in the field, and no record behind it.
+  - **The rest goes on.** A connected device that joins a large group keeps receiving its other groups while it waits and downloads.
+  - **Never "synced" half way.** While part of a download is still to come, `status` is `'syncing'`, and `initialSync.complete`, `activeViewComplete` and the offline completion stay false. `status` is also `'syncing'`, no longer `'synced'`, while `blockedFailure` is set.
+
+  Devices on 1.0.0-beta.15 get pages too, without an update. An updated device works with a beta.15 server as before.
+
+  Faults of record delivery under access rules that are fixed with it:
+
+  - A device stopped for good with `FOREIGN KEY constraint failed` when it was sent a record that named one it had no row for: a deleted one, one its user may not read, or one written later than the group that shows the record. Devices blocked this way go on by themselves when they connect to an updated server. In an app of an earlier version that stays open meanwhile, `getStatus().phase` says `blocked` until it is reloaded, though everything arrives; an updated client clears it.
+  - A device kept a group's records for good when the server was put back from a copy older than the user's only membership.
+  - A device whose line dropped while it stored a batch could no longer tell that its server was put back from a copy, and could miss records for good. It now stores the delivery anchor together with the watermark. This one needs the updated client.
+  - A device that lost a group while it was cut off right after receiving it kept the group's records.
+  - A record that moved from a group the user had just joined to one they already had could be missing on their device.
+  - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
+  - A record that was deleted, and restored in another group, could show again on a device that lost that group during its download.
+  - A backup of a device could not be restored (`BACKUP_OPERATION_INVALID`), and `verifyLogIntegrity()` moved healthy rows to the quarantine, once the server had sent the device anything to bring a record into view (after a grant, a move between groups, a first download).
+  - Replacing a device's data with a backup failed with `FOREIGN KEY constraint failed` when a collection came before one it names in the schema.
+  - A record written on a device in the very moment it applied a change of its user's groups could be hidden on that device for good, while the server and every other device had it. An edit made in the moment its record left the view was refused instead of sent. An updated client prevents both; an updated server also brings the hidden record back on released clients.
+  - A record deleted on a device that had just lost its group came back into view there once the server refused the delete, and stayed. This one needs the updated client.
+  - A device whose line dropped while it applied a change of the read rules missed records for good when the server went back to the earlier rules (a deploy undone, a backup restored) before it connected again. This one needs the updated client.
+  - A record a device had made itself could stay on it after its user lost the group.
+  - A device kept a record it had written when the line dropped before the server's answer and its user lost the group while it was away. This one works with released clients too.
+  - A record shown from a direct read disappeared until the record itself arrived, when another record that names it came first. This one needs the updated client.
+  - A device's own unsent write to a group it left and joined again could disappear from that device.
+
+  Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.
+
+  `saveDeliveryWatermark` of a custom sync persistence layer gets the delivery anchor as an optional fourth argument, to be stored in the same transaction. A layer that ignores it works as before.
+
+- db74fb6: `responseHeaders` adds headers to every HTTP answer of `createProductionServer`, and of each entry of `createSharedServer`: static files, the app shell, routes and errors. Names and values are checked when the server is created, and the headers the server itself depends on (content, caching, cookies, CORS, COOP and COEP) are refused. A header one of your routes sets wins on that route, for framing whichever of the two framing headers it uses; a route's own policy that says nothing about framing keeps the server's framing rule.
+
+  **Behavior change: pages can no longer be framed by other origins by default.** Every HTTP answer now carries `X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`. If another site shows your app in an `<iframe>` (an embedded form or widget, a portal, a website builder's or online editor's preview), name it:
+
+  ```ts
+  createProductionServer({
+    store,
+    responseHeaders: {
+      "Content-Security-Policy":
+        "frame-ancestors 'self' https://partner.example",
+    },
+  });
+  ```
+
+  or allow every site with `responseHeaders: { 'X-Frame-Options': null }`. Apps opened directly, installed apps, native shells that load the page as their top document, and frames on your own origin are not affected. A proxy in front that already sends either header will send it twice: browsers apply both policies.
+
+- 38a67fe: A server whose clock ran ahead and was put right no longer stops its devices. It goes on accepting timestamps up to the newest one its log already holds, and announces that in the handshake (`acceptsTimestampsThrough`); devices go on at once instead of waiting until real time catches up. Custom `ServerStore`s can offer `getNewestTimestamp()` for this.
+
+  `INVALID_TIMESTAMP` is retriable. A server clock that stepped back while it checked a change used to refuse that change for good. The device now keeps it, reconnects, measures its clock again and corrects the change.
+
+- 6ae036c: `createSharedServer` hosts several independent runtimes in one process, behind one port, each with its own store, auth provider, routes and connections, chosen by an exact match on the request's one `Host` header. Unknown, malformed, repeated, IP and punycode hosts all get one identical `421`; forwarding headers are ignored; WebSocket upgrades follow the same rule. `/health` and the readiness path answer only on the platform hosts and on hosts nobody claimed, and say nothing about the entries. The operational endpoints do not exist on it.
+
+  One runtime can be drained (new work refused with a `503` and your code, work under way finished, sockets closed with a retriable error, a bounded wait), closed and opened again while the others serve. A failure inside one, its database going away included, stays inside it. A close, or a stop or second drain with a shorter limit, cuts a running drain short.
+
+  `KoraSyncServer.drain({ timeoutMs })` does the same for a sync server you host yourself, before `stop()`; an optional `signal` ends its wait early. Log entries have an optional `runtime` field.
+
+### Patch Changes
+
+- db74fb6: The in-memory sign-in limiter uses a bounded amount of memory. Keys are forgotten once their window has passed, and at most 50,000 accounts and, separately, 50,000 client addresses are tracked one by one (a new third argument of `InMemoryRateLimiter`). Beyond that, the address seen longest ago makes room, while new accounts share a fixed set of budgets, so no account that still counts is dropped. An IPv6 address counts as its /64 on sign-in, sign-up and password routes. A custom `RateLimiter` sees address keys as `<action>:ip:<address>`, sign-up included (`signup:ip:...`, before the bare address). Sign-in refuses an email over 254 characters with `400` before counting it (sign-up already did).
+
+  The in-memory stores of OAuth sign-ins under way, device challenges and email send counts drop what has expired as new entries arrive.
+
+- db74fb6: A write received while the database cannot be read is no longer lost. A failed read of the stored record or operation was taken as "not there", so a scoped device's change could be refused for good (`SCOPE_VIOLATION`). The session now ends with a retriable error and the device sends the change again; a scoped write through `kora.apply` in a route throws instead of answering with a refusal. A download interrupted the same way is tried again by the server, with a growing wait, so a device that was already up to date is no longer left waiting for its end (and holding its own uploads) until something else changes. A file reference that depends on a manifest of the writer's own data that cannot be read is sent again too, and the server logs that manifest's hash (`blob.manifest_unreadable`); files of other users never hold it up. A client without a delivery stream is asked to reconnect when a change could not be relayed to it. A delivery that keeps failing is logged as an error. A device whose message the server failed to handle is told only that, with a retriable error; the reason, and what caused it, are in the server's log (`session.message_failed`).
+- 6ae036c: A failed store or auth call with a long error message no longer stops the server. The session was closed with that message as the WebSocket close reason, which may hold 123 bytes: `ws` threw on a longer one (a Postgres error quotes its whole query), the rejection was handled by nobody, and Node ended the process. The reason is now cut to fit. A session revalidation pass that fails as a whole is logged instead of being an unhandled rejection.
+- 0888720: Opening a new Postgres store no longer hangs or fails when two instances do it at once (a deploy where the old and new versions overlap), or with a pool of two connections. The delivery stream's composite indexes were built with `CREATE INDEX CONCURRENTLY` on the store's own pool while `setSchema` ran. Such a build waits for every transaction that was open when it started, the setup transaction included, while setup waited for the connection the build was using: with two connections neither ever finished. Between two instances, Postgres could also abort one side as a deadlock. A new database now gets these indexes with its tables, in the same locked transaction. On an existing database the concurrent build starts only after the schema is set up, and a repeated `setSchema` interrupts a build still running and starts it over afterwards, so it never waits for one.
+- 7bbb7e9: The PostgreSQL driver moves from postgres.js 3.4.x to 4.x (`postgres` peer range `^4.3.0`; new apps from `create-kora-app` and `kora deploy` get `^4.3.0`). postgres.js 3.4.8 to 3.4.11 crash the process when PostgreSQL ends a connection in the middle of a transaction: an uncaught `TypeError: Cannot read properties of null (reading 'write')` (from `nextWrite` in the driver's `connection.js`) escapes every handler, and every transaction waiting on that client hangs forever. Ended connections are routine: `pg_terminate_backend`, a password change retiring old logins, a managed database's maintenance or failover. 4.x rejects those calls with the server's error and the pool reconnects. Regression tests end the connections of the Postgres server store and of `PostgresUserStore` while a call is held inside its transaction (a row lock, no timers) and other calls run beside it and check that nothing escapes and nothing hangs; they fail on 3.4.8 and 3.4.11.
+
+  `postgres` is a peer dependency: an app gets the fix only once its own `postgres` dependency is `^4.3.0` (`pnpm add postgres@^4.3.0`). postgres.js 4 is an ES module (`require('postgres')` returns the module, its function is `.default`) and needs Node.js 18 or later; Kora's own Postgres stores and drizzle-orm 0.45's postgres-js adapter work with it unchanged. Read postgres.js's [4.0 upgrade notes](https://github.com/porsager/postgres/releases/tag/v4.0.0) for code of your own that uses the client directly: `sql.array()` is removed, the server now types untyped parameters (`infer: false`), and a statement after its transaction has ended rejects.
+
+  `kora doctor --db` and its migration dry run load `postgres` with `import()` instead of `require`, so they read an app's postgres.js 4 on every supported Node.js (`require` of an ES module needs Node.js 20.19 or 22.12).
+
+- 383f1b0: A deploy that changes a merge rule while an instance on the old rules still runs no longer keeps a delete from a device with a scoped view. The old instance could rebuild the summary that decides who gets a delete by its own rules and mark it as up to date. A summary now counts only when it was built by the rules the record was folded with, and an instance leaves the collections a newer one re-planned to that one. Applies to the SQLite and PostgreSQL stores.
+
+  Every running instance needs this version for that. An instance on an earlier version can still mark summaries from its old rules as up to date, and they stay that way. So deploy this version once without changing a merge rule, or stop the old instances first; after that, merge rules can change in a rolling deploy.
+
+- 1451557: A server restored from a backup no longer reuses operation sequence numbers it handed out after that backup. The server's instance id (the last part of its `kora:server:<deploymentId>:<instanceId>` node id) used to live in the database (SQLite kept `1`, Postgres a counter), so a restored database gave the restarted server an id it had already used, and it counted that node's sequences up again from the restored version vector. Devices and peers that held the lost operations refused the new ones with `SequenceConflictError`. Every start now draws a fresh random instance id that is never stored, on SQLite and Postgres. A full (replace) `importBackup` on a running Postgres server also keeps counting past the numbers it already issued, instead of counting again from the backup's version vector. Operations authored under earlier ids stay authoritative (every `kora:server:` id is). If you configure `instanceId` yourself, change it whenever you restore the database from a backup.
+- 96a48e4: When handling a sync message fails with an error that isn't Kora's own, such as a database error, the device is told only that the server failed. The same holds when `validateOperation` throws. It used to receive the raw message in both cases, which could hold SQL and its values. The full error is still in the server's log.
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [6d70cc9]
+- Updated dependencies [dc280c0]
+- Updated dependencies [9bf61f5]
+- Updated dependencies [df73be3]
+- Updated dependencies [76f009a]
+- Updated dependencies [735afa3]
+- Updated dependencies [3786ea9]
+- Updated dependencies [38a67fe]
+- Updated dependencies [6128f47]
+- Updated dependencies [8c39318]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+  - @korajs/store@1.0.0-beta.16
+  - @korajs/sync@1.0.0-beta.16
+  - @korajs/merge@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes
