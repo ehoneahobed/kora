@@ -52,7 +52,7 @@ export interface WsWebSocket {
 	on(event: string, listener: (...args: unknown[]) => void): void
 	removeAllListeners(): void
 	/** Send a ping frame (ws). Without it, no liveness probing happens. */
-	ping?(): void
+	ping?(data?: string): void
 	/** Destroy the socket at once, emitting `close` (ws). Falls back to `close()`. */
 	terminate?(): void
 	/** Bytes queued and not yet written to the network (ws). */
@@ -108,6 +108,10 @@ export class WsServerTransport implements ServerTransport {
 	private readonly maxBufferedBytes: number
 	private heartbeatTimer: ReturnType<typeof setInterval> | null = null
 	private missedPongs = 0
+	/** Pings sent, and who waits for the answer to which. Pongs come in the order of the pings. */
+	private pings = 0
+	private readonly awaitingPong: Array<{ readonly ping: number; readonly callback: () => void }> =
+		[]
 	private terminated = false
 	/** The frame limit in force until the handshake is accepted; null: none (any more). */
 	private handshakeLimit: number | null
@@ -173,6 +177,36 @@ export class WsServerTransport implements ServerTransport {
 		return typeof amount === 'number' && Number.isFinite(amount) ? amount : 0
 	}
 
+	/**
+	 * Asks with a ping: the client's WebSocket answers it by itself, and after everything that was
+	 * sent before it, for a connection keeps its order.
+	 */
+	whenReceived(callback: () => void): boolean {
+		if (typeof this.ws.ping !== 'function' || this.ws.readyState !== WS_OPEN) return false
+		try {
+			this.ping()
+		} catch {
+			// The socket is dying; its close settles everything.
+			return true
+		}
+		this.awaitingPong.push({ ping: this.pings, callback })
+		return true
+	}
+
+	/** Numbered, so that an answer to an earlier ping is not taken for one to a later. */
+	private ping(): void {
+		this.pings += 1
+		this.ws.ping?.(String(this.pings))
+	}
+
+	private receivedPong(data: unknown): void {
+		this.missedPongs = 0
+		const answered = Number.parseInt(String(data ?? ''), 10)
+		while (this.awaitingPong[0] && this.awaitingPong[0].ping <= answered) {
+			this.awaitingPong.shift()?.callback()
+		}
+	}
+
 	handshakeAccepted(): void {
 		this.handshakeLimit = null
 		this.restoreSocketLimit()
@@ -195,7 +229,7 @@ export class WsServerTransport implements ServerTransport {
 			}
 			this.missedPongs += 1
 			try {
-				this.ws.ping?.()
+				this.ping()
 			} catch {
 				// A ping on a dying socket throws; the next tick (or its close) settles it.
 			}
@@ -258,9 +292,7 @@ export class WsServerTransport implements ServerTransport {
 			}
 		})
 
-		this.ws.on('pong', () => {
-			this.missedPongs = 0
-		})
+		this.ws.on('pong', (data: unknown) => this.receivedPong(data))
 
 		this.ws.on('close', (code: unknown, reason: unknown) => {
 			this.stopHeartbeat()

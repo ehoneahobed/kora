@@ -33,8 +33,13 @@ import {
 import { BlobAccessIndex } from '../richtext/blob-access-index'
 import { BlobChunkRelay, type BlobChunkRelayStats } from '../richtext/blob-chunk-relay'
 import { YjsDocRelay } from '../richtext/yjs-doc-relay'
-import { type AwarenessCursorTarget, ClientSession } from '../session/client-session'
+import {
+	type AwarenessCursorTarget,
+	ClientSession,
+	DEFAULT_DELIVERY_BATCH_BYTES,
+} from '../session/client-session'
 import { DownloadTurns, type StoreDownloadTurns } from '../session/download-turns'
+import { LinePaces, linePaceTargetMs } from '../session/receiver-pace'
 import {
 	CombinedRateLimiter,
 	DEFAULT_MAX_OPS_PER_MINUTE,
@@ -288,6 +293,7 @@ export class KoraSyncServer {
 	private readonly deliveryMaxUnackedBytes: number | undefined
 	private readonly deliveryBatchBytes: number | undefined
 	private downloadTurns: StoreDownloadTurns
+	private readonly linePaces: LinePaces
 	private readonly perMessageDeflate: false | Record<string, unknown>
 	/**
 	 * Ingest rate limiters by device node id, shared by that node's sessions so a
@@ -531,6 +537,10 @@ export class KoraSyncServer {
 			})
 		}
 		this.deliveryBatchBytes = config.deliveryBatchBytes
+		this.linePaces = new LinePaces(
+			config.deliveryBatchBytes ?? DEFAULT_DELIVERY_BATCH_BYTES,
+			linePaceTargetMs(this.appHeartbeatIntervalMs),
+		)
 		this.downloadTurns = new DownloadTurns(config.fullDownloads).forStore('')
 		this.perMessageDeflate = resolvePerMessageDeflate(config.perMessageDeflate)
 		this.persistBlobChunk = config.persistBlobChunk ?? null
@@ -2110,6 +2120,7 @@ export class KoraSyncServer {
 				? { deliveryBatchBytes: this.deliveryBatchBytes }
 				: {}),
 			downloadTurns: this.downloadTurns,
+			linePaces: this.linePaces,
 			onClose: (sid) => {
 				this.handleSessionClose(sid)
 			},

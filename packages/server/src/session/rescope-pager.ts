@@ -52,7 +52,7 @@ export interface RescopePagerOptions {
 	/** Whether nobody waits for a page any more. */
 	readonly stopped: () => boolean
 	/** Most bytes in a page; a single larger record is sent on its own. */
-	readonly maxBytes: number
+	readonly maxBytes: () => number
 	/** The entry of a record, or null when this device is not sent it. */
 	readonly entryFor: (
 		collection: string,
@@ -88,7 +88,8 @@ export class RescopePager {
 
 	/** Read the next page. It may be empty: it covered many records this device is not sent. */
 	async page(): Promise<RescopePage> {
-		const { store, schema, maxBytes, held, current, named, entryFor } = this.options
+		const { store, schema, held, current, named, entryFor } = this.options
+		const maxBytes = this.options.maxBytes()
 		const entries: RescopeEntry[] = []
 		const counted = new Set<string>()
 		let bytes = 0

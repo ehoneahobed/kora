@@ -13,6 +13,7 @@ const WS_OPEN = 1
 interface FakeWs extends WsWebSocket {
 	bufferedAmount: number
 	pings: number
+	pinged?: string
 	terminated: boolean
 	emit(event: string, ...args: unknown[]): void
 }
@@ -30,8 +31,9 @@ function fakeWs(): FakeWs {
 		on(event, listener) {
 			listeners.set(event, [...(listeners.get(event) ?? []), listener])
 		},
-		ping() {
+		ping(data) {
 			ws.pings += 1
+			ws.pinged = data
 		},
 		terminate() {
 			ws.terminated = true
@@ -86,6 +88,26 @@ describe('WsServerTransport liveness', () => {
 		expect(ws.pings).toBe(10)
 	})
 
+	test('tells when everything sent before was received, whatever pong comes in between', () => {
+		vi.useFakeTimers()
+		const ws = fakeWs()
+		const transport = new WsServerTransport(ws, { heartbeatIntervalMs: 1_000 })
+		vi.advanceTimersByTime(1_000)
+		const heartbeat = ws.pinged
+		const received: string[] = []
+		expect(transport.whenReceived(() => received.push('first'))).toBe(true)
+		const first = ws.pinged
+		transport.whenReceived(() => received.push('second'))
+		ws.emit('pong', Buffer.from(heartbeat ?? ''))
+		expect(received).toEqual([])
+		ws.emit('pong', Buffer.from(first ?? ''))
+		expect(received).toEqual(['first'])
+		ws.emit('pong', Buffer.from(ws.pinged ?? ''))
+		expect(received).toEqual(['first', 'second'])
+		ws.readyState = 3
+		expect(transport.whenReceived(() => {})).toBe(false)
+	})
+
 	test('probing can be disabled', () => {
 		vi.useFakeTimers()
 		const ws = fakeWs()
@@ -121,6 +143,19 @@ describe('WsServerTransport liveness', () => {
 })
 
 describe('HttpServerTransport queue bound', () => {
+	test('tells that a message was received when the client polls again', () => {
+		const transport = new HttpServerTransport(new JsonMessageSerializer())
+		transport.send(message)
+		transport.send(message)
+		const received = vi.fn()
+		expect(transport.whenReceived(received)).toBe(true)
+		transport.poll()
+		transport.poll()
+		expect(received).not.toHaveBeenCalled()
+		transport.poll()
+		expect(received).toHaveBeenCalledOnce()
+	})
+
 	test('reports queued bytes and frees them as the client polls', () => {
 		const transport = new HttpServerTransport(new JsonMessageSerializer())
 		transport.send(message)

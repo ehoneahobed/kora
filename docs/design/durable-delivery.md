@@ -237,9 +237,29 @@ one batch is held to the same.
   clients ask too early. For them the server sends an own write back as an entry whenever the session
   has narrowed the view, at its start or in the middle of the stream (`ownWriteToReturn`).
   A record with an unsent delete is spared too, though it does not show: the delete may be refused.
-  And no narrowing leaves before the answer to the upload in hand, or the device would take an
-  accepted write for unsent. A record a device made itself stays only where its user may write but
+  A narrowing waits for no upload, for an app may take any time to judge one. A write of the upload
+  in hand that is already stored would be taken for unsent by the device, and nothing later in the
+  stream names it: its record is retracted with the narrowing (`unansweredWritesLeaving`). One stored
+  later is judged at its own place in the stream. Each record goes back once per narrowing, and an
+  updated device names its newest own write on the acknowledgment of the narrowing (`ownSequence`):
+  the narrowing cannot have met a later one, so nothing goes back for it. A record a device made itself stays only where its user may write but
   not read; one in a group they could read then and have lost since goes (`ownWriteLeavesGrant`).
+- **Batches follow the line.** A client hears nothing until a message is complete, and gives a line up
+  after 62.5 s of silence. A page that takes longer would start again for ever. So every page and
+  batch is as large as the device stores in about 5 s (`LinePace`): 64 KiB for a device nothing is
+  known of, then up to four times more or less each time, between one record and `deliveryBatchBytes`.
+  A line that dies under a batch lowers it too. The size is kept per device, across its sessions and
+  in memory. On a slow line two batches may be unacknowledged, not `deliveryMaxUnackedBytes`, so that a
+  loss of access does not queue behind minutes of history.
+- **Only what is lost is sent again.** A batch under way on a slow line sits in buffers the server
+  cannot see. Before it sends anything again, it asks the transport whether the first copy arrived
+  (`whenReceived`; a WebSocket ping, which a client answers by itself and in order). Only from then on
+  does the time without an acknowledgment count.
+- **One record larger than the line can carry** in 62.5 s (180 KB at 3 KB/s, after compression) cannot
+  be delivered: nothing smaller than a record is sent. The device keeps what it has, stays `syncing`,
+  and tries again with each connection. The server logs `session.record_too_large_for_line` with the
+  collection and the record. It gets through on a better line, or with a longer
+  `appHeartbeatIntervalMs` and `heartbeatIntervalMs`. Large content belongs in blobs, which go in chunks.
 - **A unit in the middle of the stream** (a connected device joins a large group) that does not fit
   ends the session, and the handshake sends it in pages.
 

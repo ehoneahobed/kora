@@ -194,6 +194,7 @@ import {
 	isParentPlaceholder,
 	parentsFirst,
 } from './placeholder'
+import { LinePace, LinePaces } from './receiver-pace'
 import { type RescopeEntry, RescopePager } from './rescope-pager'
 import {
 	type RescopeCursor,
@@ -269,6 +270,8 @@ const SCAN_BATCHES = 4
 const NO_RULES_KEY = 'none'
 /** Shortest wait before a download page that was not acknowledged is sent again. */
 const PAGE_RESEND_MS = 5_000
+/** Receipt of a message not confirmed by then: the transport's answer is taken for lost. */
+const RECEIPT_OVERDUE_MS = 2 * 60_000
 /** A download that waits this long for its device gives up its turn while others wait. */
 const PAGE_TURN_STALL_MS = 10_000
 /** Longest turn while others wait, however well it goes. The download then goes to the back. */
@@ -752,6 +755,8 @@ export interface ClientSessionOptions {
 	deliveryMaxUnackedBytes?: number
 	/** See `KoraSyncServerConfig.deliveryBatchBytes`. Defaults to 1 MiB. */
 	deliveryBatchBytes?: number
+	/** What a device's line carries, shared by its sessions. Without it each session learns anew. */
+	linePaces?: LinePaces
 	/** Turns for full downloads that take more than one page. Without it none waits. */
 	downloadTurns?: StoreDownloadTurns
 	/**
@@ -945,7 +950,11 @@ export class ClientSession {
 	/** The rules key the client is owed, see {@link OwedRulesKey}. */
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
-	private pageInFlight: { readonly messageId: string; readonly acked: () => void } | null = null
+	private pageInFlight: {
+		readonly messageId: string
+		readonly acked: () => void
+		readonly sent: OutstandingBatch
+	} | null = null
 	/** Set while a full download has the delivery chain: new operations arrived. */
 	private wakeDownload: (() => void) | null = null
 	/**
@@ -993,16 +1002,16 @@ export class ClientSession {
 	 * time), for round-trip samples. `resent` marks a re-sent range, which yields no
 	 * sample (Karn's rule: its ack cannot be matched to one transmission).
 	 */
-	private readonly unackedBatches: Array<{
-		max: number
-		sentAtMs: number
-		resent: boolean
-		bytes: number
-	}> = []
+	private readonly unackedBatches: Array<OutstandingBatch & { max: number; resent: boolean }> = []
 	/** Sum of `bytes` over {@link unackedBatches}. */
 	private unackedDeliveryBytes = 0
-	/** Size of the batch {@link sendDeliveryBatch} sent last. */
-	private lastDeliveryBatchBytes = 0
+	/** The batch {@link sendDeliveryBatch} sent last. */
+	private lastDeliveryBatch: OutstandingBatch = { bytes: 0, sentAtMs: 0, only: null }
+	/** When the client last acknowledged a batch: what was sent before had the line from then on. */
+	private lastBatchStoredAtMs = 0
+	private lineCutNoted = false
+	/** Whether the transport confirmed that the outstanding delivery arrived; null: not asked. */
+	private receipt: { arrived: boolean; readonly askedAtMs: number } | null = null
 	/**
 	 * A retransmission is queued behind a running pass. A pass paused at the unacknowledged
 	 * bound stops for it: the queue is serialized, so a pass waiting for acknowledgments that
@@ -1068,6 +1077,9 @@ export class ClientSession {
 	private readonly deliveryHighWaterBytes: number
 	private readonly deliveryMaxUnackedBytes: number
 	private readonly deliveryBatchBytes: number
+	private readonly linePaces: LinePaces
+	/** Most bytes this device is sent in one batch or page now. */
+	private pace: LinePace
 	private readonly downloadTurns: StoreDownloadTurns | null
 	/** Aborted when the session ends: a download waiting for its turn leaves the line. */
 	private readonly ended = new AbortController()
@@ -1310,6 +1322,8 @@ export class ClientSession {
 		this.deliveryMaxUnackedBytes =
 			options.deliveryMaxUnackedBytes ?? DEFAULT_DELIVERY_MAX_UNACKED_BYTES
 		this.deliveryBatchBytes = options.deliveryBatchBytes ?? DEFAULT_DELIVERY_BATCH_BYTES
+		this.linePaces = options.linePaces ?? new LinePaces(this.deliveryBatchBytes)
+		this.pace = new LinePace(this.deliveryBatchBytes)
 		this.downloadTurns = options.downloadTurns ?? null
 		this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
 		this.rateLimiterFor = options.rateLimiterFor ?? null
@@ -1713,6 +1727,7 @@ export class ClientSession {
 						),
 					)
 		if (Date.now() - this.lastDeliveryProgressAtMs < window) return
+		if (staleMs > 0 && !this.outstandingArrived()) return
 		this.rewindDelivery(options.trackStall === true)
 	}
 
@@ -1727,8 +1742,8 @@ export class ClientSession {
 		const resent = max <= this.highestSentDeliverySeq
 		if (max > this.lastSentDeliverySeq) this.lastSentDeliverySeq = max
 		if (max > this.highestSentDeliverySeq) this.highestSentDeliverySeq = max
-		const bytes = this.lastDeliveryBatchBytes
-		this.unackedBatches.push({ max, sentAtMs: now, resent, bytes })
+		const { bytes } = this.lastDeliveryBatch
+		this.unackedBatches.push({ ...this.lastDeliveryBatch, max, resent })
 		this.unackedDeliveryBytes += bytes
 		if (this.unackedBatches.length > MAX_TRACKED_UNACKED_BATCHES) {
 			this.unackedDeliveryBytes -= this.unackedBatches.shift()?.bytes ?? 0
@@ -1757,14 +1772,22 @@ export class ClientSession {
 		this.deliveryRewinds = 0
 		// An ack of a batch sent before a rewind: the re-send skips what it covers.
 		if (this.lastSentDeliverySeq < acked) this.lastSentDeliverySeq = acked
+		this.receipt = null
 		let sample: number | null = null
+		let storedBytes = 0
+		let lineFreeAtMs = this.lastBatchStoredAtMs
 		while (this.unackedBatches.length > 0) {
 			const first = this.unackedBatches[0]
 			if (!first || first.max > acked) break
 			this.unackedBatches.shift()
 			this.unackedDeliveryBytes -= first.bytes
 			sample = first.resent ? null : now - first.sentAtMs
+			if (first.resent) continue
+			if (storedBytes === 0) lineFreeAtMs = Math.max(lineFreeAtMs, first.sentAtMs)
+			storedBytes += first.bytes
 		}
+		this.lastBatchStoredAtMs = now
+		this.pace.stored(storedBytes, now - lineFreeAtMs)
 		if (sample !== null) this.recordRoundTrip(sample)
 		this.armRetransmitTimer()
 	}
@@ -1790,7 +1813,54 @@ export class ClientSession {
 	 * five minutes) and which only a fresh round-trip sample brings back down.
 	 */
 	private retransmitWindowMs(): number {
-		return Math.min(this.retransmitTimeoutMs, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
+		return Math.min(
+			// The client has it all and is storing it: that is given time.
+			this.receipt?.arrived && this.transport.whenReceived
+				? Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
+				: this.retransmitTimeoutMs,
+			MAX_DELIVERY_RETRANSMIT_BACKOFF_MS,
+		)
+	}
+
+	/**
+	 * Whether the outstanding delivery reached the client, as far as the transport can tell. Only
+	 * then does a missing acknowledgment mean that something was lost: on a slow line it may be on
+	 * its way for a long time, in buffers nobody here can see, and sending it again would take the
+	 * line from it. The wait for the acknowledgment starts over when it arrived.
+	 */
+	private outstandingArrived(): boolean {
+		if (!this.transport.whenReceived) return true
+		if (this.receipt === null) {
+			const receipt = { arrived: false, askedAtMs: Date.now() }
+			this.receipt = receipt
+			const asked = this.transport.whenReceived(() => {
+				receipt.arrived = true
+				if (this.receipt !== receipt) return
+				this.lastDeliveryProgressAtMs = Date.now()
+				this.armRetransmitTimer()
+			})
+			if (!asked) receipt.arrived = true
+		}
+		return this.receipt.arrived || Date.now() - this.receipt.askedAtMs > RECEIPT_OVERDUE_MS
+	}
+
+	/** The line went down: what it did not carry is more than it can. */
+	private noteLineCut(): void {
+		const lost = this.pageInFlight?.sent ?? this.unackedBatches[0]
+		if (!lost || this.lineCutNoted) return
+		this.lineCutNoted = true
+		const ms = Date.now() - Math.max(lost.sentAtMs, this.lastBatchStoredAtMs)
+		this.pace.cutOff(lost.bytes, ms)
+		// Nothing smaller can be sent: this record keeps the device from getting any further.
+		if (lost.only === null || ms < this.pace.hopelessMs) return
+		this.logger?.log({
+			timestamp: Date.now(),
+			level: 'warn',
+			event: 'session.record_too_large_for_line',
+			sessionId: this.sessionId,
+			nodeId: this.clientNodeId ?? undefined,
+			details: { ...lost.only, bytes: lost.bytes, waitedMs: ms },
+		})
 	}
 
 	/**
@@ -1832,6 +1902,11 @@ export class ClientSession {
 			this.armRetransmitTimer()
 			return
 		}
+		if (!this.outstandingArrived()) {
+			this.lastDeliveryProgressAtMs = Date.now()
+			this.armRetransmitTimer()
+			return
+		}
 		this.rewindDelivery(true)
 	}
 
@@ -1839,6 +1914,7 @@ export class ClientSession {
 	private clearUnackedBatches(): void {
 		this.unackedBatches.length = 0
 		this.unackedDeliveryBytes = 0
+		this.receipt = null
 	}
 
 	/** Re-send the outstanding delivery from the acknowledged position. */
@@ -1888,13 +1964,19 @@ export class ClientSession {
 	 * Wait until the transport's queued bytes drop to the high-water mark (SRV-5
 	 * backpressure), so a slow client never makes the server buffer the whole stream
 	 * in socket memory, and until enough of what was sent is acknowledged, so a client that
-	 * freezes costs at most one bounded retransmission. Resolves early when the session closes.
+	 * freezes costs at most one bounded retransmission. On a slow line that bound is two batches,
+	 * so that what is urgent (a loss of access) does not queue behind minutes of history.
+	 * Resolves early when the session closes.
 	 *
 	 * @throws DeliveryStreamInterrupted when paused at the bound with a retransmission waiting
 	 */
 	private async waitForSendWindow(): Promise<void> {
 		const overBound = (): boolean =>
-			this.deliveryMaxUnackedBytes > 0 && this.unackedDeliveryBytes > this.deliveryMaxUnackedBytes
+			this.deliveryMaxUnackedBytes > 0 &&
+			this.unackedDeliveryBytes >
+				(this.pace.full
+					? this.deliveryMaxUnackedBytes
+					: Math.min(this.deliveryMaxUnackedBytes, 2 * this.pace.bytes))
 		const interrupted = (): boolean => this.deliveryRewindRequested && overBound()
 		while (
 			this.state !== 'closed' &&
@@ -3801,6 +3883,8 @@ export class ClientSession {
 
 		this.emitter?.emit({ type: 'sync:connected', nodeId: msg.nodeId })
 
+		this.pace = this.linePaces.of(msg.nodeId)
+		this.pace.begin(() => this.noteLineCut())
 		// The ingest rate limit follows the node across reconnects (SRV-6): the node id
 		// is bound to this principal by now (claimed when auth is configured).
 		if (this.rateLimiterFor) {
@@ -4195,7 +4279,7 @@ export class ClientSession {
 			after,
 			named: this.deviceRecords(),
 			stopped: () => this.isClosed(),
-			maxBytes: this.deliveryBatchBytes,
+			maxBytes: () => this.pace.bytes,
 			entryFor: async (collection, row, foldState): Promise<RescopeEntry | null> => {
 				const entry = await this.scopeEntryForRecord(
 					triggerId,
@@ -4720,15 +4804,22 @@ export class ClientSession {
 		const progressKey = encodeRescopeProgress(progress)
 		const messageId = generateUUIDv7()
 		this.pageMessageIds.add(messageId)
-		this.pageInFlight = { messageId, acked: answer }
 		const startedAt = Date.now()
 		let sentAt = startedAt
-		let resendAfterMs = Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
+		let resendAfterMs = Math.max(
+			PAGE_RESEND_MS,
+			this.retransmitTimeoutMs,
+			2 * this.pace.lastBatchMs,
+		)
 		let resends = 0
 		const message = this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
 			messageId,
 			rulesKey: progressKey,
 		})
+		const sent = this.lastDeliveryBatch
+		this.pageInFlight = { messageId, acked: answer, sent }
+		// A page on its way over a slow line is not lost (see `outstandingArrived`).
+		let receipt = this.askReceipt()
 		while (!answered && !this.isClosed()) {
 			let timer: ReturnType<typeof setTimeout> | undefined
 			const tick = new Promise<void>((resolve) => {
@@ -4742,7 +4833,8 @@ export class ClientSession {
 			this.giveWay(place, startedAt)
 			// Still on its way out of a slow socket: not lost.
 			if (this.transportBufferedAmount() > 0) sentAt = now
-			if (now - sentAt < resendAfterMs || message === null) continue
+			const arrivedAt = receipt.at ?? sentAt + RECEIPT_OVERDUE_MS
+			if (now - Math.max(sentAt, arrivedAt) < resendAfterMs || message === null) continue
 			// The page was read a while ago: what it holds may not be the client's to read any more.
 			if (!(await this.rescopePlanStands(progress))) break
 			if (answered) break
@@ -4750,6 +4842,7 @@ export class ClientSession {
 			resendAfterMs = Math.min(resendAfterMs * 2, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
 			resends += 1
 			this.sendToClient(message)
+			receipt = this.askReceipt()
 			if (resends >= 3) {
 				this.emitter?.emit({
 					type: 'sync:delivery-stalled',
@@ -4763,8 +4856,21 @@ export class ClientSession {
 		}
 		this.pageInFlight = null
 		this.ended.signal.removeEventListener('abort', answer)
-		if (!this.isClosed()) this.clientAccessRulesKey = progressKey
+		if (!this.isClosed()) {
+			this.clientAccessRulesKey = progressKey
+			if (resends === 0) this.pace.stored(sent.bytes, Date.now() - sent.sentAtMs)
+		}
 		return place.turn
+	}
+
+	/** When the client has received what was sent so far; at once if the transport cannot tell. */
+	private askReceipt(): { at: number | null } {
+		const receipt: { at: number | null } = { at: null }
+		const asked = this.transport.whenReceived?.(() => {
+			receipt.at = Date.now()
+		})
+		if (!asked) receipt.at = Date.now()
+		return receipt
 	}
 
 	/**
@@ -6065,11 +6171,7 @@ export class ClientSession {
 		for (const operation of afterCursor) {
 			const { bytes } = this.encodeForWire(operation)
 			const batch = batches[batches.length - 1]
-			if (
-				!batch ||
-				batch.length >= this.batchSize ||
-				batchBytes + bytes > this.deliveryBatchBytes
-			) {
+			if (!batch || batch.length >= this.batchSize || batchBytes + bytes > this.pace.bytes) {
 				batches.push([operation])
 				batchBytes = bytes
 			} else {
@@ -6479,13 +6581,13 @@ export class ClientSession {
 		let full = false
 		for (const item of pending) {
 			const size = this.wireBytes(item)
-			if (end > 0 && bytes + size > this.deliveryBatchBytes) {
+			if (end > 0 && bytes + size > this.pace.bytes) {
 				full = true
 				break
 			}
 			bytes += size
 			end += 1
-			if (end >= batchSize || bytes >= this.deliveryBatchBytes) {
+			if (end >= batchSize || bytes >= this.pace.bytes) {
 				full = true
 				break
 			}
@@ -7352,7 +7454,15 @@ export class ClientSession {
 		// position (the next push or the retransmit tick), which cannot be defeated by a
 		// buffer eviction. The client re-acks a duplicate and stalls on a gap, so re-sends
 		// are always safe.
-		this.lastDeliveryBatchBytes = bytes
+		const records = slice.filter(({ operation }) => !isParentPlaceholder(operation))
+		this.lastDeliveryBatch = {
+			bytes,
+			sentAtMs: Date.now(),
+			only:
+				records.length === 1 && records[0]
+					? { collection: records[0].operation.collection, recordId: records[0].operation.recordId }
+					: null,
+		}
 		this.sendToClient(batchMsg)
 		const sentOperations = slice.filter(
 			(delivered) =>
@@ -9005,6 +9115,7 @@ export class ClientSession {
 
 	private handleTransportClose(): void {
 		if (this.state === 'closed') return
+		this.noteLineCut()
 		this.state = 'closed'
 		this.ended.abort()
 		this.clearSessionTimers()
@@ -9102,7 +9213,14 @@ interface OwedRulesKey {
 	readonly sentWith: Set<string>
 }
 
-/** A turn to send a full download, and since when it is held. */
+/** A batch or page the client has not acknowledged yet. */
+interface OutstandingBatch {
+	readonly bytes: number
+	readonly sentAtMs: number
+	/** The record it carries, when that is the only one. */
+	readonly only: { readonly collection: string; readonly recordId: string } | null
+}
+
 /** What a session remembers of the narrowing it sent last. */
 interface LastNarrowing {
 	readonly at: number
@@ -9118,6 +9236,7 @@ function newNarrowing(): LastNarrowing {
 	return { at: Date.now(), messageId: null, ownSequence: null, returned: new Set() }
 }
 
+/** A turn to send a full download, and since when it is held. */
 interface HeldTurn extends DownloadTurn {
 	readonly since: number
 }

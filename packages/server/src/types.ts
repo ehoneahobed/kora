@@ -174,8 +174,8 @@ export interface KoraSyncServerConfig {
 	/**
 	 * Most bytes of operations in one delivery batch, and in one page of a full download (what a
 	 * new device gets under access rules). `batchSize` bounds a batch by count as well. A single
-	 * larger operation is sent on its own. Defaults to 1 MiB. Keep it well below
-	 * `maxBufferedBytes`.
+	 * larger operation is sent on its own. A device on a slow line gets smaller ones, down to one
+	 * operation. Defaults to 1 MiB. Keep it well below `maxBufferedBytes`.
 	 */
 	deliveryBatchBytes?: number
 	/**
