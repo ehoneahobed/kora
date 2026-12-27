@@ -9,7 +9,7 @@ interface SyncQueueRow {
 	payload: string
 }
 
-type QueuePayload = OperationRow & { _collection: string; _sent?: 1 }
+type QueuePayload = OperationRow & { _collection: string; _sent?: 1; _epoch?: string }
 
 /**
  * Persists the outbound sync queue in `_kora_sync_queue` via the local StorageAdapter.
@@ -35,14 +35,16 @@ export class StoreQueueStorage implements QueueStorage {
 
 	/**
 	 * Flag queued operations as sent (W3 step 4: a sent op is never re-stamped by a clock
-	 * rebase). An UPDATE, never an insert: an op acknowledged meanwhile stays dequeued.
+	 * rebase), with the server's history epoch at the time. An UPDATE, never an insert: an op
+	 * acknowledged meanwhile stays dequeued.
 	 */
-	async markSent(ops: Operation[]): Promise<void> {
+	async markSent(ops: Operation[], epochs?: ReadonlyMap<string, string>): Promise<void> {
 		for (const op of ops) {
 			const payload: QueuePayload = {
 				...serializeOperation(op),
 				_collection: op.collection,
 				_sent: 1,
+				_epoch: epochs?.get(op.id),
 			}
 			await this.adapter.execute('UPDATE _kora_sync_queue SET payload = ? WHERE id = ?', [
 				JSON.stringify(payload),
@@ -52,16 +54,29 @@ export class StoreQueueStorage implements QueueStorage {
 	}
 
 	async loadSentIds(): Promise<string[]> {
+		return (await this.loadSent()).map(([id]) => id)
+	}
+
+	async loadSentEpochs(): Promise<ReadonlyMap<string, string>> {
+		const epochs = new Map<string, string>()
+		for (const [id, epoch] of await this.loadSent()) {
+			if (typeof epoch === 'string') epochs.set(id, epoch)
+		}
+		return epochs
+	}
+
+	private async loadSent(): Promise<Array<[id: string, epoch: string | undefined]>> {
 		const rows = await this.adapter.query<SyncQueueRow>('SELECT id, payload FROM _kora_sync_queue')
-		const ids: string[] = []
+		const sent: Array<[string, string | undefined]> = []
 		for (const row of rows) {
 			try {
-				if ((JSON.parse(row.payload) as QueuePayload)._sent === 1) ids.push(row.id)
+				const payload = JSON.parse(row.payload) as QueuePayload
+				if (payload._sent === 1) sent.push([row.id, payload._epoch])
 			} catch {
 				// An unreadable row is not reported as sent; load() surfaces the error.
 			}
 		}
-		return ids
+		return sent
 	}
 
 	async dequeue(ids: string[]): Promise<void> {

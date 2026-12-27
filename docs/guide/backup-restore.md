@@ -301,7 +301,8 @@ is added again under a new account, and so under a new node id. What it wrote be
 earlier account (`status.heldNodes`), also what the server had taken and lost, until the app
 decides whose it is. Work the app gives to the new account goes to the server like this:
 
-- What no server ever took goes as the new account's.
+- What no server ever took goes as the new account's. So does what was first sent after the restore
+  and never arrived.
 - What the old server had taken may be on other devices too, under its first id. The server refuses
   that id from the new account, because after the restore nothing proves whose it was. So the device
   sends a copy, with the time the change was made. A copy that inserts, deletes or sets a value
@@ -311,7 +312,8 @@ decides whose it is. Work the app gives to the new account goes to the server li
   change of a field with your own resolver. These are not sent. The device keeps them, and reports
   each as `counts-twice`: in `unrecovered` of the `sync:local-node` event with the action
   `retired-repaired`, and in `app.getSyncEngine()?.getHistoryEpoch()?.report`, which lasts until the
-  next epoch.
+  next epoch. An update that sets a value and changes a counter together is held back whole. The
+  report lists 500 changes at most; `unrecoveredCount` counts all of them.
 
 To get those back as well, [take back other devices' writes](#take-back-other-devices-writes) in the
 restore, or afterwards with another new epoch: then everything goes back under its first id.

@@ -96,6 +96,19 @@ export class ClockDevice {
 		if (!up) this.line.cut()
 	}
 
+	/** The line dies unnoticed, and what `change` makes the device send is lost with it. */
+	async sendIntoDeadLine(change: () => Promise<unknown>): Promise<void> {
+		this.line.swallowed = 0
+		this.line.dead = true
+		await change()
+		await vi.waitFor(() => expect(this.line.swallowed).toBeGreaterThan(0), {
+			timeout: 5_000,
+			interval: 2,
+		})
+		this.online(false)
+		this.line.dead = false
+	}
+
 	run<T>(call: (app: App) => T): T {
 		const app = this.app
 		if (!app) throw new Error(`${this.name} is not running`)

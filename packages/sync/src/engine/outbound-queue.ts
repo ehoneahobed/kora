@@ -41,6 +41,11 @@ export class OutboundQueue {
 	 * re-stamp it (W3 step 4). Persisted through the storage when it supports it.
 	 */
 	private readonly sent: Set<string> = new Set()
+	/**
+	 * By operation id, the history epoch the server named when the operation was first sent
+	 * (`HistoryEpochRecord.epoch`). An operation sent before any epoch was named has none.
+	 */
+	private readonly sentIn: Map<string, string> = new Map()
 	private nextBatchId = 0
 	private initialized = false
 
@@ -64,6 +69,9 @@ export class OutboundQueue {
 			for (const id of await this.storage.loadSentIds()) {
 				if (this.seen.has(id)) this.sent.add(id)
 			}
+		}
+		for (const [id, epoch] of (await this.storage.loadSentEpochs?.()) ?? []) {
+			if (this.seen.has(id)) this.sentIn.set(id, epoch)
 		}
 		this.initialized = true
 	}
@@ -196,7 +204,7 @@ export class OutboundQueue {
 		// example when a restored server needs it again).
 		for (const id of ids) {
 			this.seen.delete(id)
-			this.sent.delete(id)
+			this.forgetSent(id)
 		}
 		await this.storage.dequeue(ids)
 	}
@@ -227,7 +235,7 @@ export class OutboundQueue {
 			const ids = acknowledged.map((op) => op.id)
 			for (const id of ids) {
 				this.seen.delete(id)
-				this.sent.delete(id)
+				this.forgetSent(id)
 			}
 			await this.storage.dequeue(ids)
 		}
@@ -237,14 +245,19 @@ export class OutboundQueue {
 	/**
 	 * Record that a taken batch was put on the wire. Its operations may now be stored on
 	 * the server even if no ack ever arrives, so they are excluded from clock rebases.
+	 *
+	 * @param epoch - The history epoch of the server they go to. The first one is kept
 	 */
-	async markSent(batchId: string): Promise<void> {
+	async markSent(batchId: string, epoch?: string): Promise<void> {
 		const ops = this.inFlight.get(batchId)
 		if (!ops) return
 		const fresh = ops.filter((op) => !this.sent.has(op.id))
 		if (fresh.length === 0) return
-		for (const op of fresh) this.sent.add(op.id)
-		await this.storage.markSent?.(fresh)
+		for (const op of fresh) {
+			this.sent.add(op.id)
+			if (epoch !== undefined && !this.sentIn.has(op.id)) this.sentIn.set(op.id, epoch)
+		}
+		await this.storage.markSent?.(fresh, this.sentIn)
 	}
 
 	/** Whether this queued operation was ever put on the wire. */
@@ -253,9 +266,25 @@ export class OutboundQueue {
 	}
 
 	/**
+	 * Whether this queued operation was sent to a server with another history than `epoch`, so
+	 * that one may have stored it and passed it on. True as well when it was sent and nobody
+	 * noted to which (before the server named an epoch, or by an earlier release).
+	 */
+	wasSentBefore(opId: string, epoch: string): boolean {
+		const first = this.sentIn.get(opId)
+		return first === undefined ? this.sent.has(opId) : first !== epoch
+	}
+
+	private forgetSent(opId: string): void {
+		this.sent.delete(opId)
+		this.sentIn.delete(opId)
+	}
+
+	/**
 	 * Forget the sent flag of operations the server explicitly refused without storing
 	 * (for example a batch refused with INVALID_TIMESTAMP), so a clock rebase may re-stamp
-	 * them. In memory only: after a restart they are conservatively treated as sent.
+	 * them. In memory only: after a restart they are conservatively treated as sent. The epoch
+	 * they were first sent in stays: only the server that refused them surely lacks them.
 	 */
 	clearSent(opIds: string[]): void {
 		for (const id of opIds) this.sent.delete(id)
@@ -288,7 +317,7 @@ export class OutboundQueue {
 		this.queue = this.queue.filter((op) => !remove.has(op.id))
 		for (const id of remove) {
 			this.seen.delete(id)
-			this.sent.delete(id)
+			this.forgetSent(id)
 		}
 		for (const op of added) {
 			if (this.seen.has(op.id)) continue
@@ -373,6 +402,7 @@ export class OutboundQueue {
 		this.resort()
 		this.seen.clear()
 		this.sent.clear()
+		this.sentIn.clear()
 		for (const op of this.queue) {
 			this.seen.add(op.id)
 		}
@@ -425,7 +455,7 @@ export class OutboundQueue {
 		}
 
 		this.seen.delete(opId)
-		this.sent.delete(opId)
+		this.forgetSent(opId)
 		await this.storage.dequeue([opId])
 		return removed
 	}
@@ -457,7 +487,7 @@ export class OutboundQueue {
 		this.queue = this.queue.filter((op) => !idSet.has(op.id))
 		for (const id of ids) {
 			this.seen.delete(id)
-			this.sent.delete(id)
+			this.forgetSent(id)
 		}
 		await this.storage.dequeue(ids)
 	}

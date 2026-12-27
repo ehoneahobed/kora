@@ -9,6 +9,7 @@ import type { QueueStorage } from '../types'
 export class MemoryQueueStorage implements QueueStorage {
 	private operations: Map<string, Operation> = new Map()
 	private readonly sent = new Set<string>()
+	private readonly epochs = new Map<string, string>()
 
 	async load(): Promise<Operation[]> {
 		return [...this.operations.values()]
@@ -22,17 +23,25 @@ export class MemoryQueueStorage implements QueueStorage {
 		for (const id of ids) {
 			this.operations.delete(id)
 			this.sent.delete(id)
+			this.epochs.delete(id)
 		}
 	}
 
-	async markSent(ops: Operation[]): Promise<void> {
-		for (const op of ops) {
-			if (this.operations.has(op.id)) this.sent.add(op.id)
+	async markSent(ops: Operation[], epochs?: ReadonlyMap<string, string>): Promise<void> {
+		for (const { id } of ops) {
+			if (!this.operations.has(id)) continue
+			this.sent.add(id)
+			const epoch = epochs?.get(id)
+			if (epoch !== undefined) this.epochs.set(id, epoch)
 		}
 	}
 
 	async loadSentIds(): Promise<string[]> {
 		return [...this.sent]
+	}
+
+	async loadSentEpochs(): Promise<ReadonlyMap<string, string>> {
+		return new Map(this.epochs)
 	}
 
 	async count(): Promise<number> {

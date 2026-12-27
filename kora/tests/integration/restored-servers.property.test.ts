@@ -5,7 +5,9 @@
  * - every record and every price reaches the server and all devices;
  * - every change of a counter counts once at the server, or the device that made it says that
  *   it could not be sent;
- * - no device ever counts a change twice, also one that held it before the server lost it.
+ * - no device ever counts a change twice, also one that held it before the server lost it;
+ * - a change that was first sent after the last restore, into a line that was dead, is not held
+ *   back: no server that was replaced can have it.
  *
  * A failure prints its seed. `KORA_RESTORES_SEED=n` repeats one history,
  * `KORA_RESTORES_HISTORIES=n` runs more of them.
@@ -118,6 +120,8 @@ async function history(seed: number): Promise<void> {
 
 	const sales = new Set<string>()
 	let changes = 0
+	/** Changes first sent into a dead line, with the epoch of the server at its other end. */
+	const intoDeadLine: Array<{ change: number; epoch: number }> = []
 	let price = 1
 
 	try {
@@ -140,9 +144,25 @@ async function history(seed: number): Promise<void> {
 				log.push(`${device.name} ${what}`)
 			}
 			const action = random()
-			if (action < 0.2) {
+			if (action < 0.15) {
 				sales.add((await device.insert('sales', { n: step })).id)
 				say('sale')
+			} else if (action < 0.2) {
+				if (changes === MOST_CHANGES) continue
+				device.online(true)
+				await device.synced(10_000)
+				const change = changes++
+				await device.sendIntoDeadLine(() =>
+					device.update('items', item, { stock: op.increment(4 ** change) }),
+				)
+				intoDeadLine.push({ change, epoch })
+				say(`stock change ${change} into a dead line`)
+				if (random() < 0.7) {
+					await till.addAgain()
+					device.online(true)
+					await till.handOver()
+					say('added again, handed over')
+				}
 			} else if (action < 0.42) {
 				if (changes === MOST_CHANGES) continue
 				await device.update('items', item, { stock: op.increment(4 ** changes) })
@@ -227,6 +247,8 @@ async function history(seed: number): Promise<void> {
 			(i) => atServer[i] !== 1 && !told.has(i),
 		)
 		expect(silent, 'changes that are lost and nobody was told').toEqual([])
+		const heldBack = intoDeadLine.filter((one) => one.epoch === epoch && atServer[one.change] !== 1)
+		expect(heldBack, 'changes held back that no replaced server can have').toEqual([])
 	} catch (error) {
 		throw new Error(
 			`seed ${seed} (KORA_RESTORES_SEED=${seed}): ${error instanceof Error ? error.message : String(error)}\n${log.join('\n')}`,

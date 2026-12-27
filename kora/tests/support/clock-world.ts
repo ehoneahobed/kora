@@ -21,6 +21,12 @@ export interface Line {
 	connects: number
 	server: KoraSyncServer
 	cut: () => void
+	/** Died unnoticed: the changes the device sends arrive nowhere. */
+	dead?: boolean
+	/** How many batches of changes were sent into a dead line. */
+	swallowed?: number
+	/** What the server sends does not arrive. */
+	deaf?: boolean
 }
 
 export const world = new AsyncLocalStorage<World>()
@@ -92,7 +98,7 @@ export class LineTransport implements SyncTransport {
 		this.inner = pair.client
 		const mine = (): boolean => this.inner === pair.client
 		pair.client.onMessage((m) => {
-			if (mine()) world.run(this.device, () => this.onMsg(m))
+			if (mine() && !this.line.deaf) world.run(this.device, () => this.onMsg(m))
 		})
 		pair.client.onClose((r) => {
 			if (mine()) world.run(this.device, () => this.onCls(r))
@@ -113,6 +119,10 @@ export class LineTransport implements SyncTransport {
 	send(message: SyncMessage): void {
 		const inner = this.inner
 		if (!inner) throw new Error('not connected')
+		if (this.line.dead && message.type === 'operation-batch' && message.operations.length > 0) {
+			this.line.swallowed = (this.line.swallowed ?? 0) + 1
+			return
+		}
 		world.run(SERVER_WORLD, () => inner.send(message))
 	}
 	onMessage(h: (m: SyncMessage) => void): void {
