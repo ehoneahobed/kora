@@ -194,7 +194,7 @@ import {
 	isParentPlaceholder,
 	parentsFirst,
 } from './placeholder'
-import { LinePace, LinePaces } from './receiver-pace'
+import { LinePace, LinePaces, TELLING_BYTES } from './receiver-pace'
 import { type RescopeEntry, RescopePager } from './rescope-pager'
 import {
 	type RescopeCursor,
@@ -1009,6 +1009,8 @@ export class ClientSession {
 	private lastDeliveryBatch: OutstandingBatch = { bytes: 0, sentAtMs: 0, only: null }
 	/** When the client last acknowledged a batch: what was sent before had the line from then on. */
 	private lastBatchStoredAtMs = 0
+	/** The first batch that went out again since the client last answered one: it was too much. */
+	private resentBatch: (OutstandingBatch & { max: number }) | null = null
 	private lineCutNoted = false
 	/** Whether the transport confirmed that the outstanding delivery arrived; null: not asked. */
 	private receipt: { arrived: boolean; readonly askedAtMs: number } | null = null
@@ -1786,6 +1788,11 @@ export class ClientSession {
 			if (storedBytes === 0) lineFreeAtMs = Math.max(lineFreeAtMs, first.sentAtMs)
 			storedBytes += first.bytes
 		}
+		const late = this.resentBatch
+		if (late !== null && late.max <= acked) {
+			this.resentBatch = null
+			this.pace.storedLate(late.bytes, now - Math.max(late.sentAtMs, this.lastBatchStoredAtMs))
+		}
 		this.lastBatchStoredAtMs = now
 		this.pace.stored(storedBytes, now - lineFreeAtMs)
 		if (sample !== null) this.recordRoundTrip(sample)
@@ -1844,6 +1851,9 @@ export class ClientSession {
 		return this.receipt.arrived || Date.now() - this.receipt.askedAtMs > RECEIPT_OVERDUE_MS
 	}
 
+	/** Given to the pace of the device, which outlives this session: see {@link LinePace.end}. */
+	private readonly judgeLine = (): void => this.noteLineCut()
+
 	/** The line went down: what it did not carry is more than it can. */
 	private noteLineCut(): void {
 		const lost = this.pageInFlight?.sent ?? this.unackedBatches[0]
@@ -1852,7 +1862,8 @@ export class ClientSession {
 		const ms = Date.now() - Math.max(lost.sentAtMs, this.lastBatchStoredAtMs)
 		this.pace.cutOff(lost.bytes, ms)
 		// Nothing smaller can be sent: this record keeps the device from getting any further.
-		if (lost.only === null || ms < this.pace.hopelessMs) return
+		// (A few bytes that got no answer say that the line was dead, not that they were too many.)
+		if (lost.only === null || lost.bytes < TELLING_BYTES || ms < this.pace.hopelessMs) return
 		this.logger?.log({
 			timestamp: Date.now(),
 			level: 'warn',
@@ -1912,6 +1923,7 @@ export class ClientSession {
 
 	/** Forget the sent batches (a retransmission or a reset): nothing is outstanding by count. */
 	private clearUnackedBatches(): void {
+		this.resentBatch ??= this.unackedBatches[0] ?? null
 		this.unackedBatches.length = 0
 		this.unackedDeliveryBytes = 0
 		this.receipt = null
@@ -2020,6 +2032,8 @@ export class ClientSession {
 
 	close(reason?: string, code = 1000): void {
 		if (this.state === 'closed') return
+		this.noteLineCut()
+		this.pace.end(this.judgeLine)
 		this.state = 'closed'
 		this.ended.abort()
 		this.clearSessionTimers()
@@ -3883,8 +3897,10 @@ export class ClientSession {
 
 		this.emitter?.emit({ type: 'sync:connected', nodeId: msg.nodeId })
 
+		this.pace.end(this.judgeLine)
 		this.pace = this.linePaces.of(msg.nodeId)
-		this.pace.begin(() => this.noteLineCut())
+		// A session that ended meanwhile has nothing to report, and must not be kept.
+		if (!this.isClosed()) this.pace.begin(this.judgeLine)
 		// The ingest rate limit follows the node across reconnects (SRV-6): the node id
 		// is bound to this principal by now (claimed when auth is configured).
 		if (this.rateLimiterFor) {
@@ -4809,7 +4825,7 @@ export class ClientSession {
 		let resendAfterMs = Math.max(
 			PAGE_RESEND_MS,
 			this.retransmitTimeoutMs,
-			2 * this.pace.lastBatchMs,
+			Math.min(2 * this.pace.lastBatchMs, RECEIPT_OVERDUE_MS),
 		)
 		let resends = 0
 		const message = this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
@@ -4858,7 +4874,9 @@ export class ClientSession {
 		this.ended.signal.removeEventListener('abort', answer)
 		if (!this.isClosed()) {
 			this.clientAccessRulesKey = progressKey
-			if (resends === 0) this.pace.stored(sent.bytes, Date.now() - sent.sentAtMs)
+			const tookMs = Date.now() - sent.sentAtMs
+			if (resends === 0) this.pace.stored(sent.bytes, tookMs)
+			else this.pace.storedLate(sent.bytes, tookMs)
 		}
 		return place.turn
 	}
@@ -9116,6 +9134,7 @@ export class ClientSession {
 	private handleTransportClose(): void {
 		if (this.state === 'closed') return
 		this.noteLineCut()
+		this.pace.end(this.judgeLine)
 		this.state = 'closed'
 		this.ended.abort()
 		this.clearSessionTimers()

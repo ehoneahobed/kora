@@ -571,6 +571,65 @@ describe('while a download runs', () => {
 		)
 	})
 
+	// A proxy that answers pings itself says at once that a page arrived, on however slow a line.
+	test('after a page that had to be sent again, the next ones are smaller', async () => {
+		await setup()
+		await grant('d1')
+		const clock = controlClock()
+		const bob = newDevice()
+		let pages = 0
+		const c = connect(harness, bob, {
+			answerAfter: () => (++pages === 2 ? new Promise<void>(() => {}) : undefined),
+		})
+		await vi.waitFor(() => expect(batchesOf(c.messages)).toHaveLength(2))
+		const slow = batchesOf(c.messages)[1]
+		expect(bytesOf(slow as DownloadBatch)).toBeGreaterThan(PAGE / 2)
+		clock.advance(20_000)
+		await finished(c)
+		const again = batchesOf(c.messages).slice(2)
+		expect(again[0]?.messageId).toBe(slow?.messageId)
+		expect(bytesOf(again[1] as DownloadBatch)).toBeLessThanOrEqual(PAGE / 2)
+	})
+
+	test('and so are batches of the stream', async () => {
+		await setup()
+		await makeDocument('d2')
+		await grant('d1')
+		await lineKnown()
+		const bob = newDevice()
+		let silent = false
+		const c = connect(harness, bob, {
+			answerAfter: () => (silent ? new Promise<void>(() => {}) : undefined),
+		})
+		await finished(c)
+		const clock = controlClock()
+		const before = c.messages.length
+		silent = true
+		const edit = (body: string) =>
+			write(
+				Array.from({ length: 50 }, (_, i) => ({
+					collection: 'comments',
+					recordId: `d1-${body[0]}${i}`,
+					data: { documentId: 'd1', body, authorId: 'ann' },
+				})),
+			)
+		await edit('y'.repeat(300))
+		const sizes = (from: number): number[] =>
+			batchesOf(c.messages.slice(from)).map((m) => bytesOf(m))
+		await vi.waitFor(() => expect(Math.max(...sizes(before))).toBeGreaterThan(PAGE / 2))
+		const sent = c.messages.length
+		clock.advance(20_000)
+		silent = false
+		await vi.waitFor(() => expect(sizes(sent).length).toBeGreaterThan(0), 10_000)
+		await vi.waitFor(async () =>
+			expect(bob.watermark).toBe(await harness.store.getMaxDeliverySequence()),
+		)
+		const after = c.messages.length
+		await edit('z'.repeat(300))
+		await vi.waitFor(() => expect(sizes(after).length).toBeGreaterThan(0))
+		expect(sizes(after)[0]).toBeLessThanOrEqual(PAGE / 2)
+	})
+
 	test('a large group joined by a connected device comes in pages', async () => {
 		await setup()
 		await makeDocument('d2')
