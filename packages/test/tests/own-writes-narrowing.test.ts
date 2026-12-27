@@ -4,6 +4,7 @@
  * committed while the narrowing is under way must count too, at whatever moment it comes: nothing
  * would bring the record back, for a device is not sent its own writes.
  */
+import type { SyncMessage } from '@korajs/sync'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import {
 	CLIENT_FROM,
@@ -20,6 +21,7 @@ afterEach(async () => {
 	world = null
 })
 
+type Comments = ReturnType<Device['store']['collection']>
 const comment = (documentId: string, body = 'x'.repeat(200)): Record<string, unknown> => ({
 	documentId,
 	body,
@@ -97,7 +99,7 @@ type Moment = 'before the hide' | 'committed, not announced'
  */
 function during(
 	device: Device,
-	step: 'applyCollectionNarrowing' | 'applyScopeRetraction',
+	step: 'applyCollectionNarrowing' | 'applyScopeRetraction' | 'deferScopeRetraction',
 	moment: Moment,
 	work: () => Promise<unknown>,
 ): { done: () => boolean } {
@@ -568,4 +570,191 @@ describe('a write the server takes long to judge', () => {
 			CLIENT_FROM === undefined ? 0 : 1,
 		)
 	}, 30_000)
+})
+
+describe('a write that was stored, and the line died before the answer', () => {
+	const isAnswer = (message: SyncMessage): boolean => message.type === 'acknowledgment'
+	const retracts = (message: SyncMessage): boolean =>
+		message.type === 'operation-batch' && (message.retractions?.length ?? 0) > 0
+	const mine = async (): Promise<Row[]> =>
+		(await (world as World).rows('comments')).filter(({ body }) => String(body).startsWith('mine'))
+
+	/**
+	 * A device that has d1 and d2, whose `writes` are stored without it knowing. It is offline.
+	 * The stream has been past them, with something else.
+	 */
+	async function unanswered(
+		deliveryBatchBytes: number,
+		writes: (comments: Comments) => Promise<unknown>,
+		stored = 1,
+	): Promise<Device> {
+		const device = await setup(deliveryBatchBytes)
+		await grant('d2')
+		await device.catchUp()
+		await device.disconnect()
+		// Made offline, so that they go in one upload. The answer is lost and the line stays: the
+		// stream goes on.
+		await writes(device.store.collection('comments'))
+		device.drops = isAnswer
+		await device.connect()
+		await vi.waitFor(async () => expect(await mine()).toHaveLength(stored), 5_000)
+		await apply('update', 'comments', 'd1-0', { body: 'later' })
+		await vi.waitFor(async () => {
+			expect((await device.rows('comments')).some(({ body }) => body === 'later')).toBe(true)
+		}, 5_000)
+		await device.disconnect()
+		device.drops = () => false
+		return device
+	}
+
+	const several = async (comments: Comments): Promise<void> => {
+		await comments.insert(comment('d2', 'mine 1'))
+		await comments.insert(comment('d2', 'mine 2'))
+		await comments.update('d2-3', { body: 'mine 3' })
+		await comments.update('d2-3', { body: 'mine 4' })
+		await comments.update('d1-3', { body: 'mine 5' })
+	}
+
+	for (const [how, bytes] of Object.entries(SIZES)) {
+		test(`goes with its group, inserted, updated and several of them (${how})`, async () => {
+			const device = await unanswered(bytes, several, 4)
+			await revoke('d2')
+			await device.catchUp()
+			await narrowedTo(device, 'd1')
+			const held = await expectAll(device)
+			expect(held.find(({ id }) => id === 'd1-3')?.body).toBe('mine 5')
+		}, 40_000)
+
+		test(`goes too when a large group comes at the same time (${how})`, async () => {
+			const device = await unanswered(bytes, several, 4)
+			await revoke('d2')
+			await grant('d3')
+			await device.catchUp()
+			const held = await expectAll(device)
+			expect(held.some(({ documentId }) => documentId === 'd2')).toBe(false)
+		}, 40_000)
+
+		// Whatever arrives before the line dies again, the device is told in the end.
+		for (const [when, dies] of [
+			['before the retraction', retracts],
+			['between the retraction and the answer', isAnswer],
+			['right after the answer', null],
+		] as const) {
+			test(`goes when the line is cut again ${when} (${how})`, async () => {
+				const device = await unanswered(bytes, several, 4)
+				await revoke('d2')
+				let cut = false
+				let last = false
+				device.carries = (message) => {
+					if (dies === null ? last : dies(message)) cut = true
+					if (isAnswer(message)) last = true
+					return !cut
+				}
+				await device.connect()
+				if (dies === null) {
+					// The next message, whichever it is, finds the line dead.
+					await vi.waitFor(() => expect(last).toBe(true), 5_000)
+					await apply('update', 'comments', 'd1-0', { body: 'again' })
+				}
+				await vi.waitFor(() => expect(cut).toBe(true), 5_000)
+				await device.disconnect()
+				device.carries = () => true
+				await device.catchUp()
+				await narrowedTo(device, 'd1')
+				await expectAll(device)
+			}, 40_000)
+		}
+
+		test(`stays when the group came back meanwhile (${how})`, async () => {
+			const device = await unanswered(bytes, several, 4)
+			await revoke('d2')
+			await grant('d2')
+			await device.catchUp()
+			const held = await expectAll(device)
+			expect(held.filter(({ documentId }) => documentId === 'd2')).toHaveLength(14)
+			expect(device.received.filter(retracts)).toEqual([])
+		}, 40_000)
+	}
+
+	test('waits for its answer until the retraction arrived, so a line that dies then loses nothing', async () => {
+		const device = await unanswered(1024 * 1024, several, 4)
+		await revoke('d2')
+		let lost = false
+		device.drops = (message) => {
+			lost ||= retracts(message)
+			return retracts(message)
+		}
+		await device.connect()
+		await vi.waitFor(() => expect(lost).toBe(true), 5_000)
+		// Time enough to take in whatever else it was sent.
+		await new Promise((resolve) => setTimeout(resolve, 500))
+		await device.disconnect()
+		device.drops = () => false
+		await device.catchUp()
+		await narrowedTo(device, 'd1')
+		await expectAll(device)
+	}, 40_000)
+
+	test('goes from a device that was complete already, which then hears that it still is', async () => {
+		const device = await unanswered(1024 * 1024, several, 4)
+		await revoke('d2')
+		const before = device.received.length
+		const since = () => device.received.slice(before)
+		device.holdUploads()
+		await device.connect()
+		await vi.waitFor(() => expect(since().some(({ isFinal }) => isFinal)).toBe(true), 5_000)
+		device.releaseUploads()
+		await vi.waitFor(() => {
+			// A batch that removes records takes the device's word for being complete away.
+			const retracted = since().findIndex(retracts)
+			expect(retracted).toBeGreaterThanOrEqual(0)
+			expect(
+				since()
+					.slice(retracted)
+					.some(({ isFinal }) => isFinal),
+			).toBe(true)
+		}, 5_000)
+		await narrowedTo(device, 'd1')
+		await expectAll(device)
+	}, 40_000)
+
+	test('a retraction that got lost is sent again', async () => {
+		const device = await unanswered(1024 * 1024, several, 4)
+		await revoke('d2')
+		let lost = 0
+		device.loses = (message) => retracts(message) && lost++ === 0
+		await device.catchUp()
+		await vi.waitFor(() => expect(lost).toBeGreaterThan(1), 10_000)
+		await narrowedTo(device, 'd1')
+		await expectAll(device)
+	}, 40_000)
+
+	test.skipIf(CLIENT_FROM !== undefined)(
+		'its record stays while the device has a later write of it that is unsent',
+		async () => {
+			const device = await unanswered(1024 * 1024, (comments) =>
+				comments.update('d2-3', { body: 'mine' }),
+			)
+			await revoke('d2')
+			let edited: Promise<unknown> | null = null
+			// Written when the retraction is about to be applied, and held on its way.
+			during(device, 'deferScopeRetraction', 'before the hide', async () => {
+				device.holdUploads()
+				edited = device.store.collection('comments').update('d2-3', { body: 'mine, later' })
+				await edited
+			})
+			await device.connect()
+			await vi.waitFor(() => expect(edited).not.toBeNull(), 10_000)
+			await new Promise((resolve) => setTimeout(resolve, 500))
+			const held = await device.rows('comments')
+			expect(held.filter(({ documentId }) => documentId === 'd2').map(({ body }) => body)).toEqual([
+				'mine, later',
+			])
+			// The server refuses it: he may not write there any more.
+			device.releaseUploads()
+			await vi.waitFor(() => expect(device.refused.size).toBe(1), 10_000)
+			await narrowedTo(device, 'd1')
+		},
+		40_000,
+	)
 })
