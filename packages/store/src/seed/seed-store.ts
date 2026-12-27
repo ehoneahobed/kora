@@ -8,6 +8,7 @@ import {
 	PROVISIONAL_OPS_TABLE,
 	type RecordFolder,
 } from '../fold/record-folder'
+import { PLACEHOLDER_ID_PREFIX } from '../serialization/serializer'
 import type { Transaction } from '../types'
 
 /**
@@ -177,7 +178,15 @@ export interface PurgeOutcome {
 export async function purgeSeedsInTx(
 	tx: Transaction,
 	only?: ReadonlyArray<{ collection: string; recordId: string }>,
-	options: { writtenSeeds?: 'keep-snapshot' | 'leave' } = {},
+	options: {
+		writtenSeeds?: 'keep-snapshot' | 'leave'
+		/**
+		 * Fold a record from its log. A seed whose record only has the server's placeholder is as
+		 * unwritten as one without any operation, but others may name it: its row becomes the
+		 * hidden one the placeholder stands for instead of going away.
+		 */
+		refold?: (tx: Transaction, collection: string, recordId: string) => Promise<unknown>
+	} = {},
 ): Promise<PurgeOutcome> {
 	const all = await listSeedsInTx(tx)
 	const wanted =
@@ -186,8 +195,9 @@ export async function purgeSeedsInTx(
 	for (const seed of all) {
 		if (wanted !== null && !wanted.has(`${seed.collection}\u0000${seed.recordId}`)) continue
 		const ops = await tx.query<{ n: number }>(
-			`SELECT COUNT(*) AS n FROM ${quoteIdent(`_kora_ops_${seed.collection}`)} WHERE record_id = ?`,
-			[seed.recordId],
+			`SELECT COUNT(*) AS n FROM ${quoteIdent(`_kora_ops_${seed.collection}`)}
+       WHERE record_id = ? AND substr(id, 1, ?) <> ?`,
+			[seed.recordId, PLACEHOLDER_ID_PREFIX.length, PLACEHOLDER_ID_PREFIX],
 		)
 		// `leave`: a seed the device wrote to stays exactly as it is (its marker too).
 		if ((ops[0]?.n ?? 0) > 0 && options.writtenSeeds === 'leave') continue
@@ -207,7 +217,15 @@ export async function purgeSeedsInTx(
 			seed.collection,
 			seed.recordId,
 		])
-		await tx.execute(`DELETE FROM ${quoteIdent(seed.collection)} WHERE id = ?`, [seed.recordId])
+		const placeholders = await tx.query<{ n: number }>(
+			`SELECT COUNT(*) AS n FROM ${quoteIdent(`_kora_ops_${seed.collection}`)} WHERE record_id = ?`,
+			[seed.recordId],
+		)
+		if ((placeholders[0]?.n ?? 0) > 0 && options.refold) {
+			await options.refold(tx, seed.collection, seed.recordId)
+		} else {
+			await tx.execute(`DELETE FROM ${quoteIdent(seed.collection)} WHERE id = ?`, [seed.recordId])
+		}
 		outcome.removed.push(seed)
 	}
 	return outcome

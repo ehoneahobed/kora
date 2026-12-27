@@ -395,3 +395,41 @@ test('access rules taken away half way: the device gets everything and says so',
 	const again = device.received.slice(before).flatMap((batch) => batch.operations)
 	expect(again).toEqual([])
 }, 30_000)
+
+// Released clients let go of what was read when anything arrives for the record.
+test.skipIf(CLIENT_FROM !== undefined)(
+	'a record shown from a direct read stays in view while others that name it arrive first',
+	async () => {
+		await setup(PAGED)
+		await write('insert', 'labels/p', { name: 'shown' })
+		for (let i = 10; i < 25; i++) await write('insert', `comments/c${i}`, comment({ labelId: 'p' }))
+		await grant('d1')
+		const device = await newDevice()
+		const at = { wallTime: 1_000, logical: 0, nodeId: 'server' }
+		const seen = { frontier: 1, grantKey: 'g' }
+		await device.store.seedRecords(
+			[
+				{
+					collection: 'labels',
+					id: 'p',
+					values: { name: 'shown', kindId: null },
+					fieldVersions: { name: at },
+					created: at,
+					latest: at,
+				},
+			],
+			seen,
+		)
+		const labels = async () => (await device.rows('labels')).map(({ id }) => id)
+		let hidden = 0
+		for (let cut = 1; cut <= 4; cut++) {
+			await device.connect(cut)
+			await until(() => !device.connected(), 'the line to be cut')
+			if ((await labels()).length === 0) hidden += 1
+		}
+		expect(hidden).toBe(0)
+		await device.catchUp()
+		await expectAll(device)
+	},
+	30_000,
+)

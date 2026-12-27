@@ -302,6 +302,44 @@ describe('streamed delivery (SRV-5)', () => {
 		expect(batches(messages).filter((b) => b.baseDeliverySequence === 0)).toHaveLength(2)
 	})
 
+	test('a delivery is sent again only once the transport says that it arrived', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'Date'] })
+		const store = await seededStore(4)
+		const waiting: (() => void)[] = []
+		const { client, messages, session } = start(
+			store,
+			{},
+			(inner): ServerTransport => ({
+				send: (message: SyncMessage) => inner.send(message),
+				onMessage: (handler) => inner.onMessage(handler),
+				onClose: (handler) => inner.onClose(handler),
+				onError: (handler) => inner.onError(handler),
+				isConnected: () => inner.isConnected(),
+				close: (code, reason) => inner.close(code, reason),
+				whenReceived: (callback) => {
+					waiting.push(callback)
+					return true
+				},
+			}),
+		)
+		client.send(handshake())
+		await vi.advanceTimersByTimeAsync(0)
+		const sent = batches(messages).length
+		// A minute on a slow line, with the timers and the poll that look after it.
+		for (let i = 0; i < 30; i++) {
+			await vi.advanceTimersByTimeAsync(2_000)
+			session.pushDeliveryStreamIfSupported(2_000, { serverFrontier: 4 })
+		}
+		expect(batches(messages)).toHaveLength(sent)
+		expect(waiting).toHaveLength(1)
+		// It is there. From now on an answer can be expected, if the client can store it.
+		waiting[0]?.()
+		await vi.advanceTimersByTimeAsync(4_000)
+		expect(batches(messages)).toHaveLength(sent)
+		await vi.advanceTimersByTimeAsync(2_000)
+		expect(batches(messages).length).toBeGreaterThan(sent)
+	})
+
 	test('a retransmission waits for a pass under the bound to finish', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'Date'] })
 		const store = await seededStore(12)

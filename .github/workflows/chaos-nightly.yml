@@ -34,6 +34,57 @@ jobs:
       - name: Run nightly chaos convergence suite
         run: pnpm chaos:nightly
 
+  # A server is updated before the devices are. These suites, which `pnpm test` runs with devices of
+  # this checkout, run here with those of a release. Add a release to the list when it is published.
+  released-clients:
+    runs-on: ubuntu-24.04 # pinned during the 26.04 rollout (Playwright has no 26.04 Chromium yet)
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        release:
+          - v1.0.0-beta.15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout ${{ matrix.release }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.release }}
+          path: released
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      # Out of the checkout, so that neither workspace sees the other.
+      - name: Build the release
+        run: |
+          mv released "$RUNNER_TEMP/released"
+          cd "$RUNNER_TEMP/released"
+          pnpm install --frozen-lockfile
+          pnpm exec turbo run build --filter='korajs...'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace packages
+        run: pnpm exec turbo run build --filter='@korajs/test...'
+
+      - name: Devices of ${{ matrix.release }} with this server
+        env:
+          KORA_CONVERGENCE_CLIENT: ${{ runner.temp }}/released
+        run: pnpm --filter @korajs/test test:released-client
+
   # S3 (docs/design/first-visit-parity.md, round 7): the exhaustive hop sweep of the delivery
   # position. Every await of a delivery batch is a numbered hop; every dropper (scope change,
   # subset change, stop, reconnect, closed transport, sign-in of another user, full resync, ...)

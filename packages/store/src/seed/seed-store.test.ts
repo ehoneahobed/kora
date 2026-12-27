@@ -1,7 +1,8 @@
-import type { HLCTimestamp } from '@korajs/core'
+import type { HLCTimestamp, Operation } from '@korajs/core'
 import { defineSchema, t } from '@korajs/core'
 import { afterEach, describe, expect, test } from 'vitest'
 import { BetterSqlite3Adapter } from '../adapters/better-sqlite3-adapter'
+import { deserializeOperationWithCollection } from '../serialization/serializer'
 import { Store } from '../store/store'
 import type { SeedInput } from './seed-store'
 
@@ -10,6 +11,16 @@ const schema = defineSchema({
 	collections: {
 		todos: {
 			fields: { title: t.string(), done: t.boolean().default(false), tags: t.array(t.string()) },
+		},
+		notes: { fields: { text: t.string(), todoId: t.string() } },
+	},
+	relations: {
+		noteTodo: {
+			from: 'notes',
+			field: 'todoId',
+			to: 'todos',
+			type: 'many-to-one',
+			onDelete: 'no-action',
 		},
 	},
 })
@@ -231,6 +242,81 @@ describe('a remote operation reaching a seeded record (I3)', () => {
 		expect(await store.listSeeds()).toEqual([])
 		expect(await store.collection('todos').findById('r1')).toMatchObject({ title: 'A', done: true })
 		expect(await adapter.query('SELECT * FROM _kora_fold_snapshot')).toEqual([])
+	})
+
+	describe('that is only a place for it, because another record names it', () => {
+		const place = {
+			...remote('insert', 'r1', {}, 0),
+			id: 'scope-entry-parent-r1',
+			nodeId: 'kora:scope-entry',
+			fieldVersions: {},
+			foldState: deserializeOperationWithCollection(
+				{
+					id: 'scope-entry-parent-r1',
+					node_id: 'kora:scope-entry',
+					type: 'insert',
+					record_id: 'r1',
+					data: '{}',
+					previous_data: null,
+					timestamp: '000000000000000:00000:kora:scope-entry',
+					sequence_number: 0,
+					causal_deps: '[]',
+					schema_version: 1,
+				},
+				'todos',
+			).foldState,
+		} as Operation
+		const note = {
+			...remote('insert', 'n1', { text: 'about it', todoId: 'r1' }, 50),
+			collection: 'notes',
+		}
+		const told = async (): Promise<Store> => {
+			const store = await newStore()
+			await store.seedRecords([seed('r1', { title: 'A' }, 100)], META)
+			await store.applyRemoteOperation(place)
+			await store.applyRemoteOperation(note)
+			return store
+		}
+		const title = async (store: Store) =>
+			(await store.collection('todos').findById('r1'))?.title ?? null
+
+		test('the record stays as it was read, until its real one arrives', async () => {
+			const store = await told()
+			expect(await title(store)).toBe('A')
+			expect((await store.listSeeds()).map((s) => s.recordId)).toEqual(['r1'])
+			await store.applyRemoteOperation(
+				remote('insert', 'r1', { title: 'B', done: false, tags: [] }, 200),
+			)
+			expect(await title(store)).toBe('B')
+			expect(await store.listSeeds()).toEqual([])
+		})
+
+		test.each([
+			['all seeds go', (store: Store) => store.purgeSeeds()],
+			['the grant changed', (store: Store) => store.purgeSeedsExceptGrant('g2')],
+		])('the record goes when %s, and what names it stays', async (_when, purge) => {
+			const store = await told()
+			await purge(store)
+			expect(await title(store)).toBeNull()
+			expect(await store.listSeeds()).toEqual([])
+			expect(await store.collection('notes').where({}).exec()).toHaveLength(1)
+			await store.applyRemoteOperation(
+				remote('insert', 'r1', { title: 'B', done: false, tags: [] }, 200),
+			)
+			expect(await title(store)).toBe('B')
+		})
+
+		test('an edit the user made to it is kept', async () => {
+			const store = await told()
+			await store.collection('todos').update('r1', { done: true })
+			await store.applyRemoteOperation(
+				remote('insert', 'r1', { title: 'B', done: false, tags: [] }, 200),
+			)
+			expect(await store.collection('todos').findById('r1')).toMatchObject({
+				title: 'B',
+				done: true,
+			})
+		})
 	})
 
 	test('operations for other records leave seeds alone', async () => {

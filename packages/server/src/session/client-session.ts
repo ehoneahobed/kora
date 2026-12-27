@@ -198,6 +198,7 @@ import {
 	isParentPlaceholder,
 	parentsFirst,
 } from './placeholder'
+import { LinePace, LinePaces } from './receiver-pace'
 import { type RescopeEntry, RescopePager } from './rescope-pager'
 import {
 	type RescopeCursor,
@@ -273,6 +274,8 @@ const SCAN_BATCHES = 4
 const NO_RULES_KEY = 'none'
 /** Shortest wait before a download page that was not acknowledged is sent again. */
 const PAGE_RESEND_MS = 5_000
+/** Receipt of a message not confirmed by then: the transport's answer is taken for lost. */
+const RECEIPT_OVERDUE_MS = 2 * 60_000
 /** A download that waits this long for its device gives up its turn while others wait. */
 const PAGE_TURN_STALL_MS = 10_000
 /** Longest turn while others wait, however well it goes. The download then goes to the back. */
@@ -756,6 +759,8 @@ export interface ClientSessionOptions {
 	deliveryMaxUnackedBytes?: number
 	/** See `KoraSyncServerConfig.deliveryBatchBytes`. Defaults to 1 MiB. */
 	deliveryBatchBytes?: number
+	/** What a device's line carries, shared by its sessions. Without it each session learns anew. */
+	linePaces?: LinePaces
 	/** Turns for full downloads that take more than one page. Without it none waits. */
 	downloadTurns?: StoreDownloadTurns
 	/**
@@ -942,14 +947,18 @@ export class ClientSession {
 	 * the unit gave it, not only what its watermark tells.
 	 */
 	private baseUnit: BaseUnit | null = null
-	/** Settles when the upload being applied is answered. Uploads never wait for the stream. */
-	private uploadInHand: Promise<void> = Promise.resolve()
-	/** When this session last sent the client a narrowing, at the start or in the stream. */
-	private narrowingSentAt: number | null = null
+	/** The writes of the upload being applied, until the client has its answer. */
+	private unansweredUpload: readonly Operation[] = []
+	/** The client's last narrowing, at the start or in the stream (see `ownWriteToReturn`). */
+	private lastNarrowing: LastNarrowing | null = null
 	/** The rules key the client is owed, see {@link OwedRulesKey}. */
 	private owedKey: OwedRulesKey | null = null
 	/** The download page the client has not acknowledged yet. */
-	private pageInFlight: { readonly messageId: string; readonly acked: () => void } | null = null
+	private pageInFlight: {
+		readonly messageId: string
+		readonly acked: () => void
+		readonly sent: OutstandingBatch
+	} | null = null
 	/** Set while a full download has the delivery chain: new operations arrived. */
 	private wakeDownload: (() => void) | null = null
 	/**
@@ -997,16 +1006,16 @@ export class ClientSession {
 	 * time), for round-trip samples. `resent` marks a re-sent range, which yields no
 	 * sample (Karn's rule: its ack cannot be matched to one transmission).
 	 */
-	private readonly unackedBatches: Array<{
-		max: number
-		sentAtMs: number
-		resent: boolean
-		bytes: number
-	}> = []
+	private readonly unackedBatches: Array<OutstandingBatch & { max: number; resent: boolean }> = []
 	/** Sum of `bytes` over {@link unackedBatches}. */
 	private unackedDeliveryBytes = 0
-	/** Size of the batch {@link sendDeliveryBatch} sent last. */
-	private lastDeliveryBatchBytes = 0
+	/** The batch {@link sendDeliveryBatch} sent last. */
+	private lastDeliveryBatch: OutstandingBatch = { bytes: 0, sentAtMs: 0, only: null }
+	/** When the client last acknowledged a batch: what was sent before had the line from then on. */
+	private lastBatchStoredAtMs = 0
+	private lineCutNoted = false
+	/** Whether the transport confirmed that the outstanding delivery arrived; null: not asked. */
+	private receipt: { arrived: boolean; readonly askedAtMs: number } | null = null
 	/**
 	 * A retransmission is queued behind a running pass. A pass paused at the unacknowledged
 	 * bound stops for it: the queue is serialized, so a pass waiting for acknowledgments that
@@ -1072,6 +1081,9 @@ export class ClientSession {
 	private readonly deliveryHighWaterBytes: number
 	private readonly deliveryMaxUnackedBytes: number
 	private readonly deliveryBatchBytes: number
+	private readonly linePaces: LinePaces
+	/** Most bytes this device is sent in one batch or page now. */
+	private pace: LinePace
 	private readonly downloadTurns: StoreDownloadTurns | null
 	/** Aborted when the session ends: a download waiting for its turn leaves the line. */
 	private readonly ended = new AbortController()
@@ -1314,6 +1326,8 @@ export class ClientSession {
 		this.deliveryMaxUnackedBytes =
 			options.deliveryMaxUnackedBytes ?? DEFAULT_DELIVERY_MAX_UNACKED_BYTES
 		this.deliveryBatchBytes = options.deliveryBatchBytes ?? DEFAULT_DELIVERY_BATCH_BYTES
+		this.linePaces = options.linePaces ?? new LinePaces(this.deliveryBatchBytes)
+		this.pace = new LinePace(this.deliveryBatchBytes)
 		this.downloadTurns = options.downloadTurns ?? null
 		this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
 		this.rateLimiterFor = options.rateLimiterFor ?? null
@@ -1717,6 +1731,7 @@ export class ClientSession {
 						),
 					)
 		if (Date.now() - this.lastDeliveryProgressAtMs < window) return
+		if (staleMs > 0 && !this.outstandingArrived()) return
 		this.rewindDelivery(options.trackStall === true)
 	}
 
@@ -1731,8 +1746,8 @@ export class ClientSession {
 		const resent = max <= this.highestSentDeliverySeq
 		if (max > this.lastSentDeliverySeq) this.lastSentDeliverySeq = max
 		if (max > this.highestSentDeliverySeq) this.highestSentDeliverySeq = max
-		const bytes = this.lastDeliveryBatchBytes
-		this.unackedBatches.push({ max, sentAtMs: now, resent, bytes })
+		const { bytes } = this.lastDeliveryBatch
+		this.unackedBatches.push({ ...this.lastDeliveryBatch, max, resent })
 		this.unackedDeliveryBytes += bytes
 		if (this.unackedBatches.length > MAX_TRACKED_UNACKED_BATCHES) {
 			this.unackedDeliveryBytes -= this.unackedBatches.shift()?.bytes ?? 0
@@ -1761,14 +1776,22 @@ export class ClientSession {
 		this.deliveryRewinds = 0
 		// An ack of a batch sent before a rewind: the re-send skips what it covers.
 		if (this.lastSentDeliverySeq < acked) this.lastSentDeliverySeq = acked
+		this.receipt = null
 		let sample: number | null = null
+		let storedBytes = 0
+		let lineFreeAtMs = this.lastBatchStoredAtMs
 		while (this.unackedBatches.length > 0) {
 			const first = this.unackedBatches[0]
 			if (!first || first.max > acked) break
 			this.unackedBatches.shift()
 			this.unackedDeliveryBytes -= first.bytes
 			sample = first.resent ? null : now - first.sentAtMs
+			if (first.resent) continue
+			if (storedBytes === 0) lineFreeAtMs = Math.max(lineFreeAtMs, first.sentAtMs)
+			storedBytes += first.bytes
 		}
+		this.lastBatchStoredAtMs = now
+		this.pace.stored(storedBytes, now - lineFreeAtMs)
 		if (sample !== null) this.recordRoundTrip(sample)
 		this.armRetransmitTimer()
 	}
@@ -1794,7 +1817,54 @@ export class ClientSession {
 	 * five minutes) and which only a fresh round-trip sample brings back down.
 	 */
 	private retransmitWindowMs(): number {
-		return Math.min(this.retransmitTimeoutMs, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
+		return Math.min(
+			// The client has it all and is storing it: that is given time.
+			this.receipt?.arrived && this.transport.whenReceived
+				? Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
+				: this.retransmitTimeoutMs,
+			MAX_DELIVERY_RETRANSMIT_BACKOFF_MS,
+		)
+	}
+
+	/**
+	 * Whether the outstanding delivery reached the client, as far as the transport can tell. Only
+	 * then does a missing acknowledgment mean that something was lost: on a slow line it may be on
+	 * its way for a long time, in buffers nobody here can see, and sending it again would take the
+	 * line from it. The wait for the acknowledgment starts over when it arrived.
+	 */
+	private outstandingArrived(): boolean {
+		if (!this.transport.whenReceived) return true
+		if (this.receipt === null) {
+			const receipt = { arrived: false, askedAtMs: Date.now() }
+			this.receipt = receipt
+			const asked = this.transport.whenReceived(() => {
+				receipt.arrived = true
+				if (this.receipt !== receipt) return
+				this.lastDeliveryProgressAtMs = Date.now()
+				this.armRetransmitTimer()
+			})
+			if (!asked) receipt.arrived = true
+		}
+		return this.receipt.arrived || Date.now() - this.receipt.askedAtMs > RECEIPT_OVERDUE_MS
+	}
+
+	/** The line went down: what it did not carry is more than it can. */
+	private noteLineCut(): void {
+		const lost = this.pageInFlight?.sent ?? this.unackedBatches[0]
+		if (!lost || this.lineCutNoted) return
+		this.lineCutNoted = true
+		const ms = Date.now() - Math.max(lost.sentAtMs, this.lastBatchStoredAtMs)
+		this.pace.cutOff(lost.bytes, ms)
+		// Nothing smaller can be sent: this record keeps the device from getting any further.
+		if (lost.only === null || ms < this.pace.hopelessMs) return
+		this.logger?.log({
+			timestamp: Date.now(),
+			level: 'warn',
+			event: 'session.record_too_large_for_line',
+			sessionId: this.sessionId,
+			nodeId: this.clientNodeId ?? undefined,
+			details: { ...lost.only, bytes: lost.bytes, waitedMs: ms },
+		})
 	}
 
 	/**
@@ -1836,6 +1906,11 @@ export class ClientSession {
 			this.armRetransmitTimer()
 			return
 		}
+		if (!this.outstandingArrived()) {
+			this.lastDeliveryProgressAtMs = Date.now()
+			this.armRetransmitTimer()
+			return
+		}
 		this.rewindDelivery(true)
 	}
 
@@ -1843,6 +1918,7 @@ export class ClientSession {
 	private clearUnackedBatches(): void {
 		this.unackedBatches.length = 0
 		this.unackedDeliveryBytes = 0
+		this.receipt = null
 	}
 
 	/** Re-send the outstanding delivery from the acknowledged position. */
@@ -1892,13 +1968,19 @@ export class ClientSession {
 	 * Wait until the transport's queued bytes drop to the high-water mark (SRV-5
 	 * backpressure), so a slow client never makes the server buffer the whole stream
 	 * in socket memory, and until enough of what was sent is acknowledged, so a client that
-	 * freezes costs at most one bounded retransmission. Resolves early when the session closes.
+	 * freezes costs at most one bounded retransmission. On a slow line that bound is two batches,
+	 * so that what is urgent (a loss of access) does not queue behind minutes of history.
+	 * Resolves early when the session closes.
 	 *
 	 * @throws DeliveryStreamInterrupted when paused at the bound with a retransmission waiting
 	 */
 	private async waitForSendWindow(): Promise<void> {
 		const overBound = (): boolean =>
-			this.deliveryMaxUnackedBytes > 0 && this.unackedDeliveryBytes > this.deliveryMaxUnackedBytes
+			this.deliveryMaxUnackedBytes > 0 &&
+			this.unackedDeliveryBytes >
+				(this.pace.full
+					? this.deliveryMaxUnackedBytes
+					: Math.min(this.deliveryMaxUnackedBytes, 2 * this.pace.bytes))
 		const interrupted = (): boolean => this.deliveryRewindRequested && overBound()
 		while (
 			this.state !== 'closed' &&
@@ -2569,6 +2651,12 @@ export class ClientSession {
 				}
 				if (this.historyEpoch !== null && message.historyEpoch === this.historyEpoch) {
 					this.historyState = 'followed'
+				}
+				if (
+					this.lastNarrowing?.messageId === message.acknowledgedMessageId &&
+					Number.isSafeInteger(message.ownSequence)
+				) {
+					this.lastNarrowing.ownSequence = message.ownSequence ?? null
 				}
 				if (this.pageMessageIds.has(message.acknowledgedMessageId)) {
 					if (this.pageInFlight?.messageId === message.acknowledgedMessageId) {
@@ -3801,6 +3889,8 @@ export class ClientSession {
 
 		this.emitter?.emit({ type: 'sync:connected', nodeId: msg.nodeId })
 
+		this.pace = this.linePaces.of(msg.nodeId)
+		this.pace.begin(() => this.noteLineCut())
 		// The ingest rate limit follows the node across reconnects (SRV-6): the node id
 		// is bound to this principal by now (claimed when auth is configured).
 		if (this.rateLimiterFor) {
@@ -4195,7 +4285,7 @@ export class ClientSession {
 			after,
 			named: this.deviceRecords(),
 			stopped: () => this.isClosed(),
-			maxBytes: this.deliveryBatchBytes,
+			maxBytes: () => this.pace.bytes,
 			entryFor: async (collection, row, foldState): Promise<RescopeEntry | null> => {
 				const entry = await this.scopeEntryForRecord(
 					triggerId,
@@ -4305,8 +4395,8 @@ export class ClientSession {
 			held: live,
 			entries: { held: basis.held, current: basis.current, throughSeq: through },
 			narrowed: basis.narrowing !== null || progress !== null,
-			sentAt: now,
 		}
+		if (unit.narrowed) this.lastNarrowing = newNarrowing()
 		const plan: RescopeProgress = {
 			digest: await this.rescopePlanDigest(rulesKey, base, through, full),
 			rulesKey,
@@ -4720,15 +4810,22 @@ export class ClientSession {
 		const progressKey = encodeRescopeProgress(progress)
 		const messageId = generateUUIDv7()
 		this.pageMessageIds.add(messageId)
-		this.pageInFlight = { messageId, acked: answer }
 		const startedAt = Date.now()
 		let sentAt = startedAt
-		let resendAfterMs = Math.max(PAGE_RESEND_MS, this.retransmitTimeoutMs)
+		let resendAfterMs = Math.max(
+			PAGE_RESEND_MS,
+			this.retransmitTimeoutMs,
+			2 * this.pace.lastBatchMs,
+		)
 		let resends = 0
 		const message = this.sendDeliveryBatch(items, watermark, watermark, 0, false, null, {
 			messageId,
 			rulesKey: progressKey,
 		})
+		const sent = this.lastDeliveryBatch
+		this.pageInFlight = { messageId, acked: answer, sent }
+		// A page on its way over a slow line is not lost (see `outstandingArrived`).
+		let receipt = this.askReceipt()
 		while (!answered && !this.isClosed()) {
 			let timer: ReturnType<typeof setTimeout> | undefined
 			const tick = new Promise<void>((resolve) => {
@@ -4742,7 +4839,8 @@ export class ClientSession {
 			this.giveWay(place, startedAt)
 			// Still on its way out of a slow socket: not lost.
 			if (this.transportBufferedAmount() > 0) sentAt = now
-			if (now - sentAt < resendAfterMs || message === null) continue
+			const arrivedAt = receipt.at ?? sentAt + RECEIPT_OVERDUE_MS
+			if (now - Math.max(sentAt, arrivedAt) < resendAfterMs || message === null) continue
 			// The page was read a while ago: what it holds may not be the client's to read any more.
 			if (!(await this.rescopePlanStands(progress))) break
 			if (answered) break
@@ -4750,6 +4848,7 @@ export class ClientSession {
 			resendAfterMs = Math.min(resendAfterMs * 2, MAX_DELIVERY_RETRANSMIT_BACKOFF_MS)
 			resends += 1
 			this.sendToClient(message)
+			receipt = this.askReceipt()
 			if (resends >= 3) {
 				this.emitter?.emit({
 					type: 'sync:delivery-stalled',
@@ -4763,8 +4862,21 @@ export class ClientSession {
 		}
 		this.pageInFlight = null
 		this.ended.signal.removeEventListener('abort', answer)
-		if (!this.isClosed()) this.clientAccessRulesKey = progressKey
+		if (!this.isClosed()) {
+			this.clientAccessRulesKey = progressKey
+			if (resends === 0) this.pace.stored(sent.bytes, Date.now() - sent.sentAtMs)
+		}
 		return place.turn
+	}
+
+	/** When the client has received what was sent so far; at once if the transport cannot tell. */
+	private askReceipt(): { at: number | null } {
+		const receipt: { at: number | null } = { at: null }
+		const asked = this.transport.whenReceived?.(() => {
+			receipt.at = Date.now()
+		})
+		if (!asked) receipt.at = Date.now()
+		return receipt
 	}
 
 	/**
@@ -4992,14 +5104,10 @@ export class ClientSession {
 
 	private async handleOperationBatch(msg: OperationBatchMessage): Promise<void> {
 		const applied: Operation[] = []
-		let answered = (): void => {}
-		this.uploadInHand = new Promise((resolve) => {
-			answered = resolve
-		})
 		try {
 			await this.ingestOperationBatch(msg, applied)
 		} finally {
-			answered()
+			this.unansweredUpload = []
 			// Relay only newly applied operations to other sessions (and hand them to the
 			// server's onOperationsCommitted handlers). Also when the batch stopped early (the
 			// session ended because a grant went away, or a store call failed): what it
@@ -5069,6 +5177,7 @@ export class ClientSession {
 			} = this.serializer.decodeOperation(s)
 			return op
 		})
+		this.unansweredUpload = operations
 		let acknowledgedThrough = 0
 		let canAdvanceAck = true
 		let uniqueOperations = 0
@@ -6080,11 +6189,7 @@ export class ClientSession {
 		for (const operation of afterCursor) {
 			const { bytes } = this.encodeForWire(operation)
 			const batch = batches[batches.length - 1]
-			if (
-				!batch ||
-				batch.length >= this.batchSize ||
-				batchBytes + bytes > this.deliveryBatchBytes
-			) {
+			if (!batch || batch.length >= this.batchSize || batchBytes + bytes > this.pace.bytes) {
 				batches.push([operation])
 				batchBytes = bytes
 			} else {
@@ -6151,7 +6256,10 @@ export class ClientSession {
 		rescopeAtBase = finalizeWhenEmpty,
 		besideDownloadTo: number | null = null,
 	): Promise<{ sentOperations: number; maxScanned: number }> {
-		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) this.deviceRecords().forget()
+		if (rescopeAtBase || this.namedRecordsUpTo !== fromDeliverySeq) {
+			this.deviceRecords().forget()
+			this.lastNarrowing?.returned.clear()
+		}
 		// Until this pass ends well, nobody knows how much of it the client got.
 		this.namedRecordsUpTo = null
 		const batchSize = Math.max(this.batchSize, 1)
@@ -6253,9 +6361,6 @@ export class ClientSession {
 			// Every operation at or below `max` is committed (sequences follow commit order), so
 			// the newest one there is fixed: the client's proof of which log it is in step with.
 			const anchor = this.store.getDeliveryAnchor ? await this.store.getDeliveryAnchor(max) : null
-			// A write accepted before its author lost the group is acknowledged before they hear of
-			// the loss: a client keeps the records whose writes it takes for unsent.
-			if (slice.some((item) => item.accessNarrowing !== undefined)) await this.uploadInHand
 			this.sendDeliveryBatch(
 				slice,
 				base,
@@ -6302,6 +6407,7 @@ export class ClientSession {
 				maxScanned = fromDeliverySeq
 				run.heldWrites = undefined
 				this.deviceRecords().forget()
+				this.lastNarrowing?.returned.clear()
 				if (run.asOfSeq !== null) {
 					run.held = intervalsAsOf(this.accessIntervals, fromDeliverySeq)
 					run.asOfSeq = fromDeliverySeq
@@ -6493,13 +6599,13 @@ export class ClientSession {
 		let full = false
 		for (const item of pending) {
 			const size = this.wireBytes(item)
-			if (end > 0 && bytes + size > this.deliveryBatchBytes) {
+			if (end > 0 && bytes + size > this.pace.bytes) {
 				full = true
 				break
 			}
 			bytes += size
 			end += 1
-			if (end >= batchSize || bytes >= this.deliveryBatchBytes) {
+			if (end >= batchSize || bytes >= this.pace.bytes) {
 				full = true
 				break
 			}
@@ -6725,6 +6831,10 @@ export class ClientSession {
 				if (this.accessGrant !== null) {
 					unit = await this.rescopeUnitFor(run, delivered.deliverySequence, delivered.operation.id)
 					if (run.pagedUnitAt !== undefined) return deliverable
+					if (unit.some((item) => item.accessNarrowing !== undefined)) {
+						this.lastNarrowing = newNarrowing()
+						unit.push(...(await this.unansweredWritesLeaving(delivered.deliverySequence)))
+					}
 					deliverable.push(...unit)
 				}
 				if (run.splitOnUnit === true) run.stoppedAfter = delivered.deliverySequence
@@ -7022,30 +7132,65 @@ export class ClientSession {
 	 * replaces it, unless its page was read before the write arrived, and a client is not sent
 	 * its own writes. A narrowing in the middle of the stream is no different (a connected client
 	 * joins a group, and has another by the time it hears of it), and a released client may also
-	 * hide a record written in the very moment it narrows. Judged by the write's age: a write made
-	 * later is not affected, and a client that kept the record merges it without effect.
+	 * hide a record written in the very moment it narrows.
+	 *
+	 * Only a write made before the client narrowed can be affected. A client says up to which of
+	 * its writes that was; one that does not (a released one, or before it answered) is judged by
+	 * the write's age. And each record goes back once: it is whole, and later writes to it stay.
 	 */
 	private async ownWriteToReturn(
 		op: Operation,
 		rows: RecordRows | null,
 	): Promise<Operation | null> {
 		const access = this.store.getSchema()?.access
-		const narrowedAt =
-			this.narrowingSentAt ?? (this.baseUnit?.narrowed ? this.baseUnit.sentAt : null)
+		const narrowing = this.lastNarrowing
 		if (
 			!access ||
-			narrowedAt === null ||
+			narrowing === null ||
 			op.type === 'delete' ||
-			op.timestamp.wallTime > narrowedAt + OWN_WRITE_CLOCK_TOLERANCE_MS ||
+			(narrowing.ownSequence !== null
+				? op.sequenceNumber > narrowing.ownSequence
+				: op.timestamp.wallTime > narrowing.at + OWN_WRITE_CLOCK_TOLERANCE_MS) ||
 			!Object.prototype.hasOwnProperty.call(access.collections, op.collection)
 		) {
 			return null
 		}
+		const key = recordCacheKey(op.collection, op.recordId)
+		if (narrowing.returned.has(key)) return null
 		const row = await this.lookupRecordFields(op.collection, op.recordId, rows)
 		const scopes = this.authContext?.downlinkScopes ?? this.authContext?.scopes
 		if (!row || !recordMatchesScopes(op.collection, { ...row, id: op.recordId }, scopes))
 			return null
-		return await this.scopeEntryForRecord(op.id, op.collection, op.recordId, row)
+		const entry = await this.scopeEntryForRecord(op.id, op.collection, op.recordId, row)
+		if (entry) narrowing.returned.add(key)
+		return entry
+	}
+
+	/**
+	 * Retractions, at `seq`, of the records that leave the grant there and that the upload being
+	 * applied has already written to. The client takes these writes for unsent and keeps the
+	 * records through the narrowing. No later part of the stream would name them, for the writes
+	 * come before `seq`. (Those still to be stored come after it, and are judged there.) So the
+	 * narrowing waits for no upload, however long an app takes to judge one.
+	 */
+	private async unansweredWritesLeaving(seq: number): Promise<DeliverableOperation[]> {
+		const upload = this.unansweredUpload
+		if (upload.length === 0) return []
+		const known = await this.lookupStoredOperations([...upload])
+		const stored = upload.filter((op) => {
+			const at = known.get(op.id)?.deliverySequence
+			return typeof at === 'number' && at <= seq
+		})
+		const snapshots = await this.scopeSnapshotsFor(stored)
+		const leaving: DeliverableOperation[] = []
+		for (const operation of stored) {
+			const deliverySequence = known.get(operation.id)?.deliverySequence ?? seq
+			const scopeSnapshot = snapshots.get(operation.id) ?? null
+			if (await this.ownWriteLeavesGrant({ operation, deliverySequence, scopeSnapshot }, null)) {
+				leaving.push({ operation, deliverySequence: seq, scopeEntry: true, retraction: true })
+			}
+		}
+		return leaving
 	}
 
 	/**
@@ -7293,7 +7438,10 @@ export class ClientSession {
 				)
 			}
 		}
-		if (narrowing !== null) this.narrowingSentAt = Date.now()
+		if (narrowing !== null) {
+			this.lastNarrowing ??= newNarrowing()
+			this.lastNarrowing.messageId = messageId
+		}
 		if (
 			narrowing === null &&
 			base === 0 &&
@@ -7324,7 +7472,15 @@ export class ClientSession {
 		// position (the next push or the retransmit tick), which cannot be defeated by a
 		// buffer eviction. The client re-acks a duplicate and stalls on a gap, so re-sends
 		// are always safe.
-		this.lastDeliveryBatchBytes = bytes
+		const records = slice.filter(({ operation }) => !isParentPlaceholder(operation))
+		this.lastDeliveryBatch = {
+			bytes,
+			sentAtMs: Date.now(),
+			only:
+				records.length === 1 && records[0]
+					? { collection: records[0].operation.collection, recordId: records[0].operation.recordId }
+					: null,
+		}
 		this.sendToClient(batchMsg)
 		const sentOperations = slice.filter(
 			(delivered) =>
@@ -8977,6 +9133,7 @@ export class ClientSession {
 
 	private handleTransportClose(): void {
 		if (this.state === 'closed') return
+		this.noteLineCut()
 		this.state = 'closed'
 		this.ended.abort()
 		this.clearSessionTimers()
@@ -9059,8 +9216,6 @@ interface BaseUnit {
 	readonly entries: EntryBasis
 	/** The client removed records for it (now, or in the session that began it). */
 	readonly narrowed: boolean
-	/** When it was planned (server clock). */
-	readonly sentAt: number
 }
 
 /**
@@ -9074,6 +9229,29 @@ interface OwedRulesKey {
 	readonly meanwhile: string
 	/** The batches that carried the key. */
 	readonly sentWith: Set<string>
+}
+
+/** A batch or page the client has not acknowledged yet. */
+interface OutstandingBatch {
+	readonly bytes: number
+	readonly sentAtMs: number
+	/** The record it carries, when that is the only one. */
+	readonly only: { readonly collection: string; readonly recordId: string } | null
+}
+
+/** What a session remembers of the narrowing it sent last. */
+interface LastNarrowing {
+	readonly at: number
+	/** The batch that carries it, once sent. */
+	messageId: string | null
+	/** The client's newest own write when it had narrowed, if it says so. */
+	ownSequence: number | null
+	/** Records sent back since because the client wrote to them. */
+	readonly returned: Set<string>
+}
+
+function newNarrowing(): LastNarrowing {
+	return { at: Date.now(), messageId: null, ownSequence: null, returned: new Set() }
 }
 
 /** A turn to send a full download, and since when it is held. */

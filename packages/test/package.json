@@ -37,6 +37,7 @@
 		"dev": "tsup --watch",
 		"test": "vitest run",
 		"test:watch": "vitest",
+		"test:released-client": "vitest run tests/paged-download-convergence.test.ts tests/absent-parents.test.ts tests/own-writes-narrowing.test.ts tests/slow-line.test.ts",
 		"test:hops": "KORA_RUN_HOPS=1 vitest run tests/staged-replication-hops.test.ts",
 		"test:hops:full": "KORA_RUN_HOPS=1 KORA_HOPS_FULL=1 vitest run tests/staged-replication-hops.test.ts",
 		"bench:first-sync": "vitest run --config vitest.benchmark.config.ts",

@@ -127,6 +127,7 @@ import {
 	SCOPE_ENTRY_NODE_ID,
 	deserializeOperationWithCollection,
 	deserializeRecord,
+	isParentPlaceholder,
 	serializeOperation,
 	serializeRecord,
 } from '../serialization/serializer'
@@ -1728,7 +1729,13 @@ export class Store implements OperationLog {
 			// record's creation, RT-27): the clock must move past every version it carries.
 			this.clock.receive(op.fieldVersions ? newestFieldVersion(op) : op.timestamp)
 		}
-		const releasedSeed = await this.releaseSeedFor(tx, op)
+		if (isParentPlaceholder(op) && (await this.isSeeded(tx, op))) {
+			// It says nothing about the record, which the device already shows as it was read. The
+			// row it is to keep a place with is there; it is logged for when the seed goes.
+			await this.appendRemoteOperationRow(tx, op)
+			return outcome
+		}
+		const releasedSeed = await this.releaseSeedFor(tx, op, fold)
 		await this.appendRemoteOperationRow(tx, op)
 		const applied = await fold.applyInTx(tx, op, 'remote', {
 			reveal: visibility === 'shown',
@@ -5934,7 +5941,7 @@ export class Store implements OperationLog {
 					collection !== null && ids !== null
 						? ids.map((recordId) => ({ collection, recordId }))
 						: undefined
-				await purgeSeedsInTx(tx, only)
+				await purgeSeedsInTx(tx, only, { refold: refoldWith(folder) })
 			},
 			settleSnapshots: (collection, ids) => this.settleSnapshots(collection, ids),
 			replay: async (operation) => {
@@ -6031,7 +6038,7 @@ export class Store implements OperationLog {
 		try {
 			await this.writeGate.run({ operation: 'seed-purge' }, () =>
 				this.adapter.transaction(async (tx) => {
-					const result = await purgeSeedsInTx(tx, only)
+					const result = await purgeSeedsInTx(tx, only, { refold: refoldWith(folder) })
 					outcome.removed = result.removed
 					outcome.retained = result.retained
 				}),
@@ -6104,7 +6111,10 @@ export class Store implements OperationLog {
 			this.adapter.transaction(async (tx) => {
 				const stale = (await listSeedsInTx(tx)).filter((seed) => seed.grantKey !== grantKey)
 				if (stale.length === 0) return
-				const result = await purgeSeedsInTx(tx, stale, { writtenSeeds: 'leave' })
+				const result = await purgeSeedsInTx(tx, stale, {
+					writtenSeeds: 'leave',
+					refold: refoldWith(folder),
+				})
 				removed.push(...result.removed)
 			}),
 		)
@@ -6147,17 +6157,27 @@ export class Store implements OperationLog {
 	 *
 	 * @returns Whether a seed was released
 	 */
-	private async releaseSeedFor(tx: Transaction, op: Operation): Promise<boolean> {
+	private async releaseSeedFor(
+		tx: Transaction,
+		op: Operation,
+		fold: RecordFolder,
+	): Promise<boolean> {
+		if (!(await this.isSeeded(tx, op))) return false
+		await purgeSeedsInTx(tx, [{ collection: op.collection, recordId: op.recordId }], {
+			refold: refoldWith(fold),
+		})
+		// Not decremented: the transaction may still roll back, and a count that is too low would
+		// let a later operation skip a seed it must release. It is recomputed after a commit.
+		return true
+	}
+
+	private async isSeeded(tx: Transaction, op: Operation): Promise<boolean> {
 		if (this.seedCount === 0) return false
 		const held = await tx.query<{ n: number }>(
 			'SELECT COUNT(*) AS n FROM _kora_seed WHERE collection = ? AND record_id = ?',
 			[op.collection, op.recordId],
 		)
-		if ((held[0]?.n ?? 0) === 0) return false
-		await purgeSeedsInTx(tx, [{ collection: op.collection, recordId: op.recordId }])
-		// Not decremented: the transaction may still roll back, and a count that is too low would
-		// let a later operation skip a seed it must release. It is recomputed after a commit.
-		return true
+		return (held[0]?.n ?? 0) > 0
 	}
 
 	private async refreshSeedCount(): Promise<void> {
@@ -6354,4 +6374,11 @@ async function scopeVisibilityAfter(
 /** Whether `op` is a server scope entry: the insert that brings a record into view. */
 function isScopeEntryOperation(op: Operation): boolean {
 	return op.type === 'insert' && op.nodeId === SCOPE_ENTRY_NODE_ID
+}
+
+/** The purge's way to fold a record again, see `purgeSeedsInTx`. */
+function refoldWith(
+	fold: RecordFolder,
+): (tx: Transaction, collection: string, recordId: string) => Promise<unknown> {
+	return (tx, collection, recordId) => fold.refoldInTx(tx, collection, recordId)
 }

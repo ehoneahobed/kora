@@ -162,7 +162,7 @@ for (const kind of deliveryStoreKinds()) {
 					named: new NamedRecords(schema),
 					after: null,
 					stopped: () => false,
-					maxBytes: 250,
+					maxBytes: () => 250,
 					entryFor: async (_collection, row) =>
 						({
 							operation: { recordId: row.id },

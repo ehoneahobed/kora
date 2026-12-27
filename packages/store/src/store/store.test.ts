@@ -513,6 +513,19 @@ describe('Store', () => {
 				expect(await col.findById(b.id)).toBeNull()
 			})
 
+			test('a record with an unsent delete is spared, though it does not show and nobody names it', async () => {
+				const col = store.collection('todos')
+				const gone = await col.insert({ title: 'gone' })
+				await col.delete(gone.id)
+				// It is not hidden as one that left the view: the delete is the user's, and may be refused.
+				expect(await store.applyCollectionNarrowing('todos', null, new Set(), 1.25)).toEqual([])
+				// Refused: the row is there again, and now it goes.
+				await adapter.execute('UPDATE todos SET _deleted = 0 WHERE id = ?', [gone.id])
+				expect(await store.recheckAccessNarrowing(() => new Set())).toEqual([
+					{ collection: 'todos', recordId: gone.id },
+				])
+			})
+
 			test('a narrowing for a position that moved hides nothing, at every point it could move', async () => {
 				const col = store.collection('todos')
 				const a = await col.insert({ title: 'a' })

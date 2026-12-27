@@ -52,6 +52,17 @@ export interface ServerTransport {
 	bufferedAmount?(): number
 
 	/**
+	 * Call `callback` once the client's end of the connection has received everything sent so
+	 * far. That is not an acknowledgment: the client may still have to store it. It tells a
+	 * message that is lost from one that is on its way over a slow line, which only then is sent
+	 * again. Optional: without it, or when it returns false, only the time since the message was
+	 * sent decides.
+	 *
+	 * @returns Whether `callback` will be called (or the connection ends)
+	 */
+	whenReceived?(callback: () => void): boolean
+
+	/**
 	 * The session is about to accept this client's handshake. A transport that holds
 	 * strangers to a smaller frame takes full-size ones from here on. Optional: called
 	 * once, before the response is sent, so the client's first upload is never refused.

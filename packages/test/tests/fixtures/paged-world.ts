@@ -17,6 +17,7 @@ import type { KoraEvent, Operation, SchemaDefinition } from '@korajs/core'
 import { SimpleEventEmitter } from '@korajs/core/internal'
 import {
 	KoraSyncServer,
+	type Logger,
 	MemoryServerStore,
 	type ServerStore,
 	TokenAuthProvider,
@@ -112,6 +113,7 @@ export interface ClientPackages {
 	Store: typeof import('@korajs/store').Store
 	BetterSqlite3Adapter: typeof import('@korajs/store/better-sqlite3').BetterSqlite3Adapter
 	SyncEngine: typeof import('@korajs/sync').SyncEngine
+	WebSocketTransport: typeof import('@korajs/sync').WebSocketTransport
 	ApplyPipeline: typeof import('korajs/testing').ApplyPipeline
 	MergeAwareSyncStore: typeof import('korajs/testing').MergeAwareSyncStore
 	StoreQueueStorage: typeof import('korajs/testing').StoreQueueStorage
@@ -239,6 +241,9 @@ export class World {
 			batchSize: number
 			deliveryPollIntervalMs?: number
 			fullDownloads?: { maxConcurrent: number }
+			appHeartbeatIntervalMs?: number
+			deliveryMaxUnackedBytes?: number
+			logger?: Logger
 		},
 		readonly related: boolean,
 		private readonly file: FileStore | null = null,
@@ -347,7 +352,7 @@ export class Device {
 	private readonly adapter
 	readonly store
 	private engine: InstanceType<ClientPackages['SyncEngine']> | null = null
-	private transport: ReturnType<typeof createServerTransportPair>['client'] | null = null
+	private transport: { isConnected(): boolean } | null = null
 	/** The app dies each time right after a batch is committed: nothing saved later is kept. */
 	diesAfterCommit = false
 	/** Every batch the server sent it, over all its connections. */
@@ -408,8 +413,6 @@ export class Device {
 	/** Connect; the line is cut after `cutAfter` batches from the server. */
 	async connect(cutAfter = Number.POSITIVE_INFINITY): Promise<void> {
 		await this.disconnect()
-		const { SyncEngine, MergeAwareSyncStore, StoreQueueStorage, StoreSyncStatePersistence } =
-			this.world.client
 		const pair = createServerTransportPair()
 		const { client } = pair
 		let batches = 0
@@ -436,20 +439,39 @@ export class Device {
 			if (this.held && message.type === 'operation-batch') this.held.push(() => send(message))
 			else send(message)
 		}
-		const syncState = new StoreSyncStatePersistence(this.store)
-		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
-		const engine = new SyncEngine({
-			transport: client as unknown as SyncTransport,
-			store: new MergeAwareSyncStore(this.store, this.emitter),
-			queueStorage: new StoreQueueStorage(this.adapter),
-			syncState,
-			config: { url: 'ws://test', schemaVersion: 1, auth: async () => ({ token: this.user }) },
-			emitter: this.emitter,
-		})
+		const engine = this.newEngine(client as unknown as SyncTransport)
 		this.engine = engine
 		this.transport = client
 		this.world.server.handleConnection(pair.server)
 		await engine.start().catch(() => {})
+	}
+
+	/** Connect over a real socket. */
+	async connectTo(url: string): Promise<void> {
+		await this.disconnect()
+		const transport = new this.world.client.WebSocketTransport()
+		const engine = this.newEngine(transport, url)
+		this.engine = engine
+		this.transport = transport
+		await engine.start().catch(() => {})
+	}
+
+	private newEngine(
+		transport: SyncTransport,
+		url = 'ws://test',
+	): InstanceType<ClientPackages['SyncEngine']> {
+		const { SyncEngine, MergeAwareSyncStore, StoreQueueStorage, StoreSyncStatePersistence } =
+			this.world.client
+		const syncState = new StoreSyncStatePersistence(this.store)
+		if (this.diesAfterCommit) syncState.saveDeliveryAnchor = async () => {}
+		return new SyncEngine({
+			transport,
+			store: new MergeAwareSyncStore(this.store, this.emitter),
+			queueStorage: new StoreQueueStorage(this.adapter),
+			syncState,
+			config: { url, schemaVersion: 1, auth: async () => ({ token: this.user }) },
+			emitter: this.emitter,
+		})
 	}
 
 	holdUploads(): void {

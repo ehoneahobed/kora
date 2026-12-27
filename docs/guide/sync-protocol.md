@@ -155,7 +155,7 @@ more than one message should hold. The server sends it in pages:
 - A page is a batch with `baseDeliverySequence` equal to `maxDeliverySequence`: the device's
   watermark. The device stores it and stays where it is. The first page is the narrowing alone.
 - Pages, like every delivery batch, hold at most `deliveryBatchBytes` (1 MiB) of operations. A
-  larger single record goes alone.
+  larger single record goes alone. On a slow line they are smaller: see [slow lines](#slow-lines).
 - The server sends a page only when the one before was acknowledged, and reads it from the database
   only then. Before each one it checks the memberships again: if what the download was planned from
   changed, the session ends with a retriable `SCOPE_CHANGED` and the download is planned anew.
@@ -222,6 +222,19 @@ transient (a busy database) instead **stalls** delivery (`sync:apply-blocked`, s
   `reconnectInterval` (1 s), doubles up to `maxReconnectInterval` (30 s) with 25% jitter, and
   resets only after a connection stayed up for 10 s.
 - A server that does not answer the handshake within 60 s is given up, and the client retries. It then waits twice as long each time, up to 8 minutes, until a server answers.
+
+### Slow lines {#slow-lines}
+
+A client hears nothing until a message is complete, so a message that takes longer than its patience
+(62.5 s) would never arrive. The server therefore sizes delivery batches and pages by the line: the
+first one to a device holds 64 KiB, and later ones what the device stores in about 5 seconds, from one
+record up to `deliveryBatchBytes`. It remembers the size while the device reconnects. It sends a batch
+again only when the first copy arrived and was not acknowledged, never because it is still on its way.
+
+A single record that the line cannot carry in that time cannot be delivered. The device keeps
+what it has and stays `syncing`, and the server logs `session.record_too_large_for_line` with the record.
+Keep large content in blobs, which are sent in chunks, or raise
+`appHeartbeatIntervalMs` together with `heartbeatIntervalMs`.
 
 ## Handshake fields
 

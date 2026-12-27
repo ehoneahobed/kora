@@ -103,7 +103,7 @@ A body over `maxRequestBodyBytes` (or `maxBackupBytes`) is answered `413` before
 | `maxBufferedBytes` | 32 MiB | Unsent bytes before a slow consumer is disconnected. |
 | `deliveryHighWaterBytes` | 1 MiB | Queued bytes above which a client's delivery stream pauses. |
 | `deliveryMaxUnackedBytes` | 2 MiB | Delivery bytes a client may have sent but not acknowledged before its stream pauses. Also bounds what one retransmission repeats after a client freezes. `0` disables it |
-| `deliveryBatchBytes` | 1 MiB | Most bytes of operations in one delivery batch or one page of a [full download](/guide/sync-protocol#full-downloads). `batchSize` bounds a batch by count as well; a larger single operation goes alone. |
+| `deliveryBatchBytes` | 1 MiB | Most bytes of operations in one delivery batch or one page of a [full download](/guide/sync-protocol#full-downloads). `batchSize` bounds a batch by count as well; a larger single operation goes alone. [Slow lines](/guide/sync-protocol#slow-lines) get smaller ones. |
 | `fullDownloads` | `{ maxConcurrent: 4 }` | How many paged full downloads (a new device's first one under access rules, mostly) the server sends at once. The rest wait in turn; ordinary sync never waits. |
 | `perMessageDeflate` | on | Compress messages of 1 KiB or more. |
 | `sessionRevalidationIntervalMs` | 30 s | Re-check every live session's credential and scope. |
