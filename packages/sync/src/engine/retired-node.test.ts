@@ -3,7 +3,7 @@ import { describe, expect, test, vi } from 'vitest'
 import type { HandshakeMessage, OperationBatchMessage, SyncMessage } from '../protocol/messages'
 import { MAX_PROBE_OPERATION_IDS } from '../protocol/messages'
 import { type MemoryTransport, createMemoryTransportPair } from '../transport/memory-transport'
-import type { LocalNodeInfo, SyncStatePersistence } from '../types'
+import type { HistoryEpochRecord, LocalNodeInfo, SyncStatePersistence } from '../types'
 import { SyncEngine } from './sync-engine'
 import type { SyncStore } from './sync-store'
 
@@ -230,20 +230,23 @@ describe('a retired local node', () => {
 				action: 'retired-repaired',
 				operationCount: 3,
 				storedCount: 1,
+				reauthoredCount: 2,
 				reauthoredUnder: NODE,
 			}),
 		)
 		await engine.stop()
 	})
 
-	test('a write that a server acknowledged and then lost is never re-authored', async () => {
+	/** The server has none of three writes, of which the old one had acknowledged the first two. */
+	async function lostTwo(change: (store: SyncStore, state: SyncStatePersistence) => void) {
 		const store = fakeStore([op(1, RETIRED), op(2, RETIRED), op(3, RETIRED)])
 		const p = persistence([
 			nodeInfo(NODE, { principal: 'kofi', binding: 'fresh' }),
 			nodeInfo(RETIRED, { principal: 'kofi', binding: 'database', retired: true }),
 		])
-		// Put back from an older copy, the server has none of them: other devices may hold two.
 		p.state.loadOwnSharedThrough = async (node) => (node === RETIRED ? 2 : 0)
+		change(store, p.state)
+		const emitter = events()
 		const { client, server } = createMemoryTransportPair()
 		const srv = scriptedServer(server, () => [])
 		const engine = new SyncEngine({
@@ -251,12 +254,86 @@ describe('a retired local node', () => {
 			store,
 			syncState: p.state,
 			config: { url: 'ws://t', principal: async () => 'kofi' },
+			emitter: emitter as never,
 		})
 		await engine.start()
 		await tick()
 		await engine.stop()
-		expect(store.reauthored).toEqual([['op-shared-browser-device-3']])
-		expect(srv.uploaded).toEqual(['re-op-shared-browser-device-3'])
+		const repaired = emitter.list.find(
+			(e) => e.type === 'sync:local-node' && e.action === 'retired-repaired',
+		)
+		return { store, uploaded: srv.uploaded, repaired, prefix: p.prefixes.get(RETIRED), engine }
+	}
+	const unrecovered = (seq: number) => ({
+		operationId: `op-${RETIRED}-${seq}`,
+		nodeId: RETIRED,
+		collection: 'todos',
+		recordId: `r-op-${RETIRED}-${seq}`,
+		reason: 'counts-twice',
+	})
+
+	test('what a server acknowledged and lost is re-authored too, unless a copy would count twice', async () => {
+		const asked: string[][] = []
+		const { uploaded, repaired, prefix } = await lostTwo((store) => {
+			store.findCountedTwice = (operations) => {
+				asked.push(operations.map((each) => each.id))
+				return new Set([`op-${RETIRED}-2`])
+			}
+		})
+		// The third never reached a server: whatever it is, it is on this device only.
+		expect(asked).toEqual([[`op-${RETIRED}-1`, `op-${RETIRED}-2`]])
+		expect(uploaded).toEqual([`re-op-${RETIRED}-1`, `re-op-${RETIRED}-3`])
+		expect(prefix).toBe(3)
+		expect(repaired).toMatchObject({
+			operationCount: 3,
+			storedCount: 0,
+			reauthoredCount: 2,
+			reauthoredUnder: NODE,
+			unrecovered: [unrecovered(2)],
+		})
+	})
+
+	test('a store that cannot tell what counts twice sends no copies of what was acknowledged', async () => {
+		const { uploaded, repaired } = await lostTwo(() => {})
+		expect(uploaded).toEqual([`re-op-${RETIRED}-3`])
+		expect(repaired).toMatchObject({
+			reauthoredCount: 1,
+			unrecovered: [unrecovered(1), unrecovered(2)],
+		})
+	})
+
+	test('the report of the recovery names what stays lost, and nothing else of the node', async () => {
+		let record: HistoryEpochRecord | null = {
+			epoch: 'after',
+			recovering: null,
+			report: {
+				epoch: 'after',
+				resupplied: 0,
+				refused: 0,
+				unrecovered: [
+					{ ...unrecovered(1), reason: 'author-only' },
+					{ ...unrecovered(2), reason: 'author-only' },
+					{ ...unrecovered(9), nodeId: 'elsewhere', reason: 'author-only' },
+				],
+				unrecoveredCount: 3,
+				compactedNodeIds: [],
+			},
+		}
+		const { engine } = await lostTwo((store, state) => {
+			store.findCountedTwice = () => new Set([`op-${RETIRED}-2`])
+			state.loadHistoryEpoch = async () => record
+			state.saveHistoryEpoch = async (next) => {
+				record = next
+			}
+		})
+		expect(record?.report).toMatchObject({
+			unrecovered: [
+				{ ...unrecovered(9), nodeId: 'elsewhere', reason: 'author-only' },
+				unrecovered(2),
+			],
+			unrecoveredCount: 2,
+		})
+		expect(engine.getHistoryEpoch()).toEqual(record)
 	})
 
 	test('without an answer nothing is re-authored or uploaded; the writes stay pending', async () => {

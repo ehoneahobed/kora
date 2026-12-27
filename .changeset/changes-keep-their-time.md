@@ -11,7 +11,9 @@ One unsent change stamped in the future used to move the whole queue to the mome
 
 The outbound queue follows the operation log in the same transaction. A device that was killed between the two (in this release's prereleases or earlier ones) repairs its queue when it opens.
 
-A write that a server acknowledged once never gets another id, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could send it a second time under a new id, and devices that held the first applied its increments twice.
+A write that a server acknowledged once is never sent under another id where that could count twice, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could do so, and devices that held the first applied its increments twice.
+
+When a server is put back and a device is added again under another account, what the server had taken from the earlier account and lost is sent again. A change that only sets a value goes as a copy; an increment is reported instead (`counts-twice`, in `unrecovered` of the `sync:local-node` event and in the report of the history epoch), or goes back as it was where the server takes back other devices' writes. This includes accounts of the device that had sent everything before: until now their writes were reported as another device's.
 
 Unsent changes of an earlier release are corrected as well, also those that never reached the queue and those made after going back to that release for a while.
 

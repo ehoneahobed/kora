@@ -54,6 +54,7 @@ import {
 	WriteNotDurableError,
 } from '../errors'
 import { compactFoldedLog } from '../fold/compact-folded-log'
+import { countsTwice } from '../fold/counts-twice'
 import { LEGACY_BODIES_META_KEY, canonicalizeLegacyLogBodies } from '../fold/legacy-bodies'
 import {
 	COMPACTED_THROUGH_TABLE,
@@ -153,6 +154,7 @@ import {
 	markLocalNodeAccepted,
 	markLocalNodeRefused,
 	noteReceivedUnderLocalNode,
+	recallForgottenNodes,
 	recordLocalNodeRefusedFor,
 	recordTerminalRejections,
 	registerLocalNode,
@@ -4339,6 +4341,19 @@ export class Store implements OperationLog {
 		return result
 	}
 
+	/**
+	 * Which of `operations` change something else again when they are applied a second time under
+	 * another id (an increment, a delta of a counter): a copy of one of them must never reach a
+	 * device that may hold the first.
+	 */
+	findCountedTwice(operations: readonly Operation[]): Set<string> {
+		return new Set(
+			operations
+				.filter((op) => countsTwice(op, this.schema, this.operationTransforms ?? []))
+				.map((op) => op.id),
+		)
+	}
+
 	private async reauthorUnderFreshNode(
 		fromNodeId: string,
 		operationIds: string[],
@@ -4766,6 +4781,12 @@ export class Store implements OperationLog {
 		this.ensureOpen()
 		if (nodeId === this.nodeId) return
 		await forgetLocalNode(this.adapter, nodeId)
+	}
+
+	/** Put the nodes {@link forgetLocalNode} forgot back: the server's history was replaced. */
+	async recallForgottenNodes(): Promise<void> {
+		this.ensureOpen()
+		await recallForgottenNodes(this.adapter)
 	}
 
 	/** The current refusal cycle: the count of accepted sync handshakes (RT-38). */

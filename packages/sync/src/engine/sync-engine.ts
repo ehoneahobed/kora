@@ -79,7 +79,12 @@ import {
 import { operationMatchesScope } from '../scopes/scope-filter'
 import { scopeViewKey } from '../scopes/scope-view-key'
 import type { SyncTransport } from '../transport/transport'
-import type { DeliveryAnchorRecord, DeltaCursor, HistoryEpochRecord } from '../types'
+import type {
+	DeliveryAnchorRecord,
+	DeltaCursor,
+	HistoryEpochRecord,
+	UnrecoveredOperation,
+} from '../types'
 import {
 	type AdoptionScheduleInfo,
 	type HeldNodeInfo,
@@ -3535,11 +3540,22 @@ export class SyncEngine {
 		let record: HistoryEpochRecord = { epoch, recovering: null, report: null }
 		if (synced) {
 			const ownThrough: Record<string, number> = {}
+			// Nodes that had sent everything were forgotten: what the replacement lost of theirs is
+			// this device's to send all the same.
+			await this.syncState?.recallForgottenNodes?.()
+			for (const node of (await this.syncState?.listLocalNodes?.()) ?? []) {
+				this.localNodeIds.add(node.nodeId)
+				ownNodeIds.add(node.nodeId)
+			}
 			for (const nodeId of ownNodeIds) {
+				// Of another node of this database, also what an earlier replacement lost and nobody
+				// sent back: this server may take it.
 				const acknowledged =
 					nodeId === this.ownTrackingNodeId
 						? this.ownAckedThrough
-						: ((await this.syncState?.loadOwnAckedThrough?.(nodeId)) ?? 0)
+						: ((await this.syncState?.loadOwnSharedThrough?.(nodeId)) ??
+							(await this.syncState?.loadOwnAckedThrough?.(nodeId)) ??
+							0)
 				// Replaced again before the last recovery finished: it still counts.
 				ownThrough[nodeId] = Math.max(acknowledged, previous?.recovering?.ownThrough[nodeId] ?? 0)
 			}
@@ -3626,6 +3642,11 @@ export class SyncEngine {
 			await this.syncState?.saveHistoryEpoch?.(record)
 			this.historyEpoch = record
 			this.emitter?.emit({ type: 'sync:history-rebase', phase: 'completed', ...report })
+			// Other nodes of this database have writes to send again, or waited for this
+			// (repairRetiredNode): the next session sees to them.
+			this.retiredRepairContinues ||=
+				[...outcome.ownMissingFrom.keys()].some((nodeId) => nodeId !== this.currentNodeId()) ||
+				(await this.moreNodesToProbe(null))
 		} else {
 			this.emitter?.emit({
 				type: 'sync:history-rebase',
@@ -7892,7 +7913,7 @@ export class SyncEngine {
 	 * about: another retired node of this user, or a queue-only node not yet probed in this
 	 * chain. The probe handles one node per handshake, so the chain must go on.
 	 */
-	private async moreNodesToProbe(justProbed: string): Promise<boolean> {
+	private async moreNodesToProbe(justProbed: string | null): Promise<boolean> {
 		const syncState = this.syncState
 		if (!syncState?.listLocalNodes) return false
 		const storeNode = this.store.getNodeId()
@@ -7947,19 +7968,21 @@ export class SyncEngine {
 			return
 		}
 		const reauthor = this.store.reauthorIntoOwnNode?.bind(this.store)
-		if (!answer || !Array.isArray(answer.stored) || !reauthor) {
+		// What a replaced server lost is offered back first, later in this session: what it takes
+		// back as it is needs no copy. The next session asks again (sendLostHistory).
+		const recovering =
+			isHistoryEpoch(msg.historyEpoch) && (this.historyEpoch?.recovering ?? null) !== null
+		if (!answer || !Array.isArray(answer.stored) || !reauthor || recovering) {
 			probe.release()
 			return
 		}
 		try {
 			const before = await this.countUnsyncedOfNode(probe.nodeId)
 			const stored = new Set(answer.stored)
-			// One the server acknowledged and has lost since keeps its id: other devices may hold it,
-			// and would apply a copy twice. The history recovery sends those back as they are.
-			const shared = (await this.syncState?.loadOwnSharedThrough?.(probe.nodeId)) ?? 0
-			const missing = probe.operations.filter(
-				(op) => !stored.has(op.id) && op.sequenceNumber > shared,
-			)
+			const absent = probe.operations.filter((op) => !stored.has(op.id))
+			const lost = await this.findLostByServer(probe.nodeId, absent)
+			const unrecovered = this.store.findCountedTwice?.(lost) ?? new Set(lost.map((op) => op.id))
+			const missing = absent.filter((op) => !unrecovered.has(op.id))
 			const result =
 				missing.length > 0
 					? await reauthor(
@@ -7983,6 +8006,17 @@ export class SyncEngine {
 				}
 				if (result.idMapping) this.emitRewritten('node-rotation', result.idMapping)
 			}
+			const unsent = absent
+				.filter((op) => unrecovered.has(op.id))
+				.map((op) => ({
+					operationId: op.id,
+					nodeId: op.nodeId,
+					collection: op.collection,
+					recordId: op.recordId,
+					reason: 'counts-twice' as const,
+				}))
+			// Noted before the prefix moves over them: from then on nothing else says it.
+			await this.noteRepairedHistory(lost, unsent)
 			await this.syncState?.saveOwnAckedThrough?.(probe.nodeId, probe.throughSeq)
 			const after = await this.countUnsyncedOfNode(probe.nodeId)
 			this.otherNodesPending = Math.max(
@@ -8001,8 +8035,10 @@ export class SyncEngine {
 				nodeId: probe.nodeId,
 				action: 'retired-repaired',
 				operationCount: probe.operations.length,
-				storedCount: probe.operations.filter((op) => stored.has(op.id)).length,
+				storedCount: probe.operations.length - absent.length,
+				reauthoredCount: missing.length,
 				...(result ? { reauthoredUnder: result.nodeId } : {}),
+				...(unsent.length > 0 ? { unrecovered: unsent } : {}),
 			})
 		} catch (error) {
 			this.emitter?.emit({
@@ -8014,6 +8050,53 @@ export class SyncEngine {
 		} finally {
 			probe.release()
 		}
+	}
+
+	/**
+	 * Of a retired node's operations the server lacks, those a server once stored, as far as this
+	 * device can tell, and has lost since: it was put back from an older copy. Another device may
+	 * hold them. A copy that sets a value, inserts or deletes changes nothing there, so those are
+	 * re-authored like the rest; one that counts (`findCountedTwice`) would count again, so it is
+	 * not sent, and reported instead.
+	 *
+	 * Nor can the originals go back. After the restore nothing at the server says whose the
+	 * retired node was, so it refuses them as another device's, unless the operator lets devices
+	 * return those (`acceptResuppliedHistory`): then the history recovery did, before this.
+	 */
+	private async findLostByServer(nodeId: string, absent: Operation[]): Promise<Operation[]> {
+		const shared = (await this.syncState?.loadOwnSharedThrough?.(nodeId)) ?? 0
+		// Sent without an answer to a server that was put back since: it may have passed it on.
+		const replaced = (this.historyEpoch?.report ?? null) !== null
+		return absent.filter(
+			(op) => op.sequenceNumber <= shared || (replaced && this.outboundQueue.wasSent(op.id)),
+		)
+	}
+
+	/**
+	 * Bring the kept report of the last history recovery up to date once a retired node was
+	 * repaired. It names the node's lost operations as `author-only`: they are settled now,
+	 * except those in `unsent`.
+	 */
+	private async noteRepairedHistory(
+		lost: readonly Operation[],
+		unsent: readonly UnrecoveredOperation[],
+	): Promise<void> {
+		const record = this.historyEpoch
+		if (!record?.report || lost.length === 0) return
+		const { unrecovered, unrecoveredCount } = record.report
+		const ids = new Set(lost.map((op) => op.id))
+		const others = unrecovered.filter((one) => !ids.has(one.operationId))
+		// The list may be cut short, the count is not.
+		const cut = unrecoveredCount > unrecovered.length
+		const settled = cut ? lost.length : unrecovered.length - others.length
+		const listed = [...others, ...unsent].slice(0, MAX_REPORTED_UNRECOVERED)
+		const report = {
+			...record.report,
+			unrecovered: listed,
+			unrecoveredCount: Math.max(listed.length, unrecoveredCount - settled + unsent.length),
+		}
+		this.historyEpoch = { ...record, report }
+		await this.syncState?.saveHistoryEpoch?.(this.historyEpoch)
 	}
 
 	/**
@@ -8229,7 +8312,7 @@ export class SyncEngine {
 			if (staying === 0) {
 				// Nothing of this copy waits under the cloned node: stop tracking it, so
 				// the other copy's writes under it are never taken for unsynced ones.
-				await this.syncState?.forgetLocalNode?.(cloned)
+				await this.syncState?.dropLocalNode?.(cloned)
 				this.localNodeIds.delete(cloned)
 			}
 		} catch (error) {

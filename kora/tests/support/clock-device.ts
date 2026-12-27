@@ -141,7 +141,12 @@ export class ClockDevice {
 				},
 			})
 			this.app = app
-			for (const type of ['sync:clock-rebase', 'sync:operation-rejected'] as const) {
+			for (const type of [
+				'sync:clock-rebase',
+				'sync:operation-rejected',
+				'sync:local-node',
+				'sync:history-rebase',
+			] as const) {
 				app.events.on(type, (event) => this.events.push(event))
 			}
 			await app.ready
@@ -173,6 +178,27 @@ export class ClockDevice {
 		this.world = { ...deadWorld, line: { ...this.line, up, cut: () => {} } }
 		await this.start()
 		if (dying) await world.run(deadWorld, () => dying.close())
+	}
+
+	/**
+	 * What an app does with a device that was added again: the work of its earlier accounts
+	 * becomes the signed-in person's, and the device connects again to send it.
+	 */
+	async handOver(): Promise<void> {
+		await this.run(async (app) => {
+			const store = app.getStore()
+			const own = store.getNodeId()
+			const nodes = await store.listLocalNodes()
+			const principal = nodes.find((node) => node.nodeId === own)?.principal
+			if (!principal) throw new Error(`nobody is signed in on ${this.name}`)
+			for (const node of nodes) {
+				if (node.nodeId === own || node.principal === principal) continue
+				await store.dropLocalNode(node.nodeId)
+				await store.retireLocalNode(node.nodeId, principal, 'app')
+			}
+			await app.sync?.disconnect()
+			await app.sync?.connect()
+		})
 	}
 
 	status(): SyncStatusInfo {

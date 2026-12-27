@@ -27,6 +27,21 @@ export const TERMINAL_REJECTIONS_TABLE = '_kora_terminal_rejections'
  */
 export const LOCAL_NODES_TABLE = '_kora_local_nodes'
 
+/**
+ * Whose the nodes were that {@link forgetLocalNode} took out of the registry. Read only when the
+ * server's database was replaced: it may have lost their operations, and nobody else sends those.
+ */
+const FORGOTTEN_NODES_TABLE = '_kora_forgotten_nodes'
+
+const FORGOTTEN_NODES_DDL = `CREATE TABLE IF NOT EXISTS ${FORGOTTEN_NODES_TABLE} (
+  node_id TEXT PRIMARY KEY NOT NULL,
+  created_at INTEGER NOT NULL,
+  accepted INTEGER NOT NULL,
+  principal TEXT,
+  binding TEXT,
+  retired INTEGER NOT NULL
+)`
+
 /** Meta key: count of accepted sync handshakes on this database (refusal cycles, RT-38). */
 export const ACCEPTED_CYCLE_META_KEY = 'sync_accepted_cycle'
 
@@ -214,6 +229,7 @@ export async function ensureLocalSyncRecordTables(adapter: SqlRunner): Promise<v
 	await adapter.execute(TERMINAL_REJECTIONS_DDL)
 	await adapter.execute(LOCAL_NODES_DDL)
 	await adapter.execute(RECEIVED_LOCAL_OPS_DDL)
+	await adapter.execute(FORGOTTEN_NODES_DDL)
 	if (migratedAdapters.has(adapter)) return
 	// A table created by an earlier release lacks the principal column (RT-42).
 	// ... and the binding columns (RT-50).
@@ -510,14 +526,35 @@ export async function markLocalNodeRefused(
 /**
  * Forget a local node that has nothing left to upload (bounds the registry under per-tab
  * isolation, where every tab adds a node). A node that writes again is registered again
- * when its store opens. Never the database's own node id.
+ * when its store opens. Never the database's own node id. Whose it was is kept aside, for
+ * {@link recallForgottenNodes}.
  */
 export async function forgetLocalNode(adapter: StorageAdapter, nodeId: string): Promise<void> {
 	await ensureLocalSyncRecordTables(adapter)
-	await adapter.execute(
-		`DELETE FROM ${LOCAL_NODES_TABLE} WHERE node_id = ? AND held = 0 AND node_id NOT IN (SELECT value FROM _kora_meta WHERE key = 'node_id')`,
-		[nodeId],
-	)
+	const drained = `node_id = ? AND held = 0 AND node_id NOT IN (SELECT value FROM _kora_meta WHERE key = 'node_id')`
+	const columns = 'node_id, created_at, accepted, principal, binding, retired'
+	await adapter.transaction(async (tx) => {
+		// One known only from queue entries may be another device's: never taken for ours.
+		await tx.execute(
+			`INSERT OR REPLACE INTO ${FORGOTTEN_NODES_TABLE} (${columns}) SELECT ${columns} FROM ${LOCAL_NODES_TABLE} WHERE ${drained} AND from_queue = 0`,
+			[nodeId],
+		)
+		await tx.execute(`DELETE FROM ${LOCAL_NODES_TABLE} WHERE ${drained}`, [nodeId])
+	})
+}
+
+/**
+ * Put every forgotten node back in the registry, as it was: the server lost operations it had
+ * stored, perhaps theirs. One with nothing to send is forgotten again.
+ */
+export async function recallForgottenNodes(adapter: StorageAdapter): Promise<void> {
+	await ensureLocalSyncRecordTables(adapter)
+	await adapter.transaction(async (tx) => {
+		await tx.execute(
+			`INSERT OR IGNORE INTO ${LOCAL_NODES_TABLE} (node_id, created_at, accepted, held, refused_cycle, principal, binding, retired) SELECT node_id, created_at, accepted, 0, NULL, principal, binding, retired FROM ${FORGOTTEN_NODES_TABLE}`,
+		)
+		await tx.execute(`DELETE FROM ${FORGOTTEN_NODES_TABLE}`)
+	})
 }
 
 /**

@@ -248,6 +248,13 @@ export interface SyncStore {
 	): Promise<{ nodeId: string; operations: Operation[]; idMapping?: Record<string, string> }>
 
 	/**
+	 * Optional: which of these change something again when applied a second time under another id
+	 * (increments and the like). A write the server lost, which other devices may hold, is only
+	 * re-authored when it is not among them; without this method none is.
+	 */
+	findCountedTwice?(operations: readonly Operation[]): ReadonlySet<string>
+
+	/**
 	 * Optional: move the device back to a node id this database authored under before
 	 * (RT-38), without rewriting anything. Used after the server refused the current node
 	 * (another principal owns it) to try a node the signed-in principal owns.
