@@ -1,5 +1,26 @@
 # @korajs/parity-bench-apps
 
+## 0.0.1-beta.1
+
+### Patch Changes
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [6d70cc9]
+- Updated dependencies [dc280c0]
+- Updated dependencies [df73be3]
+- Updated dependencies [76f009a]
+- Updated dependencies [735afa3]
+- Updated dependencies [3786ea9]
+- Updated dependencies [8c39318]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+  - @korajs/store@1.0.0-beta.16
+  - korajs@1.0.0-beta.16
+  - @korajs/react@1.0.0-beta.16
+
 ## 0.0.1-beta.0
 
 ### Patch Changes

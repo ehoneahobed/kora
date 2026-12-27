@@ -1,5 +1,17 @@
 # @korajs/merge
 
+## 1.0.0-beta.16
+
+### Patch Changes
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [dc280c0]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Patch Changes

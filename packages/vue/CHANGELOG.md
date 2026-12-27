@@ -1,5 +1,28 @@
 # @korajs/vue
 
+## 1.0.0-beta.16
+
+### Patch Changes
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [6d70cc9]
+- Updated dependencies [dc280c0]
+- Updated dependencies [9bf61f5]
+- Updated dependencies [df73be3]
+- Updated dependencies [76f009a]
+- Updated dependencies [735afa3]
+- Updated dependencies [3786ea9]
+- Updated dependencies [38a67fe]
+- Updated dependencies [6128f47]
+- Updated dependencies [8c39318]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+  - @korajs/store@1.0.0-beta.16
+  - @korajs/sync@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes

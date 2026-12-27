@@ -1,5 +1,121 @@
 # kora
 
+## 1.0.0-beta.16
+
+### Minor Changes
+
+- 38a67fe: A change made offline keeps the time it was made at, whatever the device's clock said and whatever day it is sent.
+
+  One unsent change stamped in the future used to move the whole queue to the moment of sending, so an old offline price could beat a newer one from another device, and `createdAt` of records made over a weekend said Monday. The store now notes when each unsent change was made and corrects it by the measured error of the clock. This works for slow clocks as for fast ones, across restarts and sleep, and for all people who share a device. Where the clock was changed several times between two connections, the time stays within what is known; see the clock integrity guide.
+
+  The outbound queue follows the operation log in the same transaction. A device that was killed between the two (in this release's prereleases or earlier ones) repairs its queue when it opens.
+
+  A write that a server acknowledged once is never sent under another id where that could count twice, also when that server was put back from an older copy and asks for it again. Until now a clock correction or a new node id could do so, and devices that held the first applied its increments twice.
+
+  When a server is put back and a device is added again under another account, what the server had taken from the earlier account and lost is sent again. A change that only sets a value goes as a copy; an increment is reported instead (`counts-twice`, in `unrecovered` of the `sync:local-node` event and in the report of the history epoch), or goes back as it was where the server takes back other devices' writes. This includes accounts of the device that had sent everything before: until now their writes were reported as another device's.
+
+  A queue storage of your own can keep the server's history epoch beside its sent flag (`markSent(operations, epochs)` and `loadSentEpochs()`, both optional). Without it, an increment that was sent before a restart and never answered is reported after a restore, rather than sent again.
+
+  Unsent changes of an earlier release are corrected as well, also those that never reached the queue and those made after going back to that release for a while.
+
+  While such a write waits for the server's clock, the status says so: `reason` and `waitsUntil` beside `clock-error`, shown by the React templates and `summarizeSyncStatus`.
+
+  More than 32,766 unsent changes no longer fail with "too many SQL variables", and a queue step that fails no longer reads as synced. Includes over large result sets are read in parts for the same reason.
+
+- dc280c0: History epochs: a sync server can name the history its database holds (`syncOptions.historyEpoch`), with a new value whenever the database is replaced by an older backup. A device that last synced under another value receives everything again from the start, whatever its delivery position and anchor say, and sends back every operation of its own that the replacement lost, before it uploads its unsent writes. Until it confirms the new epoch its uploads are refused (`REBASE_REQUIRED`). What the server refuses is listed in `app.sync.getRejectedOperations()`, and `sync:history-rebase` reports what was sent back and what could not be. Compaction pauses until the recovery is done.
+
+  With `acceptResuppliedHistory: { until }`, devices also send back, until that time, lost operations they had received from others, so the writes of devices that never return are recovered. It is off by default because nothing proves who wrote a returned operation; the server takes only what it was offered and lacks, and nothing numbered implausibly far above what the author had sent (`HISTORY_NOT_ACCEPTED`, `IMPLAUSIBLE_SEQUENCE`). Devices from before this release still send back all of their own. A custom server store needs `reserveNodeForAuthor`, `getAuthorThrough` and `advanceAuthorThrough` for it.
+
+  Without a `historyEpoch`, and between older clients and servers, nothing changes.
+
+- df73be3: Add an outbox for delivering records to systems outside Kora (a tax authority, a payment provider, a mailer) at least once, with the answer kept. Declare an outbox collection with `outboxFields`, write an entry in the same mutation as the record it is about, and run one `createOutboxSender` where the data's authority lives (a server, or a device with no server). Entries go `queued → sending → accepted | rejected`, failed attempts retry with backoff, a claim is recorded as a lease, an entry that may already have been sent is checked with `status` before it is sent again, and `oldestUnsentAt()` gives the age to alarm on.
+- 8c39318: Sync no longer stays offline while the line is fine.
+
+  - `connect()` right after `disconnect()` could overtake it, or join the attempt that `disconnect()` had just cancelled. Either way the app stayed offline until the line dropped and came back. The last call now decides.
+  - An attempt that failed before there was a connection to lose raised no event, and nothing tried again. Sync now looks at the engine's state after every change and every attempt: while sync is wanted, it is connected, connecting, or has a retry scheduled.
+  - A retry loop that had been stopped could take the next retry request and drop it.
+  - While waiting for a refreshed token, sync followed the auth events its own attempts caused, over and over without a pause. It now backs off.
+  - A server that never answers the handshake is given up after 60 seconds, then after twice as long each time (up to 8 minutes), and `disconnect()` ends a WebSocket still connecting at once.
+  - A write made in the moment sync was disconnecting could block every upload of the next connection until that one ended.
+  - `disconnect()` now also holds across sign-in events, and a signed-out app waits for a sign-in instead of trying again and again.
+
+  A `connect()` or `retryNow()` that fails still rejects; the retries go on without it. `SyncEngine` gains `isTransitioning()`, `isAuthRejected()` and `onAttemptSettled()` for custom retry policies.
+
+- 8c39318: A device whose clock is wrong keeps syncing, and the app can tell the person.
+
+  A clock more than 60 seconds fast used to stop sync (`clock-error`) until somebody set it right, and sometimes until real time caught up with writes already sent. Such a device now stamps new writes by the server's time and corrects the times of unsent ones before they upload, so nothing leaves it stamped in the future.
+
+  `status.clockWarning` is new: `'fast'`, `'slow'` (more than 10 minutes behind) or `null`, with the amount in `status.clockSkewMs`. The `sync:clock-skew` event has a new severity, `'fast-corrected'`. The time a handshake spends on the network no longer counts as skew.
+
+  **What to change:** an app that shows a clock message on `status === 'clock-error'` should show it on `clockWarning`. `clock-error` remains for custom stores that cannot re-stamp, for a device that agrees with timestamps its server holds from the server's future, and for one that refuses corrected timestamps twice in a row; sync then checks again by itself.
+
+  A remote operation set aside because it looked far in the future is now released as soon as a new measurement shows that it was the clock, not the operation. It used to wait for the next start.
+
+  A server that refuses the credentials (`AUTH_FAILED`) is now answered with one forced token refresh before sync asks for a sign-in: a slow device does not notice that its token expired.
+
+### Patch Changes
+
+- edd824c: Setting a device's clock no longer ends or prolongs Kora's own waits. Backoffs, timeouts and ages (the full download's minimum interval, the check that another tab still answers, attachment requests, wrong-passphrase backoff, presence, connection quality) run on a clock that only moves forward. Writes that a closed tab left and that wait for a retry are retried after the clock was set back, not only once it catches up.
+- 76f009a: Under access rules, a device's first download, and the full re-scope after a rules deploy or a large grant, is now sent in pages. It used to be built whole in memory and sent as one message. Once that message passed `maxBufferedBytes` (32 MiB) the server cut the device off at every attempt, so no new device could join, and a larger one exhausted the server's memory.
+
+  - **Bounded by bytes.** Pages and all other delivery batches hold at most `deliveryBatchBytes` of operations (new option, 1 MiB by default), besides the `batchSize` count. A larger single record goes alone. A page is read from the store only after the device stored the one before, with bulk reads instead of several queries per record.
+  - **Resumes.** A cut connection or a restarted server costs at most one page. If the user's grants or the rules change meanwhile, the download is planned anew.
+  - **Slow lines finish.** Batches and pages are as large as the device stores in about 5 seconds: 64 KiB to begin with, then up to `deliveryBatchBytes` on a fast line and down to one record on a slow one. Before, one that took longer than a client waits (62.5 s) started again for ever, and pages still under way were sent again and took the line for themselves. What is on its way is no longer sent twice. A single record too large for the line is named in the log (`session.record_too_large_for_line`). `ServerTransport` has a new optional method for this, `whenReceived`.
+  - **Takes turns.** At most `fullDownloads.maxConcurrent` paged downloads (4) run at once. `createSharedServer` takes `fullDownloads` for the whole process, with `maxPerStore` (2), and its runtimes take turns. A device keeps its turn at most 30 seconds while others wait. Ordinary sync never waits.
+  - **Whatever a record names.** A record that names one the device lacks (deleted, not the user's to read, or still to come) arrives all the same, in pages, in one batch, or with the stream: the server sends a hidden placeholder with nothing but the id first. Before, such a record could block a device for good while it said `synced`. The app sees what a device that was online all the time sees: the id in the field, and no record behind it.
+  - **The rest goes on.** A connected device that joins a large group keeps receiving its other groups while it waits and downloads.
+  - **Never "synced" half way.** While part of a download is still to come, `status` is `'syncing'`, and `initialSync.complete`, `activeViewComplete` and the offline completion stay false. `status` is also `'syncing'`, no longer `'synced'`, while `blockedFailure` is set.
+
+  Devices on 1.0.0-beta.15 get pages too, without an update. An updated device works with a beta.15 server as before.
+
+  Faults of record delivery under access rules that are fixed with it:
+
+  - A device stopped for good with `FOREIGN KEY constraint failed` when it was sent a record that named one it had no row for: a deleted one, one its user may not read, or one written later than the group that shows the record. Devices blocked this way go on by themselves when they connect to an updated server. In an app of an earlier version that stays open meanwhile, `getStatus().phase` says `blocked` until it is reloaded, though everything arrives; an updated client clears it.
+  - A device kept a group's records for good when the server was put back from a copy older than the user's only membership.
+  - A device whose line dropped while it stored a batch could no longer tell that its server was put back from a copy, and could miss records for good. It now stores the delivery anchor together with the watermark. This one needs the updated client.
+  - A device that lost a group while it was cut off right after receiving it kept the group's records.
+  - A record that moved from a group the user had just joined to one they already had could be missing on their device.
+  - A record that moved to a group the user joined right afterwards could stay on their device after they lost that group.
+  - A record that was deleted, and restored in another group, could show again on a device that lost that group during its download.
+  - A backup of a device could not be restored (`BACKUP_OPERATION_INVALID`), and `verifyLogIntegrity()` moved healthy rows to the quarantine, once the server had sent the device anything to bring a record into view (after a grant, a move between groups, a first download).
+  - Replacing a device's data with a backup failed with `FOREIGN KEY constraint failed` when a collection came before one it names in the schema.
+  - A record written on a device in the very moment it applied a change of its user's groups could be hidden on that device for good, while the server and every other device had it. An edit made in the moment its record left the view was refused instead of sent. An updated client prevents both; an updated server also brings the hidden record back on released clients.
+  - A record deleted on a device that had just lost its group came back into view there once the server refused the delete, and stayed. This one needs the updated client.
+  - A device whose line dropped while it applied a change of the read rules missed records for good when the server went back to the earlier rules (a deploy undone, a backup restored) before it connected again. This one needs the updated client.
+  - A record a device had made itself could stay on it after its user lost the group.
+  - A device kept a record it had written when the line dropped before the server's answer and its user lost the group while it was away. This one works with released clients too.
+  - A record shown from a direct read disappeared until the record itself arrived, when another record that names it came first. This one needs the updated client.
+  - A device's own unsent write to a group it left and joined again could disappear from that device.
+
+  Custom server stores can implement `readCollectionPage` and `getRecordFoldStates` for bulk reads. Without them, downloads are still sent in pages, but each page reads all matching records.
+
+  `saveDeliveryWatermark` of a custom sync persistence layer gets the delivery anchor as an optional fourth argument, to be stored in the same transaction. A layer that ignores it works as before.
+
+- Updated dependencies [db74fb6]
+- Updated dependencies [38a67fe]
+- Updated dependencies [8c39318]
+- Updated dependencies [edd824c]
+- Updated dependencies [6d70cc9]
+- Updated dependencies [dc280c0]
+- Updated dependencies [9bf61f5]
+- Updated dependencies [df73be3]
+- Updated dependencies [76f009a]
+- Updated dependencies [735afa3]
+- Updated dependencies [3786ea9]
+- Updated dependencies [38a67fe]
+- Updated dependencies [6128f47]
+- Updated dependencies [8c39318]
+- Updated dependencies [8c39318]
+  - @korajs/core@1.0.0-beta.16
+  - @korajs/store@1.0.0-beta.16
+  - @korajs/sync@1.0.0-beta.16
+  - @korajs/devtools@1.0.0-beta.16
+  - @korajs/merge@1.0.0-beta.16
+  - @korajs/react@1.0.0-beta.16
+  - @korajs/svelte@1.0.0-beta.16
+  - @korajs/tauri@0.5.0-beta.15
+  - @korajs/vue@1.0.0-beta.16
+
 ## 1.0.0-beta.15
 
 ### Minor Changes
