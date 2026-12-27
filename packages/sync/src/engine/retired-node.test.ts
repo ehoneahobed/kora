@@ -336,6 +336,69 @@ describe('a retired local node', () => {
 		expect(engine.getHistoryEpoch()).toEqual(record)
 	})
 
+	test('a node forgotten while an earlier session was cut in the recovery is found again', async () => {
+		const FORGOTTEN = 'account-before'
+		const store = fakeStore([op(1, FORGOTTEN), op(1, NODE)])
+		const nodes = [nodeInfo(NODE, { principal: 'kofi', binding: 'fresh', accepted: true })]
+		const p = persistence(nodes)
+		p.prefixes.set(FORGOTTEN, 1)
+		p.prefixes.set(NODE, 1)
+		// The epoch is known already: only the recovery is not finished.
+		p.state.loadHistoryEpoch = async () => ({
+			epoch: 'after',
+			recovering: { ownThrough: { [FORGOTTEN]: 1 } },
+			report: null,
+		})
+		p.state.saveHistoryEpoch = async () => {}
+		const order: string[] = []
+		p.state.recallForgottenNodes = async () => {
+			order.push('recalled')
+			nodes.push(nodeInfo(FORGOTTEN, { principal: 'ama', binding: 'fresh', accepted: true }))
+		}
+		const save = p.state.saveOwnAckedThrough
+		p.state.saveOwnAckedThrough = async (node, sequence) => {
+			if (node === FORGOTTEN) order.push(`through ${sequence}`)
+			await save?.(node, sequence)
+		}
+		const { client, server } = createMemoryTransportPair()
+		server.onMessage((msg) => {
+			if (msg.type === 'handshake') {
+				server.send({
+					type: 'handshake-response',
+					messageId: 'response',
+					nodeId: 'server',
+					versionVector: { [NODE]: 1 },
+					schemaVersion: 1,
+					accepted: true,
+					historyEpoch: 'after',
+				})
+				server.send({
+					type: 'operation-batch',
+					messageId: 'delta',
+					operations: [],
+					isFinal: true,
+					batchIndex: 0,
+				})
+			} else if (msg.type === 'history-offer') {
+				server.send({
+					type: 'history-answer',
+					messageId: 'answer',
+					offerId: msg.messageId,
+					missing: [`op-${FORGOTTEN}-1`],
+				})
+			}
+		})
+		const engine = new SyncEngine({
+			transport: client,
+			store,
+			syncState: p.state,
+			config: { url: 'ws://t', principal: async () => 'kofi' },
+		})
+		await engine.start()
+		await vi.waitFor(() => expect(order).toEqual(['recalled', 'through 0']))
+		await engine.stop()
+	})
+
 	test('without an answer nothing is re-authored or uploaded; the writes stay pending', async () => {
 		const store = fakeStore([op(1, RETIRED), op(2, RETIRED)])
 		const p = persistence([

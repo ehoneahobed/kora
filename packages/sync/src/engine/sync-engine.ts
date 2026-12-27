@@ -3542,11 +3542,7 @@ export class SyncEngine {
 			const ownThrough: Record<string, number> = {}
 			// Nodes that had sent everything were forgotten: what the replacement lost of theirs is
 			// this device's to send all the same.
-			await this.syncState?.recallForgottenNodes?.()
-			for (const node of (await this.syncState?.listLocalNodes?.()) ?? []) {
-				this.localNodeIds.add(node.nodeId)
-				ownNodeIds.add(node.nodeId)
-			}
+			for (const nodeId of await this.recallForgottenNodes()) ownNodeIds.add(nodeId)
 			for (const nodeId of ownNodeIds) {
 				// Of another node of this database, also what an earlier replacement lost and nobody
 				// sent back: this server may take it.
@@ -3615,6 +3611,8 @@ export class SyncEngine {
 		if (!this.stillInSession(session, 'syncing')) return
 
 		if (outcome.ownMissingFrom.size > 0) {
+			// Forgotten again, had an earlier session been cut before it got here.
+			await this.recallForgottenNodes()
 			await this.withOwnTracking(async () => {
 				for (const [nodeId, from] of outcome.ownMissingFrom) {
 					if (nodeId === this.ownTrackingNodeId) {
@@ -3658,6 +3656,14 @@ export class SyncEngine {
 		}
 		if (!this.stillInSession(session, 'syncing')) return
 		await this.sendDelta()
+	}
+
+	/** Track the forgotten nodes of this database again. Returns all its registered nodes. */
+	private async recallForgottenNodes(): Promise<string[]> {
+		await this.syncState?.recallForgottenNodes?.()
+		const nodeIds = ((await this.syncState?.listLocalNodes?.()) ?? []).map((node) => node.nodeId)
+		for (const nodeId of nodeIds) this.localNodeIds.add(nodeId)
+		return nodeIds
 	}
 
 	/** Every node this database wrote under, a new one (nothing stored yet) with 0. */
@@ -3965,6 +3971,8 @@ export class SyncEngine {
 		// refused node's prefix moves up to that entry so they no longer count as unsynced.
 		const ackedFloor = Math.max(this.ownAckedThrough, this.lastAckedServerVector.get(nodeId) ?? 0)
 		// Acknowledged once, by a server that has since lost them: other devices may hold them.
+		// They stay pending under `nodeId`: a later session as that node sends them as they are,
+		// or, refused again, retires it (reauthorRefusedAdoption, then repairRetiredNode).
 		const shared = (await this.syncState?.loadOwnSharedThrough?.(nodeId)) ?? 0
 		const mayBeStored = (op: Operation): boolean =>
 			this.outboundQueue.wasSent(op.id) ||
@@ -7946,7 +7954,8 @@ export class SyncEngine {
 	/**
 	 * The server answered which of the retired node's asked operations it stores. Those
 	 * are settled: never sent again (they are on the server, under the retired node). The
-	 * others never reached the server: they are re-authored under the store's own node
+	 * others never reached the server, or it has lost them (`findLostByServer`: of those, the
+	 * ones that would count twice are reported): they are re-authored under the store's own node
 	 * (the node-rotation path: new content ids, causal deps rewritten,
 	 * `sync:operations-rewritten` with reason `node-rotation`) and upload in this session
 	 * as the signed-in user's. The retired node's settled prefix then moves past the asked

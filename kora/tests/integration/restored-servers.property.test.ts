@@ -82,11 +82,10 @@ async function history(seed: number): Promise<void> {
 	const dir = mkdtempSync(join(tmpdir(), 'kora-restores-'))
 	const tills: Till[] = []
 	const file = (name: string): string => join(dir, `${name}.db`)
-	let server: KoraSyncServer
 	let epoch = 0
 
-	const boot = (takesBack: boolean): void => {
-		server = world.run(
+	const boot = (takesBack: boolean): KoraSyncServer =>
+		world.run(
 			SERVER_WORLD,
 			() =>
 				new KoraSyncServer({
@@ -99,7 +98,7 @@ async function history(seed: number): Promise<void> {
 						: {}),
 				}),
 		)
-	}
+	let server = boot(false)
 	/** Stop the server, do something with its file, and start it again. */
 	const replace = async (from: string, to: string, takesBack: boolean): Promise<void> => {
 		const lines = tills.map(({ device }) => device.line.up)
@@ -110,7 +109,7 @@ async function history(seed: number): Promise<void> {
 			if (existsSync(file(to) + end)) rmSync(file(to) + end)
 			if (existsSync(file(from) + end)) copyFileSync(file(from) + end, file(to) + end)
 		}
-		boot(takesBack)
+		server = boot(takesBack)
 		tills.forEach(({ device }, index) => {
 			device.line.server = server
 			device.online(lines[index] === true)
@@ -122,7 +121,6 @@ async function history(seed: number): Promise<void> {
 	let price = 1
 
 	try {
-		boot(false)
 		for (let i = 0; i < 3; i++) {
 			const offset = random() < 0.6 ? 0 : Math.round((random() * 2 - 1) * 2 * 60 * 1_000)
 			tills.push(await Till.open(`d${i}`, dir, server, offset))
